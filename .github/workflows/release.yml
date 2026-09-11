@@ -44,7 +44,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-venv python3-dev libgtk-4-dev libadwaita-1-dev libgirepository1.0-dev gir1.2-gtk-4.0 gir1.2-adw-1 gobject-introspection libglib2.0-dev
+          sudo apt-get install -y python3-venv python3-dev pkg-config libgtk-4-dev libadwaita-1-dev libgirepository1.0-dev gir1.2-gtk-4.0 gir1.2-adw-1 gobject-introspection libglib2.0-dev
       - name: Build AppImage
         run: ./scripts/build-appimage.sh "${GITHUB_REF_NAME#v}"
       - uses: actions/upload-artifact@v4
