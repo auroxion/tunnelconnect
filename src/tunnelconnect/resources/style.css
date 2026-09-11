@@ -1,0 +1,67 @@
+/* tunnelconnect: small custom touches layered on top of libadwaita's
+ * already theme-aware (light/dark, accent-color-aware) styling. Named
+ * colors like @accent_bg_color are libadwaita CSS variables that update
+ * automatically with the system theme -- nothing here is a fixed color. */
+
+.power-button {
+  min-width: 132px;
+  min-height: 132px;
+  border-radius: 9999px;
+  padding: 0;
+}
+
+.power-button.status-circle-ready {
+  background-color: #808080;
+  color: #ffffff;
+}
+
+.power-button.status-circle-connected {
+  background-color: #2e9d50;
+  color: #ffffff;
+}
+
+.power-button.status-circle-error {
+  background-color: #d32f2f;
+  color: #ffffff;
+}
+
+.power-button image {
+  -gtk-icon-size: 48px;
+}
+
+.power-button.connecting {
+  opacity: 0.75;
+}
+
+.status-label {
+  font-size: 0.95em;
+  opacity: 0.8;
+}
+
+.status-connected {
+  color: @success_color;
+}
+
+.status-connecting {
+  color: @warning_color;
+}
+
+.status-error {
+  color: @error_color;
+}
+
+.log-sheet {
+  border-top: 1px solid alpha(currentColor, 0.12);
+  background-color: @window_bg_color;
+  box-shadow: 0 -2px 8px alpha(black, 0.15);
+}
+
+.log-view {
+  font-family: monospace;
+  font-size: 0.85em;
+  padding: 8px;
+}
+
+.profile-dropdown {
+  min-width: 220px;
+}

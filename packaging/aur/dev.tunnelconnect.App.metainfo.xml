@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.tunnelconnect.App</id>
+  <name>TunnelConnect</name>
+  <summary>Developer-friendly SSH and V2Ray tunnel client</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <url type="homepage">https://github.com/piratheon/tunnelconnect</url>
+  <developer id="io.github.piratheon">
+    <name>Chafiq El Ibrabimi</name>
+  </developer>
+  <provides>
+    <binary>tunnelconnect</binary>
+  </provides>
+  <description>
+    <p>GTK4 desktop client for SSH payload tunnels and local SOCKS5 proxying.</p>
+    <p>Supports SSH, VMess, VLESS, Trojan, SOCKS, and HTTP proxy profiles. VMess, VLESS, and Trojan profiles use xray or v2ray-core when installed.</p>
+  </description>
+  <launchable type="desktop-id">tunnelconnect.desktop</launchable>
+  <content_rating type="oars-1.1"/>
+</component>

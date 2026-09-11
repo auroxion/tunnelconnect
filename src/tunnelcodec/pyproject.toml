@@ -1,0 +1,86 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tunnelcodec"
+version = "1.0.0"
+description = "Cross-platform decoder library and CLI for proprietary VPN/SSH-tunnel client configuration formats (HTTP Custom, EHI/HTTP Injector, NPV Tunnel, SSC, Dark Tunnel)."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "tunnelcodec contributors" }]
+keywords = ["vpn", "tunnel", "config", "decoder", "http-injector", "ssh", "cli"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security :: Cryptography",
+    "Topic :: Utilities",
+]
+
+dependencies = [
+    "pycryptodome>=3.19.0,<4",
+    "msgpack>=1.0.5,<2",
+]
+
+[project.optional-dependencies]
+ehi = ["argon2-cffi>=23.1.0,<24"]
+all = ["argon2-cffi>=23.1.0,<24"]
+dev = [
+    "pytest>=7.4",
+    "mypy>=1.7",
+    "ruff>=0.4",
+]
+
+[project.urls]
+Homepage = "https://github.com/piratheon/tunnelcodec"
+Issues = "https://github.com/piratheon/tunnelcodec/issues"
+
+[project.scripts]
+tunnelcodec = "tunnelcodec.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+tunnelcodec = ["py.typed", "formats/*.gz"]
+
+[tool.setuptools.exclude-package-data]
+"*" = ["__pycache__/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+
+[tool.ruff.lint]
+# BLE001 (blind `except Exception`) is intentionally allowed in
+# tunnelcodec.formats.*: these modules parse undocumented, reverse-engineered
+# binary formats where a given failure can surface as struct.error,
+# UnicodeDecodeError, ValueError, json.JSONDecodeError, a pycryptodome
+# padding error, or others depending on which layer of a multi-layer
+# unwrap fails on malformed input. Catching narrower types would be
+# incomplete and misleading; each site already re-raises as a typed
+# tunnelcodec.exceptions.DecodingError with context, so nothing is
+# silently swallowed at the library boundary.
+select = ["E", "F", "I", "UP", "B", "PIE", "RUF"]
+
+[tool.mypy]
+python_version = "3.10"
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = "msgpack.*"
+ignore_missing_imports = true

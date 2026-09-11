@@ -1,0 +1,103 @@
+"""Turns raw bytes or pasted text -- from a file, or from the clipboard --
+into a list of :class:`~tunnelconnect.profile.ConnectionProfile`.
+
+Two input paths converge here:
+
+- A file opened via the file picker: try tunnelcodec's encrypted-format
+  decoding first (covers .hc/.ehi/.npvt/.ssc/.dark and friends); if that
+  format isn't recognized, fall back to treating the bytes as UTF-8 text
+  (covers a .json V2Ray export or a .txt file of share links).
+- Text pasted from the clipboard: almost always a share link or JSON, but
+  it's also valid input to tunnelcodec itself (a ``darktunnel://`` share
+  string, or a bare SSC hex blob), so the same two-stage attempt applies.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import tunnelcodec
+from tunnelcodec.exceptions import TunnelCodecError
+
+from tunnelconnect.exceptions import ProfileError
+from tunnelconnect.profile import ConnectionProfile, build_profiles, build_profiles_from_text
+
+
+@dataclass
+class LoadResult:
+    """What came out of loading a config, for the UI to report and use.
+
+    Attributes:
+        profiles: The usable connection profiles found.
+        source_label: Short human-readable description of where they came
+            from (format label, or "pasted text" / "imported JSON").
+        warnings: Non-fatal notes to surface in the log panel.
+    """
+
+    profiles: list[ConnectionProfile]
+    source_label: str
+    warnings: tuple[str, ...] = ()
+
+
+def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
+    """Load profiles from file bytes, trying encrypted-config decoding first.
+
+    Raises:
+        ProfileError: Neither tunnelcodec nor the plain-text importer could
+            make sense of the input.
+    """
+    if not data:
+        raise ProfileError("The file is empty.")
+
+    decode_error: Exception | None = None
+    try:
+        decoded = tunnelcodec.decode(data, filename=filename)
+    except TunnelCodecError as exc:
+        decode_error = exc
+    else:
+        profiles = build_profiles(decoded)
+        return LoadResult(profiles=profiles, source_label=decoded.format_label, warnings=decoded.warnings)
+
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ProfileError(
+            f"Could not decrypt this as a known tunnel config ({decode_error}), "
+            "and it isn't valid UTF-8 text either."
+        ) from decode_error
+
+    try:
+        profiles = build_profiles_from_text(text)
+    except ProfileError as text_error:
+        raise ProfileError(
+            f"Could not decrypt this as a known tunnel config ({decode_error}), "
+            f"and it isn't a recognizable share link or JSON either ({text_error})."
+        ) from text_error
+
+    return LoadResult(profiles=profiles, source_label="imported text/JSON")
+
+
+def load_from_text(text: str) -> LoadResult:
+    """Load profiles from pasted clipboard text.
+
+    Tries tunnelcodec first (covers pasted ``darktunnel://`` links and
+    similar text-native formats), then falls back to share-link/JSON
+    parsing.
+
+    Raises:
+        ProfileError: Nothing recognizable was found in the text.
+    """
+    stripped = text.strip()
+    if not stripped:
+        raise ProfileError("The clipboard is empty (or contains no text).")
+
+    try:
+        decoded = tunnelcodec.decode(stripped.encode("utf-8"))
+    except TunnelCodecError:
+        pass
+    else:
+        profiles = build_profiles(decoded)
+        return LoadResult(profiles=profiles, source_label=decoded.format_label, warnings=decoded.warnings)
+
+    profiles = build_profiles_from_text(stripped)
+    return LoadResult(profiles=profiles, source_label="pasted text")

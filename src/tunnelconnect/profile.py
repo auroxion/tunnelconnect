@@ -1,0 +1,910 @@
+"""Turns a `tunnelcodec` DecodedConfig into one or more concrete,
+protocol-typed ConnectionProfile objects that the connectors in
+tunnelconnect.connectors know how to act on.
+
+The five formats tunnelcodec supports were never designed around a single
+shared schema -- each client app invented its own field names, and some
+(HTTP Custom, HTTP Injector) additionally embed a full VMess/VLESS/Trojan
+share-link inside one field when V2Ray mode is enabled. This module maps
+what each format is known to produce (from tunnelcodec's own source) onto
+a canonical shape, and falls back to a best-effort recursive key scan for
+fields it cannot map with certainty. The scanner is intentionally
+conservative: when it cannot find enough fields to build a working profile,
+it raises ProfileError rather than guessing, and the raw decoded JSON is
+always available in the UI's log/details view so the user can see exactly
+what was decrypted even when auto-mapping falls short.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import dataclasses
+import enum
+import json
+import re
+from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
+
+from tunnelcodec import DecodedConfig
+
+from tunnelconnect.exceptions import ProfileError
+
+
+class ConnectionKind(enum.Enum):
+    """The connection mechanism a profile should be run through."""
+
+    SSH_PAYLOAD = "ssh_payload"
+    VMESS = "vmess"
+    VLESS = "vless"
+    TROJAN = "trojan"
+    SOCKS_PROXY = "socks_proxy"
+    HTTP_PROXY = "http_proxy"
+
+
+@dataclasses.dataclass
+class ConnectionProfile:
+    """A normalized, connector-ready description of one server/route.
+
+    Attributes:
+        name: Display name for the UI dropdown.
+        kind: Which connector should handle this profile.
+        source_format: The tunnelcodec format_id this was extracted from.
+        connect_host: The host to open the initial TCP connection to. For
+            SSH-with-payload profiles this may be a different, whitelisted
+            "front" host than ``ssh_host``; for everything else it's the
+            real server.
+        connect_port: Port to pair with ``connect_host``.
+        payload: Raw injector payload text (SSH_PAYLOAD only), with
+            placeholder tokens already substituted. Empty string if this
+            profile connects directly with no injection trick.
+        username: SSH username (SSH_PAYLOAD only).
+        password: SSH password (SSH_PAYLOAD only). ``None`` means "try
+            keyboard-interactive/none auth", which some free SSH servers
+            accept.
+        ssh_host: The real SSH endpoint (SSH_PAYLOAD only); informational
+            when it matches ``connect_host``, meaningful when a payload
+            trick is used to reach it via a different front host.
+        ssh_port: Port to pair with ``ssh_host``.
+        uuid: Client ID (VMESS/VLESS).
+        alter_id: VMess legacy alterId (0 for VMessAEAD-only servers).
+        network: Transport: "tcp", "ws", "grpc", "kcp", ... (VMESS/VLESS/TROJAN).
+        path: WebSocket path or gRPC service name.
+        host_header: HTTP Host header to send for the transport (VMESS/VLESS ws).
+        tls: Whether to wrap the transport in TLS.
+        sni: TLS SNI override.
+        security: VMess cipher (e.g. "auto", "aes-128-gcm", "chacha20-poly1305").
+        password_trojan: Trojan password (TROJAN only).
+        extra: Anything else pulled from the source config, kept for
+            display/debugging; never required for connecting.
+        raw: The full decoded config this profile was built from.
+    """
+
+    name: str
+    kind: ConnectionKind
+    source_format: str
+
+    connect_host: str = ""
+    connect_port: int = 0
+
+    payload: str = ""
+    username: str = ""
+    password: str | None = None
+    private_key: str = ""
+    private_key_passphrase: str | None = None
+    use_ssh_agent: bool = False
+    ssh_host: str = ""
+    ssh_port: int = 0
+    jump_hosts: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    local_forwards: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    remote_forwards: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    enable_udp_forwarding: bool = True
+
+    uuid: str = ""
+    alter_id: int = 0
+    network: str = "tcp"
+    path: str = ""
+    host_header: str = ""
+    tls: bool = False
+    sni: str = ""
+    security: str = "auto"
+
+    password_trojan: str = ""
+
+    proxy_username: str = ""
+    proxy_password: str = ""
+
+    outbound: dict[str, Any] = dataclasses.field(default_factory=dict)
+    core_config: dict[str, Any] = dataclasses.field(default_factory=dict)
+    extra: dict[str, Any] = dataclasses.field(default_factory=dict)
+    raw: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+_PLACEHOLDER_MAP = {
+    "[crlf]": "\r\n",
+    "[cr]": "\r",
+    "[lf]": "\n",
+    "[ud]": "\r\n",  # some HTTP Injector variants use this for the blank line
+    "[split]": "",
+}
+
+
+def _substitute_payload(payload: str, *, target_host: str, target_port: int) -> str:
+    """Replace an injector payload's placeholder tokens with real values."""
+    if not payload:
+        return ""
+    result = payload
+    result = result.replace("[host_port]", f"{target_host}:{target_port}")
+    result = result.replace("[host]", target_host)
+    result = result.replace("[port]", str(target_port))
+    for token, replacement in _PLACEHOLDER_MAP.items():
+        result = result.replace(token, replacement)
+    return result
+
+
+def _ssh_auth_fields(source: dict[str, Any]) -> dict[str, Any]:
+    private_key = source.get("privateKey") or source.get("private_key") or source.get("identityFile") or ""
+    passphrase = source.get("privateKeyPassphrase") or source.get("keyPassphrase") or None
+    use_agent = source.get("useSshAgent") or source.get("sshAgent") or source.get("agent") or False
+    return {
+        "private_key": str(private_key),
+        "private_key_passphrase": str(passphrase) if passphrase else None,
+        "use_ssh_agent": _to_bool(use_agent),
+    }
+
+
+def _ssh_forward_fields(source: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "jump_hosts": list(source.get("jumpHosts") or source.get("jump_hosts") or source.get("proxyJump") or []),
+        "local_forwards": list(source.get("localForwards") or source.get("local_forwards") or []),
+        "remote_forwards": list(
+            source.get("remoteForwards") or source.get("remote_forwards") or source.get("bindForwards") or []
+        ),
+        "enable_udp_forwarding": _to_bool(source.get("enableUdpForwarding", True)),
+    }
+
+
+def _to_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return default
+
+
+def _to_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on", "tls"}
+    if isinstance(value, int):
+        return bool(value)
+    return False
+
+
+def _split_host_port(value: str, default_port: int = 0) -> tuple[str, int]:
+    value = value.strip()
+    if not value:
+        return "", default_port
+    if ":" in value:
+        host, _, port_str = value.rpartition(":")
+        return host, _to_int(port_str, default_port)
+    return value, default_port
+
+
+_SSH_FIELD_RE = re.compile(r"^\s*([\w.\-]+)\s*:\s*(\d+)\s*@\s*(.+?)\s*:\s*(.+?)\s*$")
+
+
+def _parse_ssh_field(value: str) -> tuple[str, int, str, str] | None:
+    """Parse HTTP Custom's ``sshField``: "host:port@user:pass"."""
+    match = _SSH_FIELD_RE.match(value or "")
+    if not match:
+        return None
+    host, port, user, password = match.groups()
+    return host, int(port), user, password
+
+
+# ---------------------------------------------------------------------------
+# V2Ray-family share-link parsing (vmess:// vless:// trojan://)
+# ---------------------------------------------------------------------------
+
+
+def _parse_vmess_link(link: str, *, source_format: str, raw: dict[str, Any]) -> ConnectionProfile | None:
+    body = link[len("vmess://") :].strip()
+    try:
+        padded = body + "=" * (-len(body) % 4)
+        decoded = base64.b64decode(padded).decode("utf-8", errors="ignore")
+        obj = json.loads(decoded)
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+
+    host = str(obj.get("add", ""))
+    port = _to_int(obj.get("port"), 443)
+    if not host or not port:
+        return None
+
+    return ConnectionProfile(
+        name=str(obj.get("ps") or f"{host}:{port} (vmess)"),
+        kind=ConnectionKind.VMESS,
+        source_format=source_format,
+        connect_host=host,
+        connect_port=port,
+        uuid=str(obj.get("id", "")),
+        alter_id=_to_int(obj.get("aid"), 0),
+        network=str(obj.get("net") or "tcp"),
+        path=str(obj.get("path") or ""),
+        host_header=str(obj.get("host") or ""),
+        tls=_to_bool(obj.get("tls")),
+        sni=str(obj.get("sni") or obj.get("host") or ""),
+        security=str(obj.get("scy") or obj.get("security") or "auto"),
+        extra={"vmess": obj},
+        raw=raw,
+    )
+
+
+def _parse_vless_or_trojan_link(link: str, *, source_format: str, raw: dict[str, Any]) -> ConnectionProfile | None:
+    try:
+        parsed = urlparse(link)
+    except ValueError:
+        return None
+    if parsed.scheme not in {"vless", "trojan"} or not parsed.hostname:
+        return None
+
+    query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+    host = parsed.hostname
+    port = parsed.port or 443
+    name = unquote(parsed.fragment) if parsed.fragment else f"{host}:{port} ({parsed.scheme})"
+
+    if parsed.scheme == "vless":
+        return ConnectionProfile(
+            name=name,
+            kind=ConnectionKind.VLESS,
+            source_format=source_format,
+            connect_host=host,
+            connect_port=port,
+            uuid=unquote(parsed.username or ""),
+            network=query.get("type", "tcp"),
+            path=unquote(query.get("path", "")),
+            host_header=query.get("host", ""),
+            tls=query.get("security", "") in {"tls", "reality"},
+            sni=query.get("sni", host),
+            security=query.get("encryption", "none"),
+            extra={"share_query": query},
+            raw=raw,
+        )
+
+    return ConnectionProfile(
+        name=name,
+        kind=ConnectionKind.TROJAN,
+        source_format=source_format,
+        connect_host=host,
+        connect_port=port,
+        password_trojan=unquote(parsed.username or ""),
+        network=query.get("type", "tcp"),
+        path=unquote(query.get("path", "")),
+        host_header=query.get("host", ""),
+        tls=query.get("security", "tls") != "none",
+        sni=query.get("sni", host),
+        extra={"share_query": query},
+        raw=raw,
+    )
+
+
+def _parse_v2ray_share_link(link: str, *, source_format: str, raw: dict[str, Any]) -> ConnectionProfile | None:
+    link = link.strip()
+    if link.startswith("vmess://"):
+        return _parse_vmess_link(link, source_format=source_format, raw=raw)
+    if link.startswith(("vless://", "trojan://")):
+        return _parse_vless_or_trojan_link(link, source_format=source_format, raw=raw)
+    return None
+
+
+def _parse_v2ray_json(obj: dict[str, Any], *, source_format: str, raw: dict[str, Any]) -> ConnectionProfile | None:
+    """Parse a raw (non share-link) v2ray outbound-style JSON object."""
+    host = str(obj.get("add") or obj.get("address") or obj.get("host") or "")
+    port = _to_int(obj.get("port"), 0)
+    identity = obj.get("id") or obj.get("uuid") or obj.get("password")
+    if not host or not port or not identity:
+        return None
+    return ConnectionProfile(
+        name=str(obj.get("ps") or obj.get("remarks") or f"{host}:{port} (v2ray)"),
+        kind=ConnectionKind.VMESS,
+        source_format=source_format,
+        connect_host=host,
+        connect_port=port,
+        uuid=str(obj.get("id") or obj.get("uuid") or ""),
+        alter_id=_to_int(obj.get("aid") or obj.get("alterId"), 0),
+        network=str(obj.get("net") or obj.get("network") or "tcp"),
+        path=str(obj.get("path") or ""),
+        host_header=str(obj.get("host") or ""),
+        tls=_to_bool(obj.get("tls")),
+        sni=str(obj.get("sni") or obj.get("host") or ""),
+        security=str(obj.get("scy") or obj.get("security") or "auto"),
+        extra={"vmess": obj},
+        raw=raw,
+    )
+
+
+def _try_parse_embedded_v2ray(value: Any, *, source_format: str, raw: dict[str, Any]) -> ConnectionProfile | None:
+    if isinstance(value, dict):
+        outbounds = value.get("outbounds")
+        if isinstance(outbounds, list):
+            for outbound in outbounds:
+                if isinstance(outbound, dict):
+                    profile = _profile_from_core_outbound(outbound)
+                    if profile is not None:
+                        profile.source_format = source_format
+                        profile.core_config = {key: item for key, item in value.items()}
+                        profile.raw = raw
+                        return profile
+        return _parse_v2ray_json(value, source_format=source_format, raw=raw)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    stripped = value.strip()
+    profile = _parse_v2ray_share_link(stripped, source_format=source_format, raw=raw)
+    if profile is not None:
+        return profile
+    if stripped.startswith("{"):
+        try:
+            obj = json.loads(stripped)
+        except ValueError:
+            return None
+        if isinstance(obj, dict):
+            return _try_parse_embedded_v2ray(obj, source_format=source_format, raw=raw)
+    return None
+
+
+def _find_embedded_v2ray(value: Any, *, source_format: str, raw: dict[str, Any], depth: int = 0) -> ConnectionProfile | None:
+    """Find a supported Xray/V2Ray object inside format-specific wrappers."""
+    if depth > 6:
+        return None
+    profile = _try_parse_embedded_v2ray(value, source_format=source_format, raw=raw)
+    if profile is not None:
+        return profile
+    if isinstance(value, dict):
+        for child in value.values():
+            profile = _find_embedded_v2ray(child, source_format=source_format, raw=raw, depth=depth + 1)
+            if profile is not None:
+                return profile
+    elif isinstance(value, list):
+        for child in value:
+            profile = _find_embedded_v2ray(child, source_format=source_format, raw=raw, depth=depth + 1)
+            if profile is not None:
+                return profile
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Format-specific builders
+# ---------------------------------------------------------------------------
+
+
+def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    config = decoded.data.get("config", {}) if isinstance(decoded.data, dict) else {}
+    profiles: list[ConnectionProfile] = []
+    name = str(config.get("name") or "HTTP Custom profile")
+
+    v2ray_profile = None
+    if _to_bool(config.get("v2rayEnabled")):
+        v2ray_profile = _try_parse_embedded_v2ray(
+            config.get("v2rayConfig"), source_format=decoded.format_id, raw=decoded.data
+        )
+    if v2ray_profile is None:
+        v2ray_profile = _find_embedded_v2ray(decoded.data, source_format=decoded.format_id, raw=decoded.data)
+    if v2ray_profile is not None:
+        v2ray_profile.name = name if name != "HTTP Custom profile" else v2ray_profile.name
+        profiles.append(v2ray_profile)
+
+    ssh_field = config.get("sshField", "")
+    parsed_ssh = _parse_ssh_field(str(ssh_field)) if ssh_field else None
+    proxy_field = str(config.get("proxy", ""))
+    proxy_host, proxy_port = _split_host_port(proxy_field)
+
+    if parsed_ssh is not None:
+        ssh_host, ssh_port, username, password = parsed_ssh
+        connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (ssh_host, ssh_port)
+        payload = _substitute_payload(str(config.get("payload", "")), target_host=ssh_host, target_port=ssh_port)
+        profiles.append(
+            ConnectionProfile(
+                name=name,
+                kind=ConnectionKind.SSH_PAYLOAD,
+                source_format=decoded.format_id,
+                connect_host=connect_host,
+                connect_port=connect_port,
+                payload=payload,
+                username=username,
+                password=password,
+                **_ssh_auth_fields(config),
+                **_ssh_forward_fields(config),
+                ssh_host=ssh_host,
+                ssh_port=ssh_port,
+                sni=str(config.get("sni", "")),
+                extra={
+                    "source_config": config,
+                    "dnsResolver": config.get("dnsResolver"),
+                    "slowDnsEnabled": config.get("slowDnsEnabled"),
+                    "slowDnsServer": config.get("slowDnsServer"),
+                    "slowDnsPublicKey": config.get("slowDnsPublicKey"),
+                    "connectionMode": config.get("connectionMode"),
+                    "udp_helper_command": config.get("udp_helper_command") or config.get("udpHelperCommand"),
+                },
+                raw=decoded.data,
+            )
+        )
+    elif proxy_host and not profiles:
+        profiles.append(
+            ConnectionProfile(
+                name=name,
+                kind=ConnectionKind.SOCKS_PROXY,
+                source_format=decoded.format_id,
+                connect_host=proxy_host,
+                connect_port=proxy_port,
+                extra={"source_config": config, "connectionMode": config.get("connectionMode")},
+                raw=decoded.data,
+            )
+        )
+
+    if not profiles:
+        raise ProfileError("HTTP Custom config has no usable SSH, proxy, or V2Ray fields.")
+    return profiles
+
+
+def _ssc_item_to_outbound(item: dict[str, Any], kind: ConnectionKind) -> dict[str, Any]:
+    """Convert an SSC entry into a lossless-enough Xray outbound shape."""
+    address = str(item.get("address", ""))
+    port = _to_int(item.get("port"), 0)
+    stream: dict[str, Any] = {}
+    network = str(item.get("network") or item.get("net") or item.get("protocol") or "tcp")
+    stream["network"] = network
+    if item.get("tls") or item.get("security") in {"tls", "reality"}:
+        stream["security"] = str(item.get("security") or "tls")
+    if item.get("sni") or item.get("serverName"):
+        stream.setdefault("tlsSettings", {})["serverName"] = str(item.get("sni") or item.get("serverName"))
+    if network == "ws":
+        stream["wsSettings"] = {
+            "path": str(item.get("path") or "/"),
+            "headers": dict(item.get("headers") or {}) if isinstance(item.get("headers"), dict) else {},
+        }
+    elif network == "grpc":
+        stream["grpcSettings"] = {"serviceName": str(item.get("serviceName") or item.get("path") or "")}
+
+    if kind is ConnectionKind.VMESS:
+        user = {
+            "id": str(item.get("uuid") or item.get("username") or ""),
+            "alterId": _to_int(item.get("alterId"), 0),
+            "security": str(item.get("security") or item.get("encryption") or "auto"),
+        }
+        outbound = {"protocol": "vmess", "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]}}
+    elif kind is ConnectionKind.VLESS:
+        user = {
+            "id": str(item.get("uuid") or item.get("username") or ""),
+            "encryption": str(item.get("encryption") or "none"),
+        }
+        if item.get("flow"):
+            user["flow"] = item["flow"]
+        outbound = {"protocol": "vless", "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]}}
+    else:
+        outbound = {
+            "protocol": "trojan",
+            "settings": {
+                "servers": [{"address": address, "port": port, "password": str(item.get("password") or "")}]
+            },
+        }
+    outbound["streamSettings"] = stream
+    return outbound
+
+
+def _from_ssc(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    items = data.get("configs")
+    if not isinstance(items, list) or not items:
+        raise ProfileError("SSC config has no 'configs' entries.")
+
+    kind_map = {
+        "ssh": ConnectionKind.SSH_PAYLOAD,
+        "vmess": ConnectionKind.VMESS,
+        "vless": ConnectionKind.VLESS,
+        "trojan": ConnectionKind.TROJAN,
+        "socks": ConnectionKind.SOCKS_PROXY,
+        "http": ConnectionKind.HTTP_PROXY,
+    }
+
+    profiles: list[ConnectionProfile] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type", "")).strip().lower()
+        kind = kind_map.get(item_type)
+        name = str(item.get("configName") or f"SSC profile {index + 1}")
+        address = str(item.get("address", ""))
+        port = _to_int(item.get("port"), 0)
+        proxy_host = str(item.get("proxy", ""))
+        proxy_port = _to_int(item.get("proxyPort"), 0)
+
+        if kind == ConnectionKind.SSH_PAYLOAD and address:
+            connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (address, port)
+            payload = _substitute_payload(str(item.get("payload", "")), target_host=address, target_port=port)
+            profiles.append(
+                ConnectionProfile(
+                    name=name,
+                    kind=kind,
+                    source_format=decoded.format_id,
+                    connect_host=connect_host,
+                    connect_port=connect_port,
+                    payload=payload,
+                    username=str(item.get("username", "")),
+                    password=item.get("password") if item.get("password") else None,
+                    **_ssh_auth_fields(item),
+                    **_ssh_forward_fields(item),
+                    ssh_host=address,
+                    ssh_port=port,
+                    sni=str(item.get("dns") or item.get("nsServer") or ""),
+                    extra={
+                        "source_entry": item,
+                        "timeout": item.get("timeout"),
+                        "dns": item.get("dns"),
+                        "nsServer": item.get("nsServer"),
+                        "pubKey": item.get("pubKey"),
+                    },
+                    raw=item,
+                )
+            )
+        elif kind in {ConnectionKind.VMESS, ConnectionKind.VLESS, ConnectionKind.TROJAN} and address:
+            outbound = _ssc_item_to_outbound(item, kind)
+            profiles.append(
+                ConnectionProfile(
+                    name=name,
+                    kind=kind,
+                    source_format=decoded.format_id,
+                    connect_host=address,
+                    connect_port=port,
+                    uuid=str(item.get("username", "") or item.get("pubKey", "")),
+                    password_trojan=str(item.get("password", "")),
+                    security=str(item.get("encryption", "auto")),
+                    tls=item_type in {"vless", "trojan"},
+                    sni=str(item.get("dns") or ""),
+                    outbound=outbound,
+                    extra={"source_entry": item, "dns": item.get("dns"), "nsServer": item.get("nsServer"), "pubKey": item.get("pubKey")},
+                    raw=item,
+                )
+            )
+        elif kind in {ConnectionKind.SOCKS_PROXY, ConnectionKind.HTTP_PROXY} and address:
+            profiles.append(
+                ConnectionProfile(
+                    name=name,
+                    kind=kind,
+                    source_format=decoded.format_id,
+                    connect_host=address,
+                    connect_port=port,
+                    proxy_username=str(item.get("proxyUsername") or item.get("username") or ""),
+                    proxy_password=str(item.get("proxyPassword") or item.get("password") or ""),
+                    extra={"source_entry": item, "timeout": item.get("timeout")},
+                    raw=item,
+                )
+            )
+
+    if not profiles:
+        raise ProfileError("None of the SSC config's entries could be mapped to a supported connection kind.")
+    return profiles
+
+
+def _from_dark_tunnel(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    name = str(data.get("name", "Dark Tunnel profile"))
+
+    locked_outer = data.get("encryptedLockedConfig")
+    locked = locked_outer.get("EncryptedLockedConfig") if isinstance(locked_outer, dict) else None
+    if not isinstance(locked, dict):
+        raise ProfileError("Dark Tunnel config is missing its decrypted 'EncryptedLockedConfig' section.")
+
+    ssh_section_raw = locked.get("SshConfig")
+    ssh_section: dict[str, Any] = ssh_section_raw if isinstance(ssh_section_raw, dict) else {}
+    inject_section_raw = locked.get("InjectConfig")
+    inject_section: dict[str, Any] = inject_section_raw if isinstance(inject_section_raw, dict) else {}
+
+    ssh_host, ssh_port = _split_host_port(str(ssh_section.get("EncryptedHost", "")), 22)
+    username = str(ssh_section.get("EncryptedUsername", ""))
+    password = ssh_section.get("EncryptedPassword") or None
+
+    proxy_value = inject_section.get("EncryptedProxyHost", "")
+    proxy_host, proxy_port = _split_host_port(str(proxy_value), 80)
+    payload = _substitute_payload(
+        str(inject_section.get("EncryptedPayload", "")), target_host=ssh_host, target_port=ssh_port
+    )
+
+    if not ssh_host:
+        raise ProfileError("Dark Tunnel config has no SSH host in its decrypted SshConfig section.")
+
+    connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (ssh_host, ssh_port)
+    return [
+        ConnectionProfile(
+            name=name,
+            kind=ConnectionKind.SSH_PAYLOAD,
+            source_format=decoded.format_id,
+            connect_host=connect_host,
+            connect_port=connect_port,
+            payload=payload,
+            username=username,
+            password=password,
+            ssh_host=ssh_host,
+            ssh_port=ssh_port,
+            raw=locked,
+            extra={"source_config": locked},
+        )
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Generic fallback scanner (EHI, NPVT, and anything unmapped)
+# ---------------------------------------------------------------------------
+
+_ALIASES: dict[str, tuple[str, ...]] = {
+    "host": ("sshhost", "host", "hostname", "address", "server", "addr"),
+    "port": ("sshport", "port", "serverport"),
+    "proxy_host": ("proxyhost", "frontinghost"),
+    "proxy_port": ("proxyport",),
+    "username": ("sshusername", "username", "user"),
+    "password": ("sshpassword", "password", "pass"),
+    "payload": ("payload", "injectpayload", "httppayload", "sshpayload"),
+    "sni": ("sni", "servername"),
+}
+
+
+def _normalize_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", key.lower())
+
+
+def _scan(obj: Any, found: dict[str, Any], *, depth: int = 0) -> None:
+    if depth > 6 or not isinstance(obj, dict):
+        return
+    for key, value in obj.items():
+        normalized = _normalize_key(str(key))
+        for field, aliases in _ALIASES.items():
+            if field not in found and normalized in aliases and isinstance(value, (str, int)) and str(value).strip():
+                found[field] = value
+        if isinstance(value, dict):
+            _scan(value, found, depth=depth + 1)
+
+
+def _from_generic_scan(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+
+    profile = _find_embedded_v2ray(data, source_format=decoded.format_id, raw=data)
+    if profile is not None:
+        return [profile]
+
+    found: dict[str, Any] = {}
+    _scan(data, found)
+
+    host = str(found.get("host", ""))
+    port = _to_int(found.get("port"), 22)
+    if not host:
+        raise ProfileError(
+            f"Could not identify a usable host/port/credentials in this {decoded.format_label} config. "
+            "Open the logs panel to inspect the raw decrypted JSON."
+        )
+
+    proxy_host = str(found.get("proxy_host", ""))
+    proxy_port = _to_int(found.get("proxy_port"), 0)
+    connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (host, port)
+    payload = _substitute_payload(str(found.get("payload", "")), target_host=host, target_port=port)
+
+    return [
+        ConnectionProfile(
+            name=f"{decoded.format_label} profile",
+            kind=ConnectionKind.SSH_PAYLOAD,
+            source_format=decoded.format_id,
+            connect_host=connect_host,
+            connect_port=connect_port,
+            payload=payload,
+            username=str(found.get("username", "")),
+            password=found.get("password") if found.get("password") else None,
+            ssh_host=host,
+            ssh_port=port,
+            sni=str(found.get("sni", "")),
+            raw=data,
+            extra={"source_config": data},
+        )
+    ]
+
+
+_BUILDERS = {
+    "http_custom": _from_http_custom,
+    "ssc": _from_ssc,
+    "dark_tunnel": _from_dark_tunnel,
+}
+
+
+def build_profiles(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    """Normalize a tunnelcodec ``DecodedConfig`` into one or more connection profiles.
+
+    Args:
+        decoded: The result of ``tunnelcodec.decode()``.
+
+    Returns:
+        At least one profile. Order is preserved from the source config
+        where the format provides multiple (e.g. SSC's ``configs`` list).
+
+    Raises:
+        ProfileError: No connection-relevant fields could be identified.
+    """
+    builder = _BUILDERS.get(decoded.format_id, _from_generic_scan)
+    return builder(decoded)
+
+
+# ---------------------------------------------------------------------------
+# Plain-text import: vmess/vless/trojan share links, raw V2Ray-core JSON
+# outbounds, or a full exported client config -- used for both "paste from
+# clipboard" and for opening a file tunnelcodec itself doesn't recognize
+# (e.g. a .json export from another V2Ray client, or a .txt list of links).
+# ---------------------------------------------------------------------------
+
+
+def _profile_from_core_outbound(outbound: dict[str, Any]) -> ConnectionProfile | None:
+    """Reverse-map an xray/v2ray-core outbound object (protocol/settings/
+    streamSettings) back into a ConnectionProfile -- the same shape
+    ``tunnelconnect.connectors.v2ray_core.build_core_config`` produces, so a
+    config exported from this app (or any compatible client) round-trips.
+    """
+    protocol = str(outbound.get("protocol", "")).lower()
+    settings_raw = outbound.get("settings")
+    settings: dict[str, Any] = settings_raw if isinstance(settings_raw, dict) else {}
+    stream_raw = outbound.get("streamSettings")
+    stream: dict[str, Any] = stream_raw if isinstance(stream_raw, dict) else {}
+
+    network = str(stream.get("network", "tcp"))
+    tls = stream.get("security") == "tls"
+    sni = ""
+    tls_settings = stream.get("tlsSettings")
+    if isinstance(tls_settings, dict):
+        sni = str(tls_settings.get("serverName", ""))
+
+    path, host_header = "", ""
+    ws_settings_raw = stream.get("wsSettings")
+    if network == "ws" and isinstance(ws_settings_raw, dict):
+        path = str(ws_settings_raw.get("path", ""))
+        headers_raw = ws_settings_raw.get("headers")
+        headers: dict[str, Any] = headers_raw if isinstance(headers_raw, dict) else {}
+        host_header = str(headers.get("Host", ""))
+    else:
+        grpc_settings_raw = stream.get("grpcSettings")
+        if network == "grpc" and isinstance(grpc_settings_raw, dict):
+            path = str(grpc_settings_raw.get("serviceName", ""))
+
+    if protocol == "vmess":
+        vnext_raw = settings.get("vnext")
+        vnext_list = vnext_raw if isinstance(vnext_raw, list) else []
+        if not vnext_list or not isinstance(vnext_list[0], dict):
+            return None
+        vnext: dict[str, Any] = vnext_list[0]
+        users_raw = vnext.get("users")
+        users = users_raw if isinstance(users_raw, list) else []
+        user: dict[str, Any] = users[0] if users and isinstance(users[0], dict) else {}
+        host, port = str(vnext.get("address", "")), _to_int(vnext.get("port"), 0)
+        if not host or not port:
+            return None
+        return ConnectionProfile(
+            name=f"{host}:{port} (vmess)", kind=ConnectionKind.VMESS, source_format="v2ray_json",
+            connect_host=host, connect_port=port,
+            uuid=str(user.get("id", "")), alter_id=_to_int(user.get("alterId"), 0),
+            security=str(user.get("security", "auto")), network=network, path=path,
+            host_header=host_header, tls=tls, sni=sni or host_header, outbound=outbound, raw=outbound,
+        )
+
+    if protocol == "vless":
+        vnext_raw = settings.get("vnext")
+        vnext_list = vnext_raw if isinstance(vnext_raw, list) else []
+        if not vnext_list or not isinstance(vnext_list[0], dict):
+            return None
+        vnext = vnext_list[0]
+        users_raw = vnext.get("users")
+        users = users_raw if isinstance(users_raw, list) else []
+        user = users[0] if users and isinstance(users[0], dict) else {}
+        host, port = str(vnext.get("address", "")), _to_int(vnext.get("port"), 0)
+        if not host or not port:
+            return None
+        return ConnectionProfile(
+            name=f"{host}:{port} (vless)", kind=ConnectionKind.VLESS, source_format="v2ray_json",
+            connect_host=host, connect_port=port, uuid=str(user.get("id", "")),
+            security=str(user.get("encryption", "none")), network=network, path=path,
+            host_header=host_header, tls=tls, sni=sni or host_header, outbound=outbound, raw=outbound,
+        )
+
+    if protocol == "trojan":
+        servers_raw = settings.get("servers")
+        servers = servers_raw if isinstance(servers_raw, list) else []
+        if not servers or not isinstance(servers[0], dict):
+            return None
+        server: dict[str, Any] = servers[0]
+        host, port = str(server.get("address", "")), _to_int(server.get("port"), 0)
+        if not host or not port:
+            return None
+        return ConnectionProfile(
+            name=f"{host}:{port} (trojan)", kind=ConnectionKind.TROJAN, source_format="v2ray_json",
+            connect_host=host, connect_port=port, password_trojan=str(server.get("password", "")),
+            network=network, path=path, host_header=host_header,
+            tls=stream.get("security") != "none", sni=sni or host,
+            outbound=outbound, raw=outbound,
+        )
+
+    return None
+
+
+def build_profiles_from_text(text: str) -> list[ConnectionProfile]:
+    """Build profiles from arbitrary pasted/opened text.
+
+    Accepts, in order of precedence:
+
+    1. One or more ``vmess://`` / ``vless://`` / ``trojan://`` share links,
+       one per line (as produced by "copy link" in most V2Ray clients, or a
+       whole subscription list).
+    2. A raw V2Ray-core/Xray outbound JSON object, or a list of them.
+    3. A full exported client config JSON with an ``"outbounds"`` array
+       (only VMess/VLESS/Trojan outbounds are extracted; direct/block/freedom
+       outbounds are ignored).
+
+    Args:
+        text: The pasted or file text to parse.
+
+    Returns:
+        At least one profile.
+
+    Raises:
+        ProfileError: Nothing recognizable was found.
+    """
+    text = text.strip()
+    if not text:
+        raise ProfileError("There is no text to import.")
+
+    link_lines = [line.strip() for line in text.splitlines() if line.strip().startswith(("vmess://", "vless://", "trojan://"))]
+    if link_lines:
+        profiles = []
+        for link in link_lines:
+            profile = _parse_v2ray_share_link(link, source_format="v2ray_link", raw={"link": link})
+            if profile is not None:
+                profiles.append(profile)
+        if not profiles:
+            raise ProfileError("Found vmess/vless/trojan links, but none of them could be parsed.")
+        return profiles
+
+    try:
+        obj = json.loads(text)
+    except ValueError as exc:
+        raise ProfileError(
+            "This text isn't a vmess/vless/trojan link or valid JSON. "
+            "Paste a share link, a V2Ray outbound JSON object, or a full client config export."
+        ) from exc
+
+    profiles = []
+    if isinstance(obj, dict) and isinstance(obj.get("outbounds"), list):
+        core_config = {key: value for key, value in obj.items()}
+        for outbound in obj["outbounds"]:
+            if isinstance(outbound, dict) and str(outbound.get("protocol", "")).lower() in {"vmess", "vless", "trojan"}:
+                profile = _profile_from_core_outbound(outbound)
+                if profile is not None:
+                    profile.core_config = core_config
+                    profiles.append(profile)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, dict):
+                profile = _parse_v2ray_json(
+                    item, source_format="v2ray_json", raw=item
+                ) or _profile_from_core_outbound(item)
+                if profile is not None:
+                    profiles.append(profile)
+    elif isinstance(obj, dict):
+        profile = _parse_v2ray_json(obj, source_format="v2ray_json", raw=obj) or _profile_from_core_outbound(obj)
+        if profile is not None:
+            profiles.append(profile)
+
+    if not profiles:
+        raise ProfileError("The JSON didn't contain any recognizable VMess/VLESS/Trojan server entries.")
+    return profiles

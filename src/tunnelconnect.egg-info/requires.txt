@@ -1,0 +1,10 @@
+PyGObject<4,>=3.46
+paramiko<4,>=3.4
+
+[dev]
+pytest>=7.4
+mypy>=1.7
+ruff>=0.4
+
+[ehi]
+argon2-cffi<24,>=23.1.0

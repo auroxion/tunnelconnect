@@ -1,0 +1,35 @@
+Metadata-Version: 2.4
+Name: tunnelcodec
+Version: 1.0.0
+Summary: Cross-platform decoder library and CLI for proprietary VPN/SSH-tunnel client configuration formats (HTTP Custom, EHI/HTTP Injector, NPV Tunnel, SSC, Dark Tunnel).
+Author: tunnelcodec contributors
+License: GPL-3.0-or-later
+Project-URL: Homepage, https://github.com/piratheon/tunnelcodec
+Project-URL: Issues, https://github.com/piratheon/tunnelcodec/issues
+Keywords: vpn,tunnel,config,decoder,http-injector,ssh,cli
+Classifier: Development Status :: 5 - Production/Stable
+Classifier: Environment :: Console
+Classifier: Intended Audience :: System Administrators
+Classifier: License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)
+Classifier: Operating System :: OS Independent
+Classifier: Programming Language :: Python :: 3
+Classifier: Programming Language :: Python :: 3.9
+Classifier: Programming Language :: Python :: 3.10
+Classifier: Programming Language :: Python :: 3.11
+Classifier: Programming Language :: Python :: 3.12
+Classifier: Topic :: Security :: Cryptography
+Classifier: Topic :: Utilities
+Requires-Python: >=3.9
+Description-Content-Type: text/markdown
+License-File: LICENSE
+Requires-Dist: pycryptodome<4,>=3.19.0
+Requires-Dist: msgpack<2,>=1.0.5
+Provides-Extra: ehi
+Requires-Dist: argon2-cffi<24,>=23.1.0; extra == "ehi"
+Provides-Extra: all
+Requires-Dist: argon2-cffi<24,>=23.1.0; extra == "all"
+Provides-Extra: dev
+Requires-Dist: pytest>=7.4; extra == "dev"
+Requires-Dist: mypy>=1.7; extra == "dev"
+Requires-Dist: ruff>=0.4; extra == "dev"
+Dynamic: license-file

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
+  <title id="title">TunnelConnect developer shield icon</title>
+  <desc id="desc">A white shield containing grey angle-bracket code marks on a dark grey rounded-square background.</desc>
+  <path fill="#ffffff" d="M256 73c-41 31-87 45-139 53-8 70-6 133 17 194 22 50 61 90 122 123 61-33 100-73 122-123 23-51 25-114 17-194-52-8-98-22-139-53z"/>
+  <path fill="#767676" d="M200 194 143 256l60 62 22-22-39-40 39-40-22-22zm106 0-22 22 39 40-39 40 22 22 60-62-60-62zm-68 119 33-114 31 9-33 114-31-9z"/>
+</svg>
