@@ -48,7 +48,7 @@ from typing import Any, Callable
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tunnelconnect import bundled, killswitch, lifetime, resolver
+from tunnelconnect import bundled, killswitch, lifetime, resolver, winproc
 from tunnelconnect.tun import (
     TUN_INTERFACE,
     TunBridge,
@@ -231,7 +231,7 @@ class _WindowsTun:
         directory = Path(self.job["session_dir"])
         self._config_path = directory / "sing-box-windows.json"
         self._config_path.write_text(json.dumps(config), encoding="utf-8")
-        self._process = subprocess.Popen(
+        self._process = winproc.popen(
             [binary, "run", "-c", str(self._config_path)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
         )

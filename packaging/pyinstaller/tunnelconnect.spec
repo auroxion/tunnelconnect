@@ -90,8 +90,10 @@ if WINDOWS:
             debug=False,
             strip=False,
             upx=False,
-            # The helper talks on stdout, which is how the window reads its status.
-            console=True,
+            # No console: the helper reports through status.jsonl in the session
+            # directory, not stdout, and a console build would put a black window
+            # on screen for as long as the tunnel is up.
+            console=False,
             icon=str(ICONS / "dev.tunnelconnect.App.ico"),
             manifest=str(ROOT / "packaging" / "windows" / "helper.manifest"),
         )

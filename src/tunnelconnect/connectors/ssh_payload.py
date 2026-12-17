@@ -16,6 +16,7 @@ from typing import Any
 
 import paramiko
 
+from tunnelconnect import winproc
 from tunnelconnect.connectors.base import BaseConnector, ConnectorStatus
 from tunnelconnect.connectors.socks_server import ChannelOpenError, SocketLike, Socks5Server
 from tunnelconnect.connectors.v2ray_core import build_core_config
@@ -249,7 +250,7 @@ class SshPayloadConnector(BaseConnector):
         self._chain_config_path = config_path
 
         self.log(f"stage=inject_chain: starting {os.path.basename(binary)} behind SSH on 127.0.0.1:{core_port} ...")
-        process = subprocess.Popen(
+        process = winproc.popen(
             [binary, "run", "-c", str(config_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

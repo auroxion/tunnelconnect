@@ -25,6 +25,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from tunnelconnect import winproc
+
 TABLE_FAMILY = "inet"
 TABLE_NAME = "tunnelconnect"
 MARKER_CHAIN = "tunnelconnect_managed_v1"
@@ -57,7 +59,7 @@ def available() -> tuple[bool, str]:
 
 def _run_nft(args: list[str], *, stdin: str | None = None) -> tuple[int, str]:
     try:
-        result = subprocess.run(
+        result = winproc.run(
             ["nft", *args],
             input=stdin,
             capture_output=True,

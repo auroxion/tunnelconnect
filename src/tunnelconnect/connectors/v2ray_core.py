@@ -32,6 +32,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from tunnelconnect import winproc
 from tunnelconnect.connectors.base import BaseConnector, ConnectorStatus
 from tunnelconnect.core_config import (
     outbound_tags,
@@ -469,7 +470,7 @@ class V2RayCoreConnector(BaseConnector):
         """Ask the core to load the config before anything is started."""
         name = os.path.basename(binary)
         try:
-            result = subprocess.run(
+            result = winproc.run(
                 [binary, *test_args, str(config_path)],
                 capture_output=True, text=True, timeout=_PREFLIGHT_TIMEOUT_SECONDS, check=False,
             )
@@ -508,7 +509,7 @@ class V2RayCoreConnector(BaseConnector):
         self._preflight(binary, test_args, config_path)
 
         self._output.clear()
-        process = subprocess.Popen(
+        process = winproc.popen(
             [binary, *base_args, str(config_path)],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,

@@ -32,6 +32,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from tunnelconnect import winproc
+
 #: Public resolvers, addressed by IP so nothing has to be resolved to reach
 #: them. They are carried by the tunnel; the LAN resolver never is.
 PUBLIC_RESOLVERS: tuple[str, ...] = ("1.1.1.1", "9.9.9.9")
@@ -70,7 +72,7 @@ def _state_path(state_dir: Path | None) -> Path:
 
 def _run(command: list[str]) -> tuple[int, str]:
     try:
-        result = subprocess.run(command, capture_output=True, text=True,
+        result = winproc.run(command, capture_output=True, text=True,
                                 timeout=_COMMAND_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)

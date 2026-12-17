@@ -7,7 +7,6 @@ import os
 import shlex
 import shutil
 import socket
-import subprocess
 import threading
 import time
 import typing
@@ -21,7 +20,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 import tunnelcodec  # noqa: E402
 import tunnelconnect  # noqa: E402
-from tunnelconnect import killswitch, loader, system_proxy  # noqa: E402
+from tunnelconnect import killswitch, loader, system_proxy, winproc  # noqa: E402
 from tunnelconnect.config_creator import ConfigCreatorWindow  # noqa: E402
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector  # noqa: E402
 from tunnelconnect.dependencies import check_profile_dependencies  # noqa: E402
@@ -489,7 +488,7 @@ class MainWindow(Adw.ApplicationWindow):
 
     def _edit_config_worker(self, command: list[str], path: Path) -> None:
         try:
-            process = subprocess.Popen([*command, str(path)])
+            process = winproc.popen([*command, str(path)])
             process.wait()
             json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError) as exc:

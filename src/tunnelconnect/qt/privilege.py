@@ -43,6 +43,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+from tunnelconnect import winproc
+
 _JOB = "job.json"
 _STATUS = "status.jsonl"
 _PID = "helper.pid"
@@ -242,7 +244,7 @@ class PrivilegedSession:
 
     def _start_pkexec(self, elevation: Elevation) -> None:
         try:
-            self._process = subprocess.Popen(
+            self._process = winproc.popen(
                 list(elevation.command),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

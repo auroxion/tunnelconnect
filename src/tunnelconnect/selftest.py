@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tunnelconnect import __version__, bundled
+from tunnelconnect import __version__, bundled, winproc
 
 #: Every core the app can drive. Missing ``xray`` means no v2ray-family config
 #: can connect; missing ``sing-box`` means no full-device tunnel.
@@ -24,7 +24,7 @@ CORE_NAMES = ("xray", "sing-box")
 
 def _version_line(binary: str) -> str:
     try:
-        result = subprocess.run([binary, "version"], capture_output=True, text=True, timeout=20)
+        result = winproc.run([binary, "version"], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError) as exc:
         return f"could not run it: {exc}"
     output = (result.stdout or result.stderr or "").strip().splitlines()

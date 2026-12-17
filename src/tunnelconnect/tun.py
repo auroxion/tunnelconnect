@@ -11,6 +11,8 @@ import queue
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,8 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
+
+from tunnelconnect import winproc
 
 TUN_INTERFACE = "tunnelconnect0"
 TUN_ADDRESS = "172.19.0.1/30"
@@ -47,8 +51,6 @@ _DNS_SERVER_DOH = "https://1.1.1.1/dns-query"
 #: The address the route check asks about, so "which interface would this go
 #: out of" is the same question on both platforms.
 _ROUTE_PROBE_ADDRESS = "1.1.1.1"
-#: PowerShell is a cold start, not a syscall: give it room before giving up.
-_WINDOWS_ROUTE_TIMEOUT_SECONDS = 20.0
 
 _STARTUP_TIMEOUT_SECONDS = 10.0
 _INTERFACE_GONE_TIMEOUT_SECONDS = 5.0
@@ -84,7 +86,7 @@ def _sing_box_version_tuple() -> tuple[int, int, int] | None:
     if binary is None:
         return None
     try:
-        result = subprocess.run(
+        result = winproc.run(
             [binary, "version"], capture_output=True, text=True, timeout=_IP_COMMAND_TIMEOUT_SECONDS, check=False
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -221,7 +223,7 @@ def build_tun_config(
 
 def _run_ip(*args: str) -> tuple[int, str]:
     try:
-        result = subprocess.run(
+        result = winproc.run(
             ["ip", *args], capture_output=True, text=True, timeout=_IP_COMMAND_TIMEOUT_SECONDS, check=False
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -235,26 +237,67 @@ def interface_present(interface: str = TUN_INTERFACE) -> bool:
     Linux answers from ``/sys``. Windows has no such tree, and asking there used
     to return False for a working tunnel, which the health probe then reported
     as "tunnel_down": a connect that worked and was torn down as broken.
+
+    Windows is asked through the IP Helper API rather than a console program:
+    this runs on every health check, and a child process there means a window on
+    screen every twenty seconds.
     """
     if sys.platform == "win32":
-        return windows_interface_present(interface)
+        index, _detail = windows_interface_index(interface)
+        return index is not None
     return Path(f"/sys/class/net/{interface}").exists()
 
 
-def windows_interface_present(name: str = TUN_INTERFACE) -> bool:
-    """Ask netsh, which is present on every Windows install.
+# -- Windows: the IP Helper API, so nothing has to be started ----------------
 
-    The name has to appear in the table and netsh has to exit 0: an adapter that
-    netsh does not know about is not there, whatever a stale route says.
+_IPHLPAPI: object | None = None
+
+
+def _iphlpapi():
+    """Load ``iphlpapi.dll`` once, declaring the two calls used here.
+
+    ``if_nametoindex`` turns the adapter name sing-box was given into the index
+    the kernel uses, and ``GetBestInterface`` says which interface Windows would
+    send a given address out of. Neither needs a process, which is the point.
     """
+    global _IPHLPAPI
+    if _IPHLPAPI is None:
+        library = ctypes.WinDLL("iphlpapi.dll")  # type: ignore[attr-defined]
+        library.if_nametoindex.argtypes = [ctypes.c_char_p]
+        library.if_nametoindex.restype = ctypes.c_ulong
+        library.GetBestInterface.argtypes = [ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
+        library.GetBestInterface.restype = ctypes.c_ulong
+        _IPHLPAPI = library
+    return _IPHLPAPI
+
+
+def windows_interface_index(name: str = TUN_INTERFACE) -> tuple[int | None, str]:
+    """The interface index Windows knows this adapter by, or None when it has none."""
     try:
-        result = subprocess.run(
-            ["netsh", "interface", "show", "interface", f"name={name}"],
-            capture_output=True, text=True, timeout=_IP_COMMAND_TIMEOUT_SECONDS, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and name.lower() in (result.stdout or "").lower()
+        library = _iphlpapi()
+        index = int(library.if_nametoindex(name.encode("ascii", "replace")))
+    except (OSError, AttributeError, TypeError) as exc:
+        return None, f"the IP Helper API could not be asked: {exc}"
+    if index <= 0:
+        return None, f"Windows has no interface named {name}"
+    return index, f"{name} is interface index {index}"
+
+
+def windows_best_interface(destination: str) -> tuple[int | None, str]:
+    """The interface index Windows would send traffic for ``destination`` out of."""
+    try:
+        library = _iphlpapi()
+        address = struct.unpack("!I", socket.inet_aton(destination))[0]
+        best = ctypes.c_ulong(0)
+        code = int(library.GetBestInterface(ctypes.c_ulong(address), ctypes.byref(best)))
+    except (OSError, AttributeError, TypeError) as exc:
+        return None, f"the IP Helper API could not be asked: {exc}"
+    if code != 0:
+        return None, f"GetBestInterface returned {code}"
+    index = int(best.value)
+    if index <= 0:
+        return None, "Windows named no interface for that address"
+    return index, f"Windows would send it out interface index {index}"
 
 
 def _route_table_for_interface(interface: str = TUN_INTERFACE) -> str | None:
@@ -295,48 +338,35 @@ def route_present(interface: str = TUN_INTERFACE) -> tuple[bool, str]:
 
 
 def _windows_route_present(interface: str) -> tuple[bool, str]:
-    """Ask Windows which adapter it would send the probe address out of.
+    """Ask Windows which interface it would send the probe address out of.
 
     Deliberately not "is there a 0.0.0.0/0 route on the adapter": a tunnel that
     routes with the split-default trick (0.0.0.0/1 plus 128.0.0.0/1) has no
     such entry and would read as unrouted while working perfectly. The best
-    route for one address is the same question the health probe then asks by
+    interface for one address is the same question the health probe then asks by
     connecting to it.
+
+    Two IP Helper calls, no process: this runs on every health check, and a
+    console program here would flash a window each time.
     """
-    alias, detail = _windows_best_route_alias(_ROUTE_PROBE_ADDRESS)
-    if alias is None:
+    route_index, route_detail = windows_best_interface(_ROUTE_PROBE_ADDRESS)
+    if route_index is None:
         # Not knowing is not the same as knowing it is wrong. The traffic probe
         # that follows still has to pass, so a machine where this cannot be
         # asked is not refused a connect over it.
         return True, (
-            f"which adapter Windows would use for {_ROUTE_PROBE_ADDRESS} could not be read "
-            f"({detail}); the traffic probe decides"
+            f"which interface Windows would use for {_ROUTE_PROBE_ADDRESS} could not be read "
+            f"({route_detail}); the traffic probe decides"
         )
-    if alias.strip().lower() == interface.strip().lower():
-        return True, f"traffic to {_ROUTE_PROBE_ADDRESS} goes out {interface}"
-    return False, f"traffic to {_ROUTE_PROBE_ADDRESS} goes out {alias}, not {interface}"
-
-
-def _windows_best_route_alias(destination: str) -> tuple[str | None, str]:
-    """The adapter Windows would use for one address, or None when it cannot say."""
-    command = [
-        "powershell", "-NoProfile", "-NonInteractive", "-Command",
-        f"(Find-NetRoute -RemoteIPAddress {destination} | Select-Object -First 1).InterfaceAlias",
-    ]
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True,
-            timeout=_WINDOWS_ROUTE_TIMEOUT_SECONDS, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return None, f"PowerShell could not be asked: {exc}"
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
-        return None, detail.splitlines()[0][:200] if detail else f"exit {result.returncode}"
-    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
-    if not lines:
-        return None, "Windows named no adapter for that address"
-    return lines[0], "asked Windows for the best route"
+    interface_index, interface_detail = windows_interface_index(interface)
+    if interface_index is None:
+        return False, f"traffic cannot be routed through {interface}: {interface_detail}"
+    if route_index == interface_index:
+        return True, f"traffic to {_ROUTE_PROBE_ADDRESS} goes out {interface} (interface index {route_index})"
+    return False, (
+        f"traffic to {_ROUTE_PROBE_ADDRESS} goes out interface index {route_index}, "
+        f"not {interface} (index {interface_index})"
+    )
 
 
 def wait_interface_gone(interface: str = TUN_INTERFACE, timeout: float = _INTERFACE_GONE_TIMEOUT_SECONDS) -> bool:
@@ -437,7 +467,7 @@ class _ChildSpawner:
         while True:
             argv, expected_parent, outcome, done = self._requests.get()
             try:
-                outcome["process"] = subprocess.Popen(
+                outcome["process"] = winproc.popen(
                     argv,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
@@ -573,7 +603,7 @@ class TunBridge:
         if self._config_path is None:
             return
         try:
-            result = subprocess.run(
+            result = winproc.run(
                 [binary, "check", "-c", str(self._config_path)],
                 capture_output=True,
                 text=True,

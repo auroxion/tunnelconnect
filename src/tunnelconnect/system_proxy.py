@@ -27,12 +27,14 @@ import shutil
 import subprocess
 import sys
 
+from tunnelconnect import winproc
+
 _SUBPROCESS_TIMEOUT_SECONDS = 5.0
 
 
 def _run(args: list[str]) -> tuple[bool, str]:
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS, check=False)
+        result = winproc.run(args, capture_output=True, text=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"failed to run {args[0]}: {exc}"
     if result.returncode != 0:
@@ -43,7 +45,7 @@ def _run(args: list[str]) -> tuple[bool, str]:
 
 def _run_output(args: list[str]) -> tuple[bool, str]:
     try:
-        result = subprocess.run(args, capture_output=True, text=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS, check=False)
+        result = winproc.run(args, capture_output=True, text=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"failed to run {args[0]}: {exc}"
     if result.returncode != 0:
