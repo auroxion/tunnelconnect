@@ -23,6 +23,7 @@ from tunnelconnect.qt.icons import (  # noqa: F401 - re-exported for callers and
     tray_icon,
     tray_icon_candidates,
 )
+from tunnelconnect.qt.privilege import StartupPrivileges
 from tunnelconnect.qt.session import SessionController
 from tunnelconnect.qt.window import MainWindow
 
@@ -217,6 +218,11 @@ def run(argv: list[str] | None = None) -> int:
         from tunnelconnect.privileged import main as helper_main
 
         return helper_main(rest)
+    # ``--smoke`` builds everything a launch builds and leaves immediately. It
+    # exists because ``--selftest`` only inspects the bundle: it never
+    # constructs the window, so a build that crashed on the first line of
+    # startup still passed it. This is the cheap end-to-end a CI job can run.
+    smoke = "--smoke" in arguments
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("paramiko.transport").disabled = True
     _set_windows_app_id()
@@ -238,7 +244,13 @@ def run(argv: list[str] | None = None) -> int:
     # the window has to stay unelevated or Explorer could not drop a config on it.
     # Linux asks at the first connect instead. Either way it is asked once.
     controller = SessionController()
-    startup = controller.start_privileges_at_launch()
+    if smoke:
+        # Elevation is a prompt with a person in front of it, so a smoke run
+        # says plainly that it skipped that step rather than pretending.
+        print("smoke: skipping the elevation prompt; everything after it is built for real")
+        startup = StartupPrivileges(detail="smoke run: privileges were not requested")
+    else:
+        startup = controller.start_privileges_at_launch()
 
     window = MainWindow(controller, blocked_reason=startup.blocked_reason)
 
@@ -262,6 +274,9 @@ def run(argv: list[str] | None = None) -> int:
     heartbeat.timeout.connect(lambda: None)  # let Python signal handlers run
 
     app.aboutToQuit.connect(window.shutdown)
+    if smoke:
+        print(f"smoke: window built ({window.width()}x{window.height()}), handlers installed, exiting")
+        QTimer.singleShot(0, app.quit)
     return app.exec()
 
 

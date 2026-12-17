@@ -12,8 +12,10 @@ does not exist there, and a ``preexec_fn`` that Windows refuses outright.
 
 from __future__ import annotations
 
+import os
 import signal
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -23,6 +25,29 @@ from tunnelconnect.profile import ConnectionKind, ConnectionProfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "tunnelconnect"
+
+#: A child that looks like Windows to this code: the interpreter has no SIGHUP.
+#: Run through the real startup path, this is the crash the Windows build hit.
+NO_SIGHUP = """
+import signal, sys
+if hasattr(signal, "SIGHUP"):
+    del signal.SIGHUP
+from tunnelconnect.qt.app import run
+sys.exit(run(["TunnelConnect", "--smoke"]))
+"""
+
+
+def _start_app(arguments: list[str], *, code: str | None = None) -> subprocess.CompletedProcess:
+    """Start the real app entry point, offscreen, and let it leave on its own."""
+    environment = {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "PYTHONPATH": os.pathsep.join([str(ROOT / "src"), str(ROOT / "src" / "tunnelcodec" / "src")]),
+        "XDG_CONFIG_HOME": os.environ.get("XDG_CONFIG_HOME", "/tmp/tunnelconnect-tests"),
+    }
+    command = [sys.executable, "-c", code] if code else [sys.executable, "-m", "tunnelconnect.qt", *arguments]
+    return subprocess.run(command, capture_output=True, text=True, env=environment, timeout=180, check=False)
+
 
 def _completed(returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess:
     return subprocess.CompletedProcess(args=["fake"], returncode=returncode, stdout=stdout, stderr=stderr)
@@ -66,6 +91,22 @@ def test_a_platform_that_refuses_a_signal_does_not_stop_the_app(monkeypatch):
 
     assert lifetime.install_handlers(lambda _name: None) == []
     assert lifetime.install_stop_handlers(__import__("threading").Event()) == []
+
+
+def test_the_app_starts_and_leaves_cleanly():
+    """The launch path a CI job can actually run: build everything, then quit."""
+    result = _start_app(["--smoke"])
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "window built (340x480)" in result.stdout
+
+
+def test_the_app_starts_on_a_platform_without_sighup():
+    """The Windows crash, reproduced and fixed: no SIGHUP, no None, no crash."""
+    result = _start_app([], code=NO_SIGHUP)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "window built" in result.stdout
 
 
 def test_saving_profiles_works_on_a_platform_without_os_fchmod(tmp_path, monkeypatch):
