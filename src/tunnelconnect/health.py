@@ -51,6 +51,52 @@ PROBE_ADDRESS = "1.1.1.1"
 PROBE_PORT = 443
 
 
+#: The resolver the probe asks by address, so no resolver configuration is in
+#: the way. It is the same one the tunnel's DNS module answers with.
+DNS_PROBE_SERVER = "1.1.1.1"
+
+
+def _build_dns_query(name: str, identifier: int = 0x5453) -> bytes:
+    """One A-record question, built by hand so no resolver is involved."""
+    labels = b"".join(
+        bytes([len(part)]) + part.encode("ascii")
+        for part in name.rstrip(".").split(".")
+        if part
+    )
+    header = identifier.to_bytes(2, "big") + b"\x01\x00" + b"\x00\x01" + b"\x00\x00" + b"\x00\x00" + b"\x00\x00"
+    return header + labels + b"\x00" + b"\x00\x01" + b"\x00\x01"
+
+
+def dns_query_by_address(
+    name: str, *, server: str = DNS_PROBE_SERVER, port: int = 53, timeout: float = 4.0,
+) -> tuple[bool, str]:
+    """Ask a resolver by address, over UDP, without the system resolver.
+
+    A failed system lookup and a core that does not answer port 53 fail for
+    different reasons, and the message has to say which one happened. This asks
+    the tunnel directly, with no resolver configuration in the way.
+    """
+    query = _build_dns_query(name)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.sendto(query, (server, port))
+            reply, _address = sock.recvfrom(512)
+    except socket.timeout:
+        return False, f"no reply to a DNS query for {name} sent to {server}:{port} through the tunnel"
+    except OSError as exc:
+        return False, f"a DNS query for {name} to {server}:{port} through the tunnel failed: {exc}"
+    if len(reply) < 12 or reply[:2] != query[:2]:
+        return False, f"the reply to a DNS query for {name} did not match the question"
+    rcode = reply[3] & 0x0F
+    answers = int.from_bytes(reply[6:8], "big")
+    if rcode:
+        return False, f"{server}:{port} answered the DNS query for {name} with error code {rcode}"
+    if not answers:
+        return False, f"{server}:{port} answered the DNS query for {name} with no addresses"
+    return True, f"{server}:{port} answered a DNS query for {name} through the tunnel"
+
+
 def tunnel_carries_traffic(timeout: float = 4.0) -> tuple[bool, str]:
     """Whether the tunnel passes packets at all, asked by address.
 
@@ -60,7 +106,10 @@ def tunnel_carries_traffic(timeout: float = 4.0) -> tuple[bool, str]:
     """
     try:
         with socket.create_connection((PROBE_ADDRESS, PROBE_PORT), timeout=timeout):
-            return True, f"{PROBE_ADDRESS}:{PROBE_PORT} answered through the tunnel"
+            # The tunnel accepted the connection. That proves the packets reach
+            # it, not that the far end answered: the resolver query is what
+            # proves something came back.
+            return True, f"{PROBE_ADDRESS}:{PROBE_PORT} accepted a connection through the tunnel"
     except socket.timeout:
         return False, f"a connection to {PROBE_ADDRESS}:{PROBE_PORT} through the tunnel timed out"
     except OSError as exc:
@@ -95,11 +144,22 @@ def check_through_tun(
         addresses = socket.getaddrinfo(target_host, target_port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         where = resolver.describe_current(interface)
+        answered, answer_detail = dns_query_by_address(target_host)
+        if answered:
+            # The core answers DNS; the system is not asking it. That is resolver
+            # state, not a tunnel problem, and saying so stops the reader looking
+            # in the wrong place.
+            return HealthResult(
+                False, None, "dns",
+                f"the tunnel carries traffic ({carries_detail}) and answers DNS itself ({answer_detail}), but the "
+                f"system lookup of {target_host} failed ({exc}), so the resolver the system is using is not "
+                f"reaching the tunnel. It is set to {where}",
+            )
         return HealthResult(
             False, None, "dns",
-            f"the tunnel carries traffic ({carries_detail}) but the lookup of {target_host} was not "
-            f"answered: {exc}. The resolver was moved into the tunnel ({where}) and nothing answered the "
-            "query there",
+            f"the tunnel carries traffic ({carries_detail}) but the lookup of {target_host} was not answered "
+            f"({exc}), and a DNS query sent straight to {DNS_PROBE_SERVER}:53 through the tunnel was not "
+            f"answered either ({answer_detail}), so the tunnel is not answering DNS: {where}",
         )
     # The TUN carries IPv4 only, so an AAAA answer would only add a timeout.
     ipv4_addresses = [info for info in addresses if info[0] == socket.AF_INET]

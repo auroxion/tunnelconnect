@@ -177,7 +177,7 @@ def classify_failure(profile: ConnectionProfile | None, message: str) -> Connect
         return ConnectError("no TUN device", text)
     if "the tunnel is not passing traffic" in lowered:
         return ConnectError("tunnel not passing traffic", text)
-    if "was not answered" in lowered or "resolver was moved into the tunnel" in lowered:
+    if "was not answered" in lowered or "not reaching the tunnel" in lowered or "is not answering dns" in lowered:
         return ConnectError("DNS did not answer", text)
     if "timed out" in lowered or "timeout" in lowered:
         return ConnectError("timed out", text)

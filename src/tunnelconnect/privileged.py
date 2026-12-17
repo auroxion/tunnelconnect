@@ -232,14 +232,17 @@ class _WindowsTun:
         # back to the connector, and dials itself: the log fills with the server's
         # address and nothing, DNS included, ever gets an answer.
         excluded = excluded_addresses(self.job)
+        # The same builder, the same arguments as the POSIX bridge, with the
+        # adapter name as the only difference. Two config builders is how the
+        # server-address exclusion went missing on Windows once already.
         config = build_tun_config(
             upstream_host=self.job["upstream_host"],
             upstream_port=int(self.job["upstream_port"]),
             upstream_supports_udp=bool(self.job.get("upstream_supports_udp", True)),
             sing_box_version=_sing_box_version_tuple(),
             exclude_addresses=excluded,
+            interface_name=self.interface,
         )
-        config["inbounds"][0]["interface_name"] = self.interface
         directory = Path(self.job["session_dir"])
         self._config_path = directory / "sing-box-windows.json"
         self._config_path.write_text(json.dumps(config), encoding="utf-8")

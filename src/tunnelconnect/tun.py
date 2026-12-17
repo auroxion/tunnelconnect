@@ -118,6 +118,7 @@ def build_tun_config(
     upstream_supports_udp: bool = True,
     sing_box_version: tuple[int, int, int] | None = None,
     exclude_addresses: Sequence[str] = (),
+    interface_name: str = TUN_INTERFACE,
 ) -> dict[str, object]:
     """Build the sing-box TUN configuration without starting a process.
 
@@ -154,7 +155,7 @@ def build_tun_config(
     inbound: dict[str, object] = {
         "type": "tun",
         "tag": "tun-in",
-        "interface_name": TUN_INTERFACE,
+        "interface_name": interface_name,
         "address": [TUN_ADDRESS],
         "auto_route": True,
         "strict_route": True,
