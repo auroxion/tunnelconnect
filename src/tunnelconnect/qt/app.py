@@ -210,6 +210,14 @@ def run(argv: list[str] | None = None) -> int:
         from tunnelconnect.selftest import main as selftest
 
         return selftest()
+    if "--privileged-helper" in arguments:
+        # Running as the elevated helper under pkexec on Linux. Skip the GUI
+        # and run the privileged loop directly.
+        idx = arguments.index("--privileged-helper")
+        rest = arguments[idx + 1:]
+        from tunnelconnect.privileged import main as helper_main
+
+        return helper_main(rest)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("paramiko.transport").disabled = True
     _set_windows_app_id()

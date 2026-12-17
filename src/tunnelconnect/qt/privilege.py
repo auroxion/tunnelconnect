@@ -22,6 +22,12 @@ elevation routes hand the child a fresh environment: ``pkexec`` clears the
 environment and Windows builds one from the consent process, so a PYTHONPATH
 that works in the parent proves nothing about the child. The module puts its own
 package root on ``sys.path`` when it is run as a file.
+
+On Linux when packaged as an AppImage, ``sys.executable`` lives inside the
+FUSE mount, which pkexec cannot access. In that case pkexec is run on the
+``.AppImage`` file itself (which is on disk and accessible) with a
+``--privileged-helper`` flag that tells the frozen binary to run the helper
+loop instead of the GUI.
 """
 
 from __future__ import annotations
@@ -72,6 +78,26 @@ class StartupPrivileges:
 
 # -- where the helper lives, and where the two of them meet --------------------
 
+
+def _appimage_path() -> str | None:
+    """The path to the .AppImage file if running from one, else None.
+
+    The AppImage runtime sets ``APPIMAGE`` to the on-disk path of the bundle,
+    which pkexec can access. ``sys.executable`` inside an AppImage points at the
+    bootloader inside the FUSE mount, which pkexec cannot read.
+    """
+    appimage = os.environ.get("APPIMAGE")
+    if appimage:
+        return appimage
+    try:
+        exe = Path(sys.executable).resolve()
+        if exe.suffix == ".AppImage":
+            return str(exe)
+    except OSError:  # pragma: no cover - a deleted interpreter
+        pass
+    return None
+
+
 def helper_path() -> Path:
     """The helper's own file, so it can be started by path and not by module name."""
     return Path(__file__).resolve().parents[1] / "privileged.py"
@@ -107,24 +133,29 @@ def elevation_command(session_dir: Path) -> Elevation:
     """How to start the helper elevated on this platform."""
     if sys.platform.startswith("linux"):
         pkexec = shutil.which("pkexec")
-        sudo = shutil.which("sudo")
-        commands: list[tuple[str, ...]] = []
-        if pkexec is not None:
-            commands.append(
-                (pkexec, sys.executable, str(helper_path()), *_helper_arguments(session_dir))
-            )
-        if sudo is not None:
-            commands.append(
-                (sudo, sys.executable, str(helper_path()), *_helper_arguments(session_dir))
-            )
-        if not commands:
+        if pkexec is None:
             return Elevation(
                 False,
-                "neither pkexec nor sudo is available; TunnelConnect needs one of them "
-                "to start the privileged helper for full-device routing",
+                "pkexec is missing; install polkit (package 'polkit' or 'policykit-1') so TunnelConnect "
+                "can ask for permission once",
             )
-        detail = "elevation through " + " / ".join(c[0] for c in commands)
-        return Elevation(True, detail, tuple(commands))
+        appimage = _appimage_path()
+        if appimage:
+            # pkexec runs on the .AppImage file itself (on disk, accessible) rather
+            # than sys.executable (inside the FUSE mount, which pkexec cannot read).
+            # The frozen binary detects --privileged-helper and runs the helper
+            # loop instead of the GUI.
+            return Elevation(
+                True,
+                f"elevation through {pkexec}",
+                (pkexec, appimage, "--privileged-helper", *_helper_arguments(session_dir)),
+            )
+        # Source/dev install: run the helper module directly through Python.
+        return Elevation(
+            True,
+            f"elevation through {pkexec}",
+            (pkexec, sys.executable, str(helper_path()), *_helper_arguments(session_dir)),
+        )
     if sys.platform == "win32":
         if getattr(sys, "frozen", False):
             # A packaged build ships the helper as its own executable, which is the
@@ -138,7 +169,6 @@ def elevation_command(session_dir: Path) -> Elevation:
         False,
         f"{sys.platform}: full-device routing is implemented for Linux and Windows only",
     )
-
 
 class PrivilegedSession:
     """Owns the helper process and the session directory it works in."""
@@ -211,23 +241,16 @@ class PrivilegedSession:
                              "the permission prompt was not answered in time; connect again to retry")
 
     def _start_pkexec(self, elevation: Elevation) -> None:
-        """Try each elevation command in order until one starts the helper."""
-        last_error: OSError | None = None
-        for command in elevation.command:
-            try:
-                self._process = subprocess.Popen(
-                    list(command),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    cwd=str(self.directory),
-                )
-                return
-            except OSError as exc:
-                last_error = exc
-        if last_error is not None:
-            raise PrivilegeError("elevation failed", f"could not run elevation command: {last_error}") from last_error
-        raise PrivilegeError("elevation failed", "no elevation command available")
+        try:
+            self._process = subprocess.Popen(
+                list(elevation.command),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=str(self.directory),
+            )
+        except OSError as exc:
+            raise PrivilegeError("elevation failed", f"could not run elevation command: {exc}") from exc
 
     def _start_windows(self, elevation: Elevation) -> None:  # pragma: no cover - needs Windows
         """UAC through ShellExecuteW. The helper gets its own cwd and arguments.

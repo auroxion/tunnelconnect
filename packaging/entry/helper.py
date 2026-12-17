@@ -2,8 +2,9 @@
 
 On Windows this is the executable that carries ``requireAdministrator`` in its
 manifest (``packaging/windows/helper.manifest``); the window stays unelevated.
-On Linux the helper is this same frozen binary started through pkexec with
-``--session-dir``.
+On Linux the helper is the same frozen binary started through pkexec with the
+``--privileged-helper`` flag, which tells it to run the helper loop instead of
+the GUI.
 """
 
 import sys
