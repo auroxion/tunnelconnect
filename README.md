@@ -1,6 +1,6 @@
 # <img src="packaging/icons/dev.tunnelconnect.transparent.svg" width="32" height="32" alt="TunnelConnect icon"> TunnelConnect
 
-TunnelConnect is a desktop client for importing tunnel configuration files and connecting through SSH payloads, local SOCKS/HTTP relays, or a V2Ray-family core. The window is built with Qt (PySide6) and runs on Linux and Windows; the original GTK4/libadwaita window is still in the tree as `tunnelconnect-gtk`.
+TunnelConnect is a desktop client for importing tunnel configuration files and connecting through SSH payloads, local SOCKS/HTTP relays, or a V2Ray-family core. The window is built with Qt (PySide6) and runs on Linux and Windows.
 
 The project bundles the local [`tunnelcodec`](src/tunnelcodec) library in the application distribution. 
 
@@ -16,10 +16,6 @@ TunnelConnect requires:
 - `cryptography` 50 or newer. It arrives through Paramiko and is pinned here as well, so a resolver cannot fall
   back to a build with a known advisory.
 - `pycryptodome` and `msgpack` 1.2.3 or newer (installed automatically with the Python package)
-- GTK 4, libadwaita 1 and PyGObject 3.46 or newer only for the old GTK window (`pip install ".[gtk]"`)
-
-The following are optional, depending on the connection type:
-
 - `xray` or `v2ray` on `PATH` for VMess, VLESS, and Trojan profiles when running outside the AppImage
 - `sing-box` and `/dev/net/tun` for full-device Linux VPN routing when running outside the AppImage
 - `ayatana-appindicator` for tray support on desktop environments that provide it
@@ -70,12 +66,6 @@ Build an AppImage from a checkout with:
 ```bash
 ./scripts/build-appimage.sh
 ```
-
-The AppImage build bundles the Python application, codec, Paramiko SSH support,
-EHI support, both `xray` and `v2ray` runtimes, and the GTK4/libadwaita native
-libraries and typelibs found on the build host. It requires a Linux build host
-with GTK4, libadwaita, `linuxdeploy`, `curl`, and `unzip` installed. The build
-host's GTK/libadwaita versions are the ones shipped in the resulting image.
 
 TunnelConnect uses full-device TUN routing by default. The bundled `sing-box`
 runtime creates a Linux TUN interface and routes system traffic through the
@@ -160,20 +150,6 @@ Decoded profiles are normalized into connection profiles. A decoded configuratio
 
 The AppImage bundles `xray`, `v2ray`, and `sing-box`. Source and wheel installs
 must provide the required runtime binaries on `PATH`.
-
-### When a connection fails
-
-The generated core config is checked before the core is started: every routing
-rule must have a matcher, every rule must name an outbound that exists, and the
-core is asked to load the config (`xray run -test`) before the real run. A
-config the core refuses is reported once, with the core's own words, instead of
-being retried four times.
-
-The exact config and the core's output are written to the session directory, and
-the log names the path. On Linux that is
-`$TMPDIR/tunnelconnect/session-<pid>/`; on Windows it is
-`%ProgramData%\TunnelConnect\session-<pid>\`. A failure there leaves
-`xray-config.json`, `xray-config-<time>.json` and `xray-output-<time>.log`.
 
 ### DNS while connected
 
