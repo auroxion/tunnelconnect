@@ -44,18 +44,15 @@ jobs:
       - uses: astral-sh/setup-uv@v4
       - name: Install Inno Setup
         run: choco install innosetup --yes
-      - name: Build Windows portable package
+      - name: Build the Windows app and installer
         run: powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
       - name: Smoke test the window
         # --selftest only inspects the bundle and never builds the window, so a
         # build that crashed on its first startup line still passed it. This
         # builds everything a launch builds and exits without a window.
         run: .\dist\TunnelConnect\TunnelConnect.exe --smoke
-      - uses: actions/upload-artifact@v4
-        with:
-          name: tunnelconnect-windows
-          path: 'TunnelConnect-*-windows-x64.zip'
-          if-no-files-found: error
+      # The installer is the only Windows artefact: the app folder is built and
+      # checked here, then packed by Inno Setup.
       - uses: actions/upload-artifact@v4
         with:
           name: tunnelconnect-windows-installer
@@ -70,9 +67,6 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: tunnelconnect-appimage
-      - uses: actions/download-artifact@v4
-        with:
-          name: tunnelconnect-windows
       - uses: actions/download-artifact@v4
         with:
           name: tunnelconnect-windows-installer

@@ -4,7 +4,7 @@ Two artefacts come out of one tree, both from `.github/workflows/release.yml`:
 
 | Artefact | Shape | Runs on a machine with |
 | --- | --- | --- |
-| `TunnelConnect-<version>-windows-x64.zip` | folder: `TunnelConnect.exe`, `TunnelConnectHelper.exe`, `_internal/`, `cores/` | no Python, no Qt, no cores installed |
+| `TunnelConnect-<version>-windows-x64-setup.exe` | installer (Inno Setup) around the folder `TunnelConnect.exe`, `TunnelConnectHelper.exe`, `_internal/`, `cores/` | no Python, no Qt, no cores installed |
 | `TunnelConnect-<version>-x86_64.AppImage` | one file | no Python, no Qt, no cores installed |
 
 Both carry the Python interpreter, PySide6 and its Qt plugins, the Python

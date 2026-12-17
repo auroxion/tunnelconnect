@@ -1,4 +1,4 @@
-# Build the Windows portable folder for TunnelConnect.
+# Build the Windows app and its installer for TunnelConnect.
 #
 # For anyone who has never seen this repository:
 #
@@ -11,11 +11,17 @@
 #     (winget install --id=astral-sh.uv -e)
 #   - An internet connection the first time: the build downloads the Python
 #     packages and the two core binaries, and checks their hashes.
+#   - Inno Setup, which compiles the installer: https://jrsoftware.org/isdl.php
+#     (winget install --id=JRSoftware.InnoSetup -e, or choco install innosetup)
 #   - About 1 GB of free disk space.
 #
 # What you get, in the folder you ran it from:
-#   dist\TunnelConnect\                        the portable folder
-#   TunnelConnect-<version>-windows-x64.zip    the same folder, zipped
+#   dist\TunnelConnect\                             the built app and its cores
+#   TunnelConnect-<version>-windows-x64-setup.exe   the installer, built from it
+#
+# The installer is the deliverable; the folder is what it is built from, and what
+# the selftest and the smoke run check before anything is packaged. There is no
+# zip of the folder any more.
 #
 # Nothing is installed system-wide and no administrator rights are needed to
 # build. The built app asks for them at start, because full-device routing needs
@@ -41,62 +47,46 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 $pythonVersion = if ($env:PYTHON_VERSION) { $env:PYTHON_VERSION } else { "3.10" }
 Write-Host "Python: $pythonVersion (the version the lockfile is resolved for)"
 
-Write-Host "`n[1/4] Installing the locked dependencies..."
+Write-Host "`n[1/5] Installing the locked dependencies..."
 uv sync --frozen --group build --no-editable --python $pythonVersion --reinstall-package tunnelconnect
 if ($LASTEXITCODE -ne 0) { Fail "could not install the Python dependencies." "Check the network, then run: uv sync --frozen --group build --no-editable --python $pythonVersion" }
 
-Write-Host "`n[2/4] Downloading and verifying the core binaries (xray, sing-box)..."
+Write-Host "`n[2/5] Downloading and verifying the core binaries (xray, sing-box)..."
 .\.venv\Scripts\python.exe scripts\fetch-cores.py --platform windows-x64
 if ($LASTEXITCODE -ne 0) { Fail "the core binaries could not be fetched or did not match their hashes." "Check the network; the pins and hashes are in packaging\cores.json" }
 
-Write-Host "`n[3/4] Building the portable folder..."
+Write-Host "`n[3/5] Building the app folder..."
 .\.venv\Scripts\python.exe -m PyInstaller --noconfirm --distpath dist --workpath build packaging\pyinstaller\tunnelconnect.spec
 if ($LASTEXITCODE -ne 0) { Fail "PyInstaller failed." "The error above names the missing module or file" }
 
-Write-Host "`n[4/4] Checking the build carries its cores, icons and Qt..."
+Write-Host "`n[4/5] Checking the build carries its cores, icons and Qt, and that the window builds..."
 .\dist\TunnelConnect\TunnelConnect.exe --selftest
 if ($LASTEXITCODE -ne 0) { Fail "the build is missing something it must carry (see the lines above)." "Delete dist and build, then run this script again" }
+# Both guards run before anything is packaged: --selftest inspects the bundle and
+# never builds the window, while --smoke builds everything a launch builds and
+# exits. A build that fails either must not reach the installer.
+.\dist\TunnelConnect\TunnelConnect.exe --smoke
+if ($LASTEXITCODE -ne 0) { Fail "the built app could not build its window (see the lines above)." "Delete dist and build, then run this script again" }
 
 $version = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
-$name = "TunnelConnect-$version-windows-x64.zip"
-if (Test-Path $name) { Remove-Item $name -Force -ErrorAction SilentlyContinue }
 
-# Ensure no running instance holds files open, then retry the zip (file locks can be transient)
-Get-Process -Name "TunnelConnect" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 2
-
-$attempt = 0
-$maxAttempts = 5
-while ($attempt -lt $maxAttempts) {
-    $attempt++
-    try {
-        Compress-Archive -Path dist\TunnelConnect -DestinationPath $name
-        break
-    } catch {
-        if ($attempt -eq $maxAttempts) { Fail "could not zip the portable folder after $maxAttempts attempts." "Close any running TunnelConnect processes and try again" }
-        Write-Host "Zip attempt $attempt failed, retrying in 2s..." -ForegroundColor Yellow
-        Start-Sleep -Seconds 2
-    }
+Write-Host "`n[5/5] Building the Windows installer..."
+# The installer is the deliverable, so a missing compiler fails the build now
+# instead of leaving a warning and no artefact.
+$iscc = Get-Command iscc -ErrorAction SilentlyContinue
+if (-not $iscc) {
+    Fail "Inno Setup (iscc) is not installed or not on PATH, and it is what builds the Windows installer." "Install it with: winget install --id=JRSoftware.InnoSetup -e (or choco install innosetup), then open a new terminal"
 }
+$installerName = "TunnelConnect-$version-windows-x64-setup.exe"
+if (Test-Path $installerName) { Remove-Item $installerName }
+& iscc /DMyAppVersion=$version packaging\windows\installer.iss
+if ($LASTEXITCODE -ne 0) { Fail "Inno Setup failed to build the installer." "Check the output above" }
 
 Write-Host ""
 Write-Host "Done." -ForegroundColor Green
-Write-Host "  Folder: $root\dist\TunnelConnect"
-Write-Host "  Zip:    $root\$name"
-Write-Host "Run TunnelConnect.exe inside the folder. Windows will ask for administrator"
-Write-Host "rights once, at start: that is the elevated helper, and the window itself"
-Write-Host "stays unelevated so a config file can be dragged onto it."
-
-Write-Host "`n[5/5] Building the Windows installer..."
-$iscc = Get-Command iscc -ErrorAction SilentlyContinue
-if (-not $iscc) {
-    Write-Host "WARNING: Inno Setup (iscc) not found; skipping installer." -ForegroundColor Yellow
-    Write-Host "Install it with: choco install innosetup"
-} else {
-    $installerName = "TunnelConnect-$version-windows-x64-setup.exe"
-    if (Test-Path $installerName) { Remove-Item $installerName }
-    & iscc /DMyAppVersion=$version packaging\windows\installer.iss
-    if ($LASTEXITCODE -ne 0) { Fail "Inno Setup failed to build the installer." "Check the output above" }
-    Write-Host ""
-    Write-Host "  Installer: $root\$installerName" -ForegroundColor Green
-}
+Write-Host "  Folder:    $root\dist\TunnelConnect"
+Write-Host "  Installer: $root\$installerName"
+Write-Host "Run TunnelConnect.exe inside the folder, or install with the setup above."
+Write-Host "Windows will ask for administrator rights once, at start: that is the"
+Write-Host "elevated helper, and the window itself stays unelevated so a config file"
+Write-Host "can be dragged onto it."
