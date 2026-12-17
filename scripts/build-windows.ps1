@@ -60,6 +60,7 @@ if ($LASTEXITCODE -ne 0) { Fail "the build is missing something it must carry (s
 $version = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
 $name = "TunnelConnect-$version-windows-x64.zip"
 if (Test-Path $name) { Remove-Item $name }
+Get-ChildItem -Path dist\TunnelConnect -Recurse -File | ForEach-Object { $_.IsReadOnly = $false }
 Compress-Archive -Path dist\TunnelConnect -DestinationPath $name
 
 Write-Host ""
