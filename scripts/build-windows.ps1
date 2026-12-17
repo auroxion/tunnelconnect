@@ -59,9 +59,25 @@ if ($LASTEXITCODE -ne 0) { Fail "the build is missing something it must carry (s
 
 $version = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
 $name = "TunnelConnect-$version-windows-x64.zip"
-if (Test-Path $name) { Remove-Item $name }
-attrib -R dist\TunnelConnect\*.* /S
-Compress-Archive -Path dist\TunnelConnect -DestinationPath $name
+if (Test-Path $name) { Remove-Item $name -Force -ErrorAction SilentlyContinue }
+
+# Ensure no running instance holds files open, then retry the zip (file locks can be transient)
+Get-Process -Name "TunnelConnect" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 2
+
+$attempt = 0
+$maxAttempts = 5
+while ($attempt -lt $maxAttempts) {
+    $attempt++
+    try {
+        Compress-Archive -Path dist\TunnelConnect -DestinationPath $name
+        break
+    } catch {
+        if ($attempt -eq $maxAttempts) { Fail "could not zip the portable folder after $maxAttempts attempts." "Close any running TunnelConnect processes and try again" }
+        Write-Host "Zip attempt $attempt failed, retrying in 2s..." -ForegroundColor Yellow
+        Start-Sleep -Seconds 2
+    }
+}
 
 Write-Host ""
 Write-Host "Done." -ForegroundColor Green
