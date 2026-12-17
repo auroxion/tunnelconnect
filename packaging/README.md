@@ -55,6 +55,23 @@ is missing:
   write to.
 - Windows: administrator rights for the helper (UAC prompts once, at start).
 
+## Polkit / pkexec on Linux
+
+The elevated helper is started through `pkexec` (polkit) so it can install
+the nftables kill switch and TUN device. On most desktops pkexec prompts for
+your password and grants it, but if your account is not authorized you get:
+
+    authorisation was not granted (pkexec reported 'not authorized')
+
+Install the bundled polkit rule as root so your user can run the helper:
+
+    sudo cp packaging/polkit/90-tunnelconnect-helper.rules /etc/polkit-1/rules.d/
+    sudo systemctl restart polkit
+
+This allows any local user to start `TunnelConnect`/`tunnelconnect` through
+`pkexec` without being denied. After installing, reconnect and the helper
+should start without the authorization error.
+
 ## Signing
 
 Not done yet: the Windows executables are unsigned, so SmartScreen will warn on

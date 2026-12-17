@@ -110,6 +110,16 @@ Disconnecting stops the TUN first, confirms the device is gone, and only then
 removes the kill switch and stops the connector. If the device cannot be
 confirmed gone the rules stay in place on purpose.
 
+The elevated helper is started through `pkexec` (polkit). If you get
+"authorisation was not granted", install the bundled polkit rule:
+
+```bash
+sudo cp packaging/polkit/90-tunnelconnect-helper.rules /etc/polkit-1/rules.d/
+sudo systemctl restart polkit
+```
+
+See `packaging/README.md` for details.
+
 If the application is killed with `SIGKILL`, `sing-box` still dies with it, but
 the nftables table can outlive it and block networking until the next start
 (which takes it over). To clear it by hand:

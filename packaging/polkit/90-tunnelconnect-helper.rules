@@ -1,0 +1,18 @@
+// Polkit rule for TunnelConnect privileged helper.
+// Install to /etc/polkit-1/rules.d/ (as root) so users can run the helper
+// via pkexec for full-device TUN routing without being denied.
+//
+//   sudo cp packaging/polkit/90-tunnelconnect-helper.rules /etc/polkit-1/rules.d/
+//
+// After installing, reload polkit:
+//   sudo systemctl restart polkit
+
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.policykit.exec") {
+        var program = action.lookup("program");
+        if (program && (program.indexOf("TunnelConnect") !== -1 ||
+                        program.indexOf("tunnelconnect") !== -1)) {
+            return polkit.Result.YES;
+        }
+    }
+});
