@@ -54,8 +54,11 @@ from tunnelconnect.tun import (
     TunBridge,
     TunError,
     check_tun_prerequisites,
+    find_tunnel_adapter,
     interface_present,
     remove_stale_interface,
+    windows_adapters,
+    windows_interface_index,
 )
 
 _POLL_SECONDS = 0.1
@@ -207,6 +210,7 @@ class _WindowsTun:
         self.interface = job.get("interface") or TUN_INTERFACE
         self._process: subprocess.Popen[str] | None = None
         self._config_path: Path | None = None
+        self._before: set[str] | None = None
 
     def start(self) -> None:
         from tunnelconnect.tun import _sing_box_version_tuple, build_tun_config  # noqa: PLC0415
@@ -231,22 +235,36 @@ class _WindowsTun:
         directory = Path(self.job["session_dir"])
         self._config_path = directory / "sing-box-windows.json"
         self._config_path.write_text(json.dumps(config), encoding="utf-8")
+        # What Windows had before the core started, so the adapter it creates can
+        # be told apart from everything else even when the name differs.
+        snapshot, problem = windows_adapters()
+        self._before = None if problem else {guid for _name, guid, _index, _status in snapshot if guid}
         self._process = winproc.popen(
             [binary, "run", "-c", str(self._config_path)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
         )
         keep_child_with_us(self._process, self.status.log)
-        deadline = time.monotonic() + 15.0
+        # A cold Wintun start installs a driver and can be slow on a machine that
+        # has just booted; the adapter is the only thing worth waiting for. The
+        # adapters that were there before the core started are the baseline, so
+        # the tunnel is found even if Windows gave it another name.
+        deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline:
             if self._process.poll() is not None:
                 tail = (self._process.stdout.read() or "")[-400:] if self._process.stdout else ""
                 raise TunError(f"sing-box exited during startup (code {self._process.returncode}): {tail}")
-            if interface_present(self.interface):
-                self.status.log(f"windows adapter {self.interface} is up; no kill switch on Windows yet, "
-                                "so a dropped tunnel can fall back to the physical link")
+            found = find_tunnel_adapter(self.interface, self._before)
+            if found is not None:
+                name, index, status = found
+                self.interface = name
+                self.status.log(f"windows adapter {name} is up (index {index}, {status}); no kill switch on "
+                                "Windows yet, so a dropped tunnel can fall back to the physical link")
                 return
             time.sleep(0.2)
-        raise TunError(f"sing-box started but the {self.interface} adapter never appeared")
+        _index, seen = windows_interface_index(self.interface)
+        raise TunError(
+            f"sing-box started but the {self.interface} adapter never appeared within 30s: {seen}"
+        )
 
     def stop(self) -> None:
         process, self._process = self._process, None
@@ -509,6 +527,9 @@ class _Helper:
                 self._bridge = _WindowsTun({**job, "interface": interface}, self.status)
                 self._bridge.start()
                 self._running = True
+                # The name Windows actually gave it, which is what DNS has to be
+                # set on and what the health probe has to look for.
+                interface = getattr(self._bridge, "interface", interface)
                 ready_detail = f"adapter {interface}, route proven by the health probe"
                 self.status.emit("tun", detail=f"{interface} adapter is up")
             else:

@@ -251,36 +251,186 @@ def interface_present(interface: str = TUN_INTERFACE) -> bool:
 # -- Windows: the IP Helper API, so nothing has to be started ----------------
 
 _IPHLPAPI: object | None = None
+_ADAPTER_ADDRESSES: object | None = None
+
+_AF_UNSPEC = 0
+_GAA_FLAG_SKIP_ANYCAST = 0x0002
+_GAA_FLAG_SKIP_MULTICAST = 0x0004
+_GAA_FLAG_SKIP_DNS_SERVER = 0x0008
+_ERROR_BUFFER_OVERFLOW = 111
+_NO_ERROR = 0
+
+#: ``IP_ADAPTER_ADDRESSES_LH.OperStatus``, which the API returns as a number.
+_OPER_STATUS = {
+    1: "up",
+    2: "down",
+    3: "testing",
+    4: "unknown",
+    5: "dormant",
+    6: "not present",
+    7: "lower layer down",
+}
+
+
+def _adapter_addresses_struct():
+    """The head of ``IP_ADAPTER_ADDRESSES_LH``, as far as ``OperStatus``.
+
+    Only the fields read here are declared, and they have to line up with the
+    real layout: the API fills a linked list of these, so everything after the
+    declared part is left out rather than guessed at.
+    """
+    global _ADAPTER_ADDRESSES
+    if _ADAPTER_ADDRESSES is None:
+        import ctypes.wintypes as wintypes
+
+        class _AdapterAddresses(ctypes.Structure):
+            pass
+
+        _AdapterAddresses._fields_ = [
+            ("Length", wintypes.ULONG),
+            ("IfIndex", wintypes.DWORD),
+            ("Next", ctypes.POINTER(_AdapterAddresses)),
+            ("AdapterName", ctypes.c_char_p),
+            ("FirstUnicastAddress", ctypes.c_void_p),
+            ("FirstAnycastAddress", ctypes.c_void_p),
+            ("FirstMulticastAddress", ctypes.c_void_p),
+            ("FirstDnsServerAddress", ctypes.c_void_p),
+            ("DnsSuffix", ctypes.c_wchar_p),
+            ("Description", ctypes.c_wchar_p),
+            ("FriendlyName", ctypes.c_wchar_p),
+            ("PhysicalAddress", ctypes.c_ubyte * 8),
+            ("PhysicalAddressLength", wintypes.ULONG),
+            ("Flags", wintypes.ULONG),
+            ("Mtu", wintypes.ULONG),
+            ("IfType", wintypes.ULONG),
+            ("OperStatus", ctypes.c_int),
+        ]
+        _ADAPTER_ADDRESSES = _AdapterAddresses
+    return _ADAPTER_ADDRESSES
 
 
 def _iphlpapi():
     """Load ``iphlpapi.dll`` once, declaring the two calls used here.
 
-    ``if_nametoindex`` turns the adapter name sing-box was given into the index
-    the kernel uses, and ``GetBestInterface`` says which interface Windows would
-    send a given address out of. Neither needs a process, which is the point.
+    ``GetAdaptersAddresses`` lists what Windows has, with the name a person sees,
+    the GUID name the API calls an adapter by, and the index the kernel uses.
+    ``GetBestInterface`` says which interface Windows would send a given address
+    out of. Neither starts a process, which is the point: this runs on every
+    health check, and a console program there is a window on screen every time.
     """
     global _IPHLPAPI
     if _IPHLPAPI is None:
+        struct = _adapter_addresses_struct()
         library = ctypes.WinDLL("iphlpapi.dll")  # type: ignore[attr-defined]
-        library.if_nametoindex.argtypes = [ctypes.c_char_p]
-        library.if_nametoindex.restype = ctypes.c_ulong
+        library.GetAdaptersAddresses.argtypes = [
+            ctypes.c_ulong, ctypes.c_ulong, ctypes.c_void_p,
+            ctypes.POINTER(struct), ctypes.POINTER(ctypes.c_ulong),
+        ]
+        library.GetAdaptersAddresses.restype = ctypes.c_ulong
         library.GetBestInterface.argtypes = [ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong)]
         library.GetBestInterface.restype = ctypes.c_ulong
         _IPHLPAPI = library
     return _IPHLPAPI
 
 
-def windows_interface_index(name: str = TUN_INTERFACE) -> tuple[int | None, str]:
-    """The interface index Windows knows this adapter by, or None when it has none."""
+def windows_adapters() -> tuple[list[tuple[str, str, int, str]], str]:
+    """Every adapter Windows has, as ``(name, GUID name, index, status)``.
+
+    ``GetAdaptersAddresses`` rather than ``if_nametoindex``: that one takes the
+    GUID name the API uses internally, so asking it for the name sing-box was
+    given ("tunnelconnect0") answers "no such interface" for an adapter that is
+    up and carrying traffic. This list is also what a failed wait shows the
+    reader, so the next run says what it could see instead of only what it
+    missed.
+
+    The second value is why the list could not be read, empty when it could.
+    """
     try:
         library = _iphlpapi()
-        index = int(library.if_nametoindex(name.encode("ascii", "replace")))
-    except (OSError, AttributeError, TypeError) as exc:
-        return None, f"the IP Helper API could not be asked: {exc}"
-    if index <= 0:
-        return None, f"Windows has no interface named {name}"
-    return index, f"{name} is interface index {index}"
+        struct = _adapter_addresses_struct()
+        size = ctypes.c_ulong(16 * 1024)
+        flags = _GAA_FLAG_SKIP_ANYCAST | _GAA_FLAG_SKIP_MULTICAST | _GAA_FLAG_SKIP_DNS_SERVER
+        for _attempt in range(4):
+            buffer = ctypes.create_string_buffer(size.value)
+            code = int(library.GetAdaptersAddresses(
+                _AF_UNSPEC, flags, None, ctypes.cast(buffer, ctypes.POINTER(struct)),
+                ctypes.byref(size),
+            ))
+            if code == _NO_ERROR:
+                break
+            if code != _ERROR_BUFFER_OVERFLOW:
+                return [], f"GetAdaptersAddresses returned {code}"
+        else:
+            return [], "the adapter list did not fit in the buffer"
+        adapters: list[tuple[str, str, int, str]] = []
+        current = ctypes.cast(buffer, ctypes.POINTER(struct))
+        while current:
+            item = current.contents
+            adapters.append((
+                item.FriendlyName or "",
+                (item.AdapterName or b"").decode("ascii", "replace"),
+                int(item.IfIndex),
+                _OPER_STATUS.get(int(item.OperStatus), f"status {int(item.OperStatus)}"),
+            ))
+            current = item.Next
+        return adapters, ""
+    except (OSError, AttributeError, TypeError, ValueError) as exc:
+        return [], f"the IP Helper API could not be asked: {exc}"
+
+
+def _same_adapter(friendly: str, wanted: str) -> bool:
+    """Whether an adapter's name is the one asked for.
+
+    Windows adds a number when a name is taken - a stale adapter left behind by
+    a run that was killed makes the next one "tunnelconnect0 2" - so a numbered
+    suffix still counts as the tunnel's adapter. Without this a leftover adapter
+    turns into "the adapter never appeared" on a tunnel that is up.
+    """
+    name = friendly.strip().lower()
+    if name == wanted:
+        return True
+    prefix = wanted + " "
+    return name.startswith(prefix) and name[len(prefix):].isdigit()
+
+
+def find_tunnel_adapter(
+    configured: str = TUN_INTERFACE, before: set[str] | None = None,
+) -> tuple[str, int, str] | None:
+    """The adapter the core just created, as ``(name, index, status)``.
+
+    The configured name is tried first. If Windows gave the adapter another name
+    - it numbers a name that is already taken - then any adapter that was not
+    there before the core started counts as the tunnel's: what makes it the
+    tunnel is that it appeared with the core, not the string it carries.
+    ``before`` is None when the list could not be read, and then only the
+    configured name is trusted, because "new" means nothing without a baseline.
+    """
+    adapters, _problem = windows_adapters()
+    wanted = configured.strip().strip("{}").lower()
+    for friendly, _guid, index, status in adapters:
+        if _same_adapter(friendly, wanted):
+            return friendly, index, status
+    if before is None:
+        return None
+    for friendly, guid, index, status in adapters:
+        if guid and guid not in before and status == "up":
+            return friendly, index, status
+    return None
+
+
+def windows_interface_index(name: str = TUN_INTERFACE) -> tuple[int | None, str]:
+    """The interface index Windows knows this adapter by, or None when it has none."""
+    adapters, problem = windows_adapters()
+    if problem:
+        return None, problem
+    wanted = name.strip().strip("{}").lower()
+    for friendly, guid, index, status in adapters:
+        if _same_adapter(friendly, wanted) or guid.strip("{}").lower() == wanted:
+            return index, f"{friendly} is interface index {index}, {status}"
+    seen = ", ".join(
+        f"{friendly} (index {index}, {status})" for friendly, _guid, index, status in adapters
+    )
+    return None, f"Windows has no adapter named {name}; it lists {seen or 'none'}"
 
 
 def windows_best_interface(destination: str) -> tuple[int | None, str]:
