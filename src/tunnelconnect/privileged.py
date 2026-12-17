@@ -225,11 +225,17 @@ class _WindowsTun:
                 f"wintun.dll is missing next to {binary}; full-device routing on Windows needs Wintun "
                 "(the sing-box Windows release ships it, or download it from wintun.net)"
             )
+        # The server's own address has to stay outside the TUN, exactly as on
+        # Linux. Without it the core's dial to the server enters the tunnel, comes
+        # back to the connector, and dials itself: the log fills with the server's
+        # address and nothing, DNS included, ever gets an answer.
+        excluded = excluded_addresses(self.job)
         config = build_tun_config(
             upstream_host=self.job["upstream_host"],
             upstream_port=int(self.job["upstream_port"]),
             upstream_supports_udp=bool(self.job.get("upstream_supports_udp", True)),
             sing_box_version=_sing_box_version_tuple(),
+            exclude_addresses=excluded,
         )
         config["inbounds"][0]["interface_name"] = self.interface
         directory = Path(self.job["session_dir"])
@@ -243,7 +249,23 @@ class _WindowsTun:
             [binary, "run", "-c", str(self._config_path)],
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
         )
-        keep_child_with_us(self._process, self.status.log)
+        if not excluded:
+            self.status.log(
+                "no server address was known to keep outside the tunnel; if the core's own dial enters the "
+                "tunnel it will loop back into the connector"
+            )
+        # Count the core's own dials to the server as they come past: a routing
+        # loop starves the start, and "the adapter never appeared" would be the
+        # wrong thing to tell the reader.
+        loop_hits = 0
+
+        def watch(line: str) -> None:
+            nonlocal loop_hits
+            if any(address in line for address in excluded):
+                loop_hits += 1
+            self.status.log(line)
+
+        keep_child_with_us(self._process, watch)
         # A cold Wintun start installs a driver and can be slow on a machine that
         # has just booted; the adapter is the only thing worth waiting for. The
         # adapters that were there before the core started are the baseline, so
@@ -253,6 +275,12 @@ class _WindowsTun:
             if self._process.poll() is not None:
                 tail = (self._process.stdout.read() or "")[-400:] if self._process.stdout else ""
                 raise TunError(f"sing-box exited during startup (code {self._process.returncode}): {tail}")
+            if loop_hits > 50:
+                raise TunError(
+                    "sing-box is routing its own dial to " + ", ".join(excluded) + " back into the tunnel "
+                    f"({loop_hits} connections in a few seconds): a routing loop, so the tunnel dials itself "
+                    "and nothing gets through. The server's address has to stay outside the TUN"
+                )
             found = find_tunnel_adapter(self.interface, self._before)
             if found is not None:
                 name, index, status = found
@@ -262,8 +290,13 @@ class _WindowsTun:
                 return
             time.sleep(0.2)
         _index, seen = windows_interface_index(self.interface)
+        looping = (
+            f" Its own dial to {', '.join(excluded)} was routed back into the tunnel {loop_hits} times, "
+            "which is a routing loop, not a missing adapter."
+            if loop_hits else ""
+        )
         raise TunError(
-            f"sing-box started but the {self.interface} adapter never appeared within 30s: {seen}"
+            f"sing-box started but the {self.interface} adapter never appeared within 30s: {seen}.{looping}"
         )
 
     def stop(self) -> None:
