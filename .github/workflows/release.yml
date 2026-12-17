@@ -42,12 +42,19 @@ jobs:
         with:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v4
+      - name: Install Inno Setup
+        run: choco install innosetup --yes
       - name: Build Windows portable package
         run: powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
           name: tunnelconnect-windows
           path: 'TunnelConnect-*-windows-x64.zip'
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tunnelconnect-windows-installer
+          path: '*-windows-x64-setup.exe'
           if-no-files-found: error
 
   github-bot-release:
@@ -61,6 +68,9 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: tunnelconnect-windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: tunnelconnect-windows-installer
       - name: Publish GitHub release as github-actions[bot]
         uses: softprops/action-gh-release@v2
         with:
