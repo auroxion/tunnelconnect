@@ -418,6 +418,23 @@ def find_tunnel_adapter(
     return None
 
 
+def windows_adapter_guid(name: str = TUN_INTERFACE) -> tuple[str, str]:
+    """The GUID Windows knows the named adapter by, or "" and why there is none.
+
+    ``SetInterfaceDnsSettings`` takes this GUID, not the name and not the index,
+    so setting DNS on the adapter through the API starts here.
+    """
+    adapters, problem = windows_adapters()
+    if problem:
+        return "", problem
+    wanted = name.strip().strip("{}").lower()
+    for friendly, guid, _index, status in adapters:
+        if _same_adapter(friendly, wanted) or guid.strip("{}").lower() == wanted:
+            return guid, f"{friendly} is {guid}, {status}"
+    seen = ", ".join(friendly for friendly, _guid, _index, _status in adapters)
+    return "", f"Windows has no adapter named {name}; it lists {seen or 'none'}"
+
+
 def windows_interface_index(name: str = TUN_INTERFACE) -> tuple[int | None, str]:
     """The interface index Windows knows this adapter by, or None when it has none."""
     adapters, problem = windows_adapters()

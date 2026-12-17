@@ -39,12 +39,14 @@ elevated helper, the health probe, the janitor - goes through
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -58,6 +60,9 @@ RESOLV_CONF = Path("/etc/resolv.conf")
 STATE_FILE = "resolver-state.json"
 BACKUP_FILE = "resolv.conf.backup"
 _COMMAND_TIMEOUT_SECONDS = 5.0
+#: netsh on a cold machine starts a process and asks the DNS client to reload its
+#: configuration, which is not a five-second job on a VM that has just booted.
+_NETSH_TIMEOUT_SECONDS = 20.0
 
 MODE_RESOLVED = "systemd-resolved"
 MODE_FILE = "resolv.conf"
@@ -86,10 +91,10 @@ def _state_path(state_dir: Path | None) -> Path:
     return _state_dir(state_dir) / STATE_FILE
 
 
-def _run(command: list[str]) -> tuple[int, str]:
+def _run(command: list[str], timeout: float = _COMMAND_TIMEOUT_SECONDS) -> tuple[int, str]:
     try:
         result = winproc.run(command, capture_output=True, text=True,
-                                timeout=_COMMAND_TIMEOUT_SECONDS, check=False)
+                                timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 1, str(exc)
     return result.returncode, ((result.stdout or "") + (result.stderr or "")).strip()
@@ -218,10 +223,122 @@ def set_windows_adapter_dns(
     restored, so a kill cannot leave a resolver behind that points at a device
     that is gone.
 
-    netsh rather than ``SetInterfaceDnsSettings``: the API wants an interface
-    LUID, a GUID and a wide-string struct, none of which can be exercised on the
-    machine this was written on. A wrong struct in the elevated helper fails
-    worse than two hidden netsh calls at connect time.
+    The API first, netsh only as a fallback. ``SetInterfaceDnsSettings`` writes
+    the setting directly, with no child process to start and nothing to wait
+    for. netsh on a cold machine can take longer than a connect should wait, and
+    on a real VM it did: it was killed at five seconds while the tunnel was up.
+    """
+    if not servers:
+        return False, "no DNS servers to set"
+    ok, api_detail = _set_windows_dns_by_api(interface, servers)
+    if ok:
+        return True, api_detail
+    ok, netsh_detail = _set_windows_dns_by_netsh(interface, servers)
+    if ok:
+        return True, f"{netsh_detail} (the DNS API was not usable: {api_detail})"
+    return False, f"{netsh_detail}; the DNS API also failed: {api_detail}"
+
+
+class _GUID(ctypes.Structure):
+    """The 16 bytes ``SetInterfaceDnsSettings`` takes as the interface."""
+
+    _fields_ = [
+        ("Data1", ctypes.c_ulong),
+        ("Data2", ctypes.c_ushort),
+        ("Data3", ctypes.c_ushort),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+_DNS_INTERFACE_SETTINGS = None
+
+_DNS_SETTING_NAMESERVER = 0x0002
+_DNS_INTERFACE_SETTINGS_VERSION1 = 1
+
+_DNS_ERRORS = {
+    5: "access denied (this has to run in the elevated helper)",
+    50: "not supported by this Windows build",
+    87: "invalid parameter",
+    1168: "interface not found",
+    1722: "the RPC server is unavailable",
+}
+
+
+def _dns_settings_struct():
+    """``DNS_INTERFACE_SETTINGS``, as netioapi.h declares it.
+
+    Only the name-server part is used, so only its field is filled in;
+    everything else stays zeroed, which is what the API requires for fields
+    whose flag is not set.
+    """
+    global _DNS_INTERFACE_SETTINGS
+    if _DNS_INTERFACE_SETTINGS is None:
+        import ctypes.wintypes as wintypes
+
+        class _DnsInterfaceSettings(ctypes.Structure):
+            _fields_ = [
+                ("Version", wintypes.ULONG),
+                ("Flags", ctypes.c_ulonglong),
+                ("Domain", ctypes.c_wchar_p),
+                ("NameServer", ctypes.c_wchar_p),
+                ("SearchList", ctypes.c_wchar_p),
+                ("RegistrationEnabled", wintypes.ULONG),
+                ("RegisterAdapterName", wintypes.ULONG),
+                ("EnableLLMNR", wintypes.ULONG),
+                ("QueryAdapterName", wintypes.ULONG),
+                ("ProfileNameServer", ctypes.c_wchar_p),
+            ]
+
+        _DNS_INTERFACE_SETTINGS = _DnsInterfaceSettings
+    return _DNS_INTERFACE_SETTINGS
+
+
+def _set_windows_dns_by_api(
+    interface: str, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
+) -> tuple[bool, str]:
+    """Set the adapter's servers with ``SetInterfaceDnsSettings``.
+
+    No process, so there is nothing to hang and nothing to time out.
+    """
+    try:
+        from tunnelconnect import tun  # noqa: PLC0415 - tun owns which adapter this is
+
+        guid_text, detail = tun.windows_adapter_guid(interface)
+        if not guid_text:
+            return False, detail
+        parsed = uuid.UUID(guid_text)
+        guid = _GUID(
+            parsed.time_low,
+            parsed.time_mid,
+            parsed.time_hi_version,
+            (ctypes.c_ubyte * 8)(*parsed.bytes[8:]),
+        )
+        library = ctypes.WinDLL("iphlpapi.dll")  # type: ignore[attr-defined]
+        settings_type = _dns_settings_struct()
+        # The GUID is a by-value struct argument, which ctypes passes correctly
+        # on both 32- and 64-bit Windows when it is declared as the struct type.
+        library.SetInterfaceDnsSettings.argtypes = [_GUID, ctypes.POINTER(settings_type)]
+        library.SetInterfaceDnsSettings.restype = ctypes.c_ulong
+        settings = settings_type(
+            Version=_DNS_INTERFACE_SETTINGS_VERSION1,
+            Flags=_DNS_SETTING_NAMESERVER,
+            NameServer=" ".join(servers),
+        )
+        code = int(library.SetInterfaceDnsSettings(guid, ctypes.byref(settings)))
+    except (OSError, AttributeError, ValueError, TypeError) as exc:
+        return False, f"the DNS API could not be used: {exc}"
+    if code != 0:
+        return False, f"SetInterfaceDnsSettings returned {code} ({_DNS_ERRORS.get(code, 'unknown error')})"
+    return True, f"{interface} now uses {', '.join(servers)}, answered through the tunnel"
+
+
+def _set_windows_dns_by_netsh(
+    interface: str, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
+) -> tuple[bool, str]:
+    """Set the adapter's servers with netsh, for Windows builds without the API.
+
+    ``SetInterfaceDnsSettings`` needs Windows 10 2004 or later; older machines
+    fall back to this.
     """
     if not servers:
         return False, "no DNS servers to set"
@@ -233,12 +350,12 @@ def set_windows_adapter_dns(
             ["netsh", "interface", "ipv4", "add", "dns", f"name={interface}", server, f"index={position}"]
         )
     for command in commands:
-        code, output = _run(command)
+        code, output = _run(command, timeout=_NETSH_TIMEOUT_SECONDS)
         if code != 0:
             return False, (
                 f"netsh could not set the DNS on {interface}: {output.strip() or f'exit {code}'}"
             )
-    return True, f"{interface} now uses {', '.join(servers)}, answered through the tunnel"
+    return True, f"{interface} now uses {', '.join(servers)}, answered through the tunnel (netsh)"
 
 
 def _restore_posix(*, state_dir: Path | None = None) -> tuple[bool, str]:
@@ -332,10 +449,10 @@ class _WindowsResolver(_ResolverBackend):
         return set_windows_adapter_dns(interface, servers)
 
     def restore(self, *, state_dir: Path | None = None) -> tuple[bool, str]:
-        return True, (
-            "nothing to restore on Windows: the servers were set on the tunnel adapter, "
-            "which goes away with the core that owns it"
-        )
+        # Nothing to undo, and nothing worth a log line: the servers went on the
+        # tunnel adapter, and that adapter goes away with the core. Saying so
+        # after a connect that failed to set them read as if it had worked.
+        return True, ""
 
     def pending(self, state_dir: Path | None = None) -> ResolverState | None:
         return None

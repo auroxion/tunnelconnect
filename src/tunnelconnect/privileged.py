@@ -654,8 +654,11 @@ class _Helper:
         self._kill_switch = False
 
         dns_ok, dns_message = resolver.restore()
-        self.status.log(f"dns: {dns_message}")
-        self.status.emit("dns", detail=dns_message)
+        if dns_message:
+            # A platform with nothing to undo says nothing: the line used to read
+            # as "DNS was set" when it printed after a connect that failed to set it.
+            self.status.log(f"dns: {dns_message}")
+            self.status.emit("dns", detail=dns_message)
         self._running = False
         self._torn_down = True
         self.status.emit("stopped", detail=detail or "nothing was running")
