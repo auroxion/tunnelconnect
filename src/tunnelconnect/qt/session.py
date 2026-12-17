@@ -24,7 +24,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from tunnelconnect import bundled, storage
+from tunnelconnect import bundled, retry, storage
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
 from tunnelconnect.dependencies import check_profile_dependencies
 from tunnelconnect.health import check_through_tun
@@ -208,6 +208,7 @@ class SessionController(QObject):
     log = Signal(str)
     profiles_changed = Signal()
     busy_changed = Signal(bool)
+    reconnecting = Signal(int, str)      # attempt number, why the last one failed
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -226,6 +227,12 @@ class SessionController(QObject):
         self._connector_error = ""
         self._monitor_stop = threading.Event()
         self._monitor_thread: threading.Thread | None = None
+        # Coming back on its own after a drop: how many attempts so far, and the
+        # flag that lets Disconnect win. There is no give-up timer: the backoff
+        # is what bounds this, and Disconnect is the way out.
+        self._retrying = False
+        self._retry_cancel = threading.Event()
+        self._retry_attempt = 0
         self._log_history: list[str] = []
         # Keys deleted in this process, so the next save tombstones them and the
         # merge cannot put them back from the copy on disk.
@@ -412,7 +419,8 @@ class SessionController(QObject):
     # -- state ---------------------------------------------------------------
 
     def is_active(self) -> bool:
-        return self._busy or self._connector is not None
+        """Whether the app is holding the tunnel: connecting, up, or coming back."""
+        return self._busy or self._connector is not None or self._retrying
 
     def log_line(self, message: str) -> None:
         stamp = time.strftime("%H:%M:%S")
@@ -469,7 +477,7 @@ class SessionController(QObject):
     # -- connect / disconnect ------------------------------------------------
 
     def toggle(self) -> None:
-        if self._connector is not None or self._busy:
+        if self._connector is not None or self._busy or self._retrying:
             self.disconnect()
         else:
             self.connect()
@@ -494,6 +502,10 @@ class SessionController(QObject):
     def disconnect(self) -> None:
         if not self.is_active():
             return
+        # A retry waiting out its delay stops here: the person pressing
+        # Disconnect outranks anything the app decided to do on its own.
+        self._retry_cancel.set()
+        self._retrying = False
         self._session += 1
         session = self._session
         self._set_busy(True)
@@ -505,7 +517,27 @@ class SessionController(QObject):
         self._busy = busy
         self._emit(self.busy_changed, busy)
 
-    def _run_connect(self, session: int, profile: ConnectionProfile) -> None:
+    def _run_connect(self, session: int, profile: ConnectionProfile, *, resume: bool = False) -> None:
+        """Connect, and keep trying while a retry could plausibly help.
+
+        ``resume`` is a drop that happened with the tunnel already up: the
+        attempt count and the window carry on from where they were, so a tunnel
+        that flaps cannot retry forever by starting its clock again each time.
+        """
+        if not resume:
+            self._retry_attempt = 0
+        try:
+            while True:
+                error = self._connect_once(session, profile)
+                if error is None or session != self._session:
+                    return
+                if not self._retry_after(session, error):
+                    return
+        finally:
+            self._retrying = False
+
+    def _connect_once(self, session: int, profile: ConnectionProfile) -> ConnectError | None:
+        """One attempt. Returns the failure, or None when the tunnel is up."""
         try:
             # Cheapest, most specific failure first: a missing core is a property
             # of the profile, not of the machine.
@@ -536,7 +568,7 @@ class SessionController(QObject):
             connector.start()
             endpoint = self._await_endpoint(session, timeout=45.0)
             if session != self._session:
-                return
+                return None
             if endpoint is None:
                 raise ConnectError("no endpoint", "the connector never reported a local endpoint")
             host, port = endpoint
@@ -556,44 +588,87 @@ class SessionController(QObject):
             )
             if session != self._session:
                 self._privileged.stop_tunnel()
-                return
+                return None
             self.log_line(f"tunnel is up: {detail}")
 
             self._emit(self.stage, "health")
             health = check_through_tun()
             if session != self._session:
                 self._privileged.stop_tunnel()
-                return
+                return None
             if not health.ok and health.category not in _STRUCTURAL_FAILURES:
                 # One probe that did not pass is not a verdict on the tunnel.
                 self.log_line(f"health check did not pass ({health.detail}); asking again once")
                 time.sleep(2.0)
                 if session != self._session:
                     self._privileged.stop_tunnel()
-                    return
+                    return None
                 health = check_through_tun()
                 if session != self._session:
                     self._privileged.stop_tunnel()
-                    return
+                    return None
             if not health.ok:
                 raise classify_failure(profile, health.detail)
             self.log_line(health.detail)
+            # Up: the next drop starts its own count again.
+            self._retry_attempt = 0
+            self._retrying = False
             self._emit(self.connected, float(health.latency_ms or 0.0))
             self._set_busy(False)
             self._start_monitor(session, profile)
+            return None
         except (ConnectError, PrivilegeError) as exc:
             self.log_line(f"error: {exc.reason}")
-            if session == self._session:
-                self._teardown()
-                self._emit(self.failed, exc.short, exc.reason)
-                self._set_busy(False)
+            if session != self._session:
+                return None
+            self._stop_connector()
+            return ConnectError(exc.short, exc.reason)
         except Exception as exc:
             self.log_line(f"error: {exc}")
-            if session == self._session:
-                self._teardown()
-                error = classify_failure(profile, str(exc))
-                self._emit(self.failed, error.short, error.reason)
-                self._set_busy(False)
+            if session != self._session:
+                return None
+            self._stop_connector()
+            return classify_failure(profile, str(exc))
+
+    def _retry_after(self, session: int, error: ConnectError) -> bool:
+        """Wait out the backoff, then say whether another attempt should run.
+
+        The tunnel's rules stay up for the whole wait: a retry that took them
+        down would put the machine on its normal link with the tunnel's DNS
+        still set, which is the leak this app exists to prevent. There is no
+        attempt limit, so the only ways out are the tunnel coming up, a failure
+        a retry cannot fix, or the person pressing Disconnect.
+        """
+        if not retry.worth_retrying(error.short, error.reason):
+            self.log_line(f"not retrying: {error.short} is not something a retry can fix")
+            self._give_up(error)
+            return False
+        self._retry_attempt += 1
+        delay = retry.delay_for(self._retry_attempt)
+        self._retry_cancel.clear()
+        self._retrying = True
+        self.log_line(
+            f"reconnecting in {delay:.0f}s (attempt {self._retry_attempt}): {error.short} - {error.reason}"
+        )
+        self._emit(self.reconnecting, self._retry_attempt, error.reason or error.short)
+        if self._retry_cancel.wait(delay) or session != self._session:
+            self._retrying = False
+            return False
+        # Still retrying while the next attempt runs: the window has to keep
+        # showing the way out, not flip back to Ready between two attempts.
+        return True
+
+    def _give_up(self, error: ConnectError) -> None:
+        """Stop, because another attempt cannot fix this one.
+
+        Not a give-up timer: this is reached only for a failure a retry cannot
+        change, and the machine is handed back its normal internet rather than
+        left with the rules up and no way out.
+        """
+        self._retrying = False
+        self._teardown()
+        self._emit(self.failed, error.short, error.reason)
+        self._set_busy(False)
 
     def _run_disconnect(self, session: int) -> None:
         try:
@@ -645,6 +720,18 @@ class SessionController(QObject):
         detail = self._privileged.stop_tunnel()
         if detail:
             self.log_line(f"tunnel down: {detail}")
+        self._stop_connector_process()
+
+    def _stop_connector(self) -> None:
+        """Drop the connector but leave the tunnel and its rules where they are.
+
+        A retry needs that: the rules come off only when the app stops trying,
+        so a drop never leaves a window of traffic outside the tunnel.
+        """
+        self._stop_monitor()
+        self._stop_connector_process()
+
+    def _stop_connector_process(self) -> None:
         connector, self._connector = self._connector, None
         if connector is not None:
             try:
@@ -676,9 +763,13 @@ class SessionController(QObject):
                         "pointing at the tunnel's resolver until the next connect puts it back",
                     )
                     self.log_line("health check skipped: the privileged helper is gone")
-                    self._teardown()
+                    self._stop_connector()
                     if session == self._session:
-                        self._emit(self.failed, error.short, error.reason)
+                        threading.Thread(
+                            target=self._run_connect, args=(session, profile),
+                            kwargs={"resume": True}, daemon=True,
+                            name="tunnelconnect-retry",
+                        ).start()
                     return
                 health = check_through_tun()
                 if session != self._session:
@@ -696,9 +787,15 @@ class SessionController(QObject):
                     continue
                 error = classify_failure(profile, health.detail)
                 self.log_line(f"health check failed: {health.detail}")
-                self._teardown()
+                self._stop_connector()
                 if session == self._session:
-                    self._emit(self.failed, error.short, error.reason)
+                    # Back to the attempt loop, which owns the backoff, the
+                    # window and the decision to stop trying.
+                    threading.Thread(
+                        target=self._run_connect, args=(session, profile),
+                        kwargs={"resume": True}, daemon=True,
+                        name="tunnelconnect-retry",
+                    ).start()
                 return
 
         self._monitor_thread = threading.Thread(target=worker, daemon=True, name="tunnelconnect-health")
@@ -715,6 +812,8 @@ class SessionController(QObject):
 
     def shutdown(self) -> None:
         """Blocking teardown for app exit: leave no rules and no interface behind."""
+        self._retry_cancel.set()
+        self._retrying = False
         self._session += 1
         if self.is_active():
             self._teardown()

@@ -550,9 +550,12 @@ class _Helper:
             raise _Abandoned(self._stop_reason or "the helper was asked to stop during startup")
 
     def _start(self, job: dict[str, Any]) -> None:
-        if self._running:
-            self.status.emit("error", reason="a tunnel is already running in this helper")
-            return
+        if self._running or self._kill_switch:
+            # A retry, not a first connect: the previous tunnel comes down and
+            # the rules stay up. Taking them down here would leave the machine on
+            # its normal link in the moment between two attempts.
+            self.status.log("restarting: the previous tunnel comes down, the kill switch stays up")
+            self._stop(keep_kill_switch=True)
         interface = str(job.get("interface") or TUN_INTERFACE)
         try:
             if sys.platform == "win32":
@@ -619,7 +622,7 @@ class _Helper:
             self._stop()
             self.status.emit("error", reason=f"privileged start failed: {exc}")
 
-    def _stop(self) -> None:
+    def _stop(self, *, keep_kill_switch: bool = False) -> None:
         """Take everything down, whatever this helper thinks it installed.
 
         The rules come off even when the interface is somehow still there: a
@@ -639,6 +642,10 @@ class _Helper:
         detail = ""
         if sys.platform == "win32":
             detail = "adapter down"
+        elif keep_kill_switch:
+            # Only the tunnel goes. The rules stay, so nothing leaves the machine
+            # outside the tunnel while the next attempt is being made.
+            detail = "tunnel down, kill switch kept up for the next attempt"
         else:
             if interface_present(TUN_INTERFACE):
                 removed, removal = remove_stale_interface()
@@ -651,7 +658,10 @@ class _Helper:
                 ok, message = False, f"could not remove the kill switch: {exc}"
             self.status.log(f"kill switch: {message}")
             detail = message if ok else f"kill switch removal failed: {message}"
-        self._kill_switch = False
+        self._kill_switch = keep_kill_switch and self._kill_switch
+        # The machine is not put back while the rules are still up, so the janitor
+        # and the exit path must still run their own teardown.
+        self._torn_down = not self._kill_switch
 
         dns_ok, dns_message = resolver.restore()
         if dns_message:
@@ -660,7 +670,7 @@ class _Helper:
             self.status.log(f"dns: {dns_message}")
             self.status.emit("dns", detail=dns_message)
         self._running = False
-        self._torn_down = True
+        self._torn_down = not self._kill_switch
         self.status.emit("stopped", detail=detail or "nothing was running")
 
 

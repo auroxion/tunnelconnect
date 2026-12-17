@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from tunnelconnect import __version__ as app_version
+from tunnelconnect import retry
 from tunnelconnect.qt import paint, theme
 from tunnelconnect.qt.icons import app_icon_pixmap
 from tunnelconnect.qt.session import (
@@ -237,6 +238,7 @@ class MainWindow(QWidget):
         self.controller.stage.connect(self._on_stage)
         self.controller.connected.connect(self._on_connected)
         self.controller.failed.connect(self._on_failed)
+        self.controller.reconnecting.connect(self._on_reconnecting)
         self.controller.profiles_changed.connect(self._sync_profiles)
         self.controller.log.connect(self._on_log)
 
@@ -321,6 +323,28 @@ class MainWindow(QWidget):
         self._facts = facts_line(self.controller.current())
         word = f"Connected · {latency_ms:.0f} ms · healthy" if latency_ms else "Connected · healthy"
         self._render("connected", word, self._facts)
+
+    def _on_reconnecting(self, attempt: int, reason: str) -> None:
+        """The app is coming back on its own: say so, and say what it costs.
+
+        Retrying is not free here: the kill switch stays up, so while this goes
+        on the machine has no internet of its own. After a few rounds the window
+        says that plainly and puts itself in front of the person, with Disconnect
+        as the way out - the app never gives up on its own.
+        """
+        if retry.says_plainly(attempt):
+            if not self.isVisible():
+                self.show()
+                self.raise_()
+                self.activateWindow()
+            self._render(
+                "connecting",
+                f"Still reconnecting · attempt {attempt}",
+                "internet stays blocked until it connects or you disconnect · " + reason,
+                theme.FAIL_DETAIL,
+            )
+            return
+        self._render("connecting", f"Reconnecting · attempt {attempt}", reason)
 
     def _on_failed(self, short: str, reason: str) -> None:
         if not self.isVisible():
