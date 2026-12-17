@@ -4,7 +4,6 @@
 #define MyAppName "TunnelConnect"
 #define MyAppPublisher "TunnelConnect"
 #define MyAppExeName "TunnelConnect.exe"
-#define MyAppHelperExeName "TunnelConnectHelper.exe"
 
 [Setup]
 AppId={{A1B2C3D4-E5F6-7890-ABCD-EF1234567890}}
@@ -26,7 +25,6 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "quicklaunchicon"; Description: "{cm:CreateQuickLaunchIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 ; The PyInstaller portable output folder
@@ -39,10 +37,6 @@ Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
-
-[UninstallDelete]
-Type: filesanddirs; Name: "{app}"
-Type: dirifempty; Name: "{app}"
 
 [Code]
 function InitializeSetup(): Boolean;
