@@ -504,6 +504,33 @@ def route_present(interface: str = TUN_INTERFACE) -> tuple[bool, str]:
     return True, f"default route via {interface} (table {table}, selected by an ip rule)"
 
 
+def windows_adapter_name(index: int) -> str:
+    """The name a person would recognise for an interface index."""
+    adapters, _problem = windows_adapters()
+    for friendly, _guid, adapter_index, _status in adapters:
+        if adapter_index == index and friendly:
+            return friendly
+    return "an unnamed adapter"
+
+
+def wait_for_route(
+    interface: str = TUN_INTERFACE, timeout: float = 10.0, sleep=time.sleep,
+) -> tuple[bool, str]:
+    """Wait until Windows would actually send the probe address through the tunnel.
+
+    The adapter appears before sing-box has finished installing the routes that
+    point at it, so asking immediately can answer with the physical adapter and
+    fail a connect that was about to work. This asks the same question the health
+    probe asks, and keeps asking until it is true or the time is up.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        ok, detail = _windows_route_present(interface)
+        if ok or time.monotonic() >= deadline:
+            return ok, detail
+        sleep(0.2)
+
+
 def _windows_route_present(interface: str) -> tuple[bool, str]:
     """Ask Windows which interface it would send the probe address out of.
 
@@ -530,9 +557,10 @@ def _windows_route_present(interface: str) -> tuple[bool, str]:
         return False, f"traffic cannot be routed through {interface}: {interface_detail}"
     if route_index == interface_index:
         return True, f"traffic to {_ROUTE_PROBE_ADDRESS} goes out {interface} (interface index {route_index})"
+    # Names, not only indexes: "index 12" tells a person nothing.
     return False, (
-        f"traffic to {_ROUTE_PROBE_ADDRESS} goes out interface index {route_index}, "
-        f"not {interface} (index {interface_index})"
+        f"traffic to {_ROUTE_PROBE_ADDRESS} goes out {windows_adapter_name(route_index)} "
+        f"(interface index {route_index}), not {interface} (index {interface_index})"
     )
 
 

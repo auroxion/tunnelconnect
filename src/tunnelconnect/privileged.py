@@ -57,6 +57,7 @@ from tunnelconnect.tun import (
     find_tunnel_adapter,
     interface_present,
     remove_stale_interface,
+    wait_for_route,
     windows_adapters,
     windows_interface_index,
 )
@@ -211,6 +212,7 @@ class _WindowsTun:
         self._process: subprocess.Popen[str] | None = None
         self._config_path: Path | None = None
         self._before: set[str] | None = None
+        self._detail = ""
 
     def start(self) -> None:
         from tunnelconnect.tun import _sing_box_version_tuple, build_tun_config  # noqa: PLC0415
@@ -287,6 +289,16 @@ class _WindowsTun:
                 self.interface = name
                 self.status.log(f"windows adapter {name} is up (index {index}, {status}); no kill switch on "
                                 "Windows yet, so a dropped tunnel can fall back to the physical link")
+                # The adapter exists before sing-box has finished pointing the
+                # routes at it. Wait for the same evidence the health probe will
+                # ask for, so a ready cannot be contradicted a second later.
+                routed, route_detail = wait_for_route(name)
+                self._detail = route_detail
+                if not routed:
+                    raise TunError(
+                        f"the {name} adapter is up but traffic is not going through it: {route_detail}"
+                    )
+                self.status.log(route_detail)
                 return
             time.sleep(0.2)
         _index, seen = windows_interface_index(self.interface)
@@ -311,6 +323,10 @@ class _WindowsTun:
         if self._config_path is not None:
             self._config_path.unlink(missing_ok=True)
             self._config_path = None
+
+    def status_detail(self) -> str:
+        """What this bridge actually established, for the ready event."""
+        return self._detail or f"adapter {self.interface} is up"
 
     def interface_gone(self) -> tuple[bool, str]:
         if interface_present(self.interface):
@@ -564,9 +580,12 @@ class _Helper:
                 self._bridge.start()
                 self._running = True
                 # The name Windows actually gave it, which is what DNS has to be
-                # set on and what the health probe has to look for.
+                # set on and what the health probe has to look for. The ready
+                # detail is what this helper established - the adapter is up and
+                # Windows routes the probe address through it - not a claim about
+                # a probe that has not run yet.
                 interface = getattr(self._bridge, "interface", interface)
-                ready_detail = f"adapter {interface}, route proven by the health probe"
+                ready_detail = self._bridge.status_detail()
                 self.status.emit("tun", detail=f"{interface} adapter is up")
             else:
                 ok, message = check_tun_prerequisites()
