@@ -70,3 +70,17 @@ Write-Host "  Zip:    $root\$name"
 Write-Host "Run TunnelConnect.exe inside the folder. Windows will ask for administrator"
 Write-Host "rights once, at start: that is the elevated helper, and the window itself"
 Write-Host "stays unelevated so a config file can be dragged onto it."
+
+Write-Host "`n[5/5] Building the Windows installer..."
+$iscc = Get-Command iscc -ErrorAction SilentlyContinue
+if (-not $iscc) {
+    Write-Host "WARNING: Inno Setup (iscc) not found; skipping installer." -ForegroundColor Yellow
+    Write-Host "Install it with: choco install innosetup"
+} else {
+    $installerName = "TunnelConnect-$version-windows-x64-setup.exe"
+    if (Test-Path $installerName) { Remove-Item $installerName }
+    & iscc /DMyAppVersion=$version packaging\windows\installer.iss
+    if ($LASTEXITCODE -ne 0) { Fail "Inno Setup failed to build the installer." "Check the output above" }
+    Write-Host ""
+    Write-Host "  Installer: $root\$installerName" -ForegroundColor Green
+}
