@@ -363,10 +363,14 @@ class _Helper:
         # process runs the teardown.
         if lifetime.set_parent_death_signal():
             self.status.log("a parent-death signal is armed on the helper")
-        self._reclaim()
         self._handlers = lifetime.install_stop_handlers(self._closing, on_signal=self._on_signal)
+        # The janitor forks before any thread exists, so it comes before the
+        # watchdog. The watchdog comes before the reclaim: a window that is
+        # already gone must stop this process before it installs anything, not
+        # after a reclaim that can be slow on a machine with a hanging nft.
         self._start_janitor()
         self._start_watchdog()
+        self._reclaim()
         try:
             while not self._closing.is_set():
                 job = self._take_job()
