@@ -107,14 +107,24 @@ def elevation_command(session_dir: Path) -> Elevation:
     """How to start the helper elevated on this platform."""
     if sys.platform.startswith("linux"):
         pkexec = shutil.which("pkexec")
-        if pkexec is None:
+        sudo = shutil.which("sudo")
+        commands: list[tuple[str, ...]] = []
+        if pkexec is not None:
+            commands.append(
+                (pkexec, sys.executable, str(helper_path()), *_helper_arguments(session_dir))
+            )
+        if sudo is not None:
+            commands.append(
+                (sudo, sys.executable, str(helper_path()), *_helper_arguments(session_dir))
+            )
+        if not commands:
             return Elevation(
                 False,
-                "pkexec is missing; install polkit (package 'polkit' or 'policykit-1') so TunnelConnect "
-                "can ask for permission once",
+                "neither pkexec nor sudo is available; TunnelConnect needs one of them "
+                "to start the privileged helper for full-device routing",
             )
-        return Elevation(True, f"elevation through {pkexec}",
-                         (pkexec, sys.executable, str(helper_path()), *_helper_arguments(session_dir)))
+        detail = "elevation through " + " / ".join(c[0] for c in commands)
+        return Elevation(True, detail, tuple(commands))
     if sys.platform == "win32":
         if getattr(sys, "frozen", False):
             # A packaged build ships the helper as its own executable, which is the
@@ -201,16 +211,23 @@ class PrivilegedSession:
                              "the permission prompt was not answered in time; connect again to retry")
 
     def _start_pkexec(self, elevation: Elevation) -> None:
-        try:
-            self._process = subprocess.Popen(
-                list(elevation.command),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                cwd=str(self.directory),
-            )
-        except OSError as exc:
-            raise PrivilegeError("elevation failed", f"could not run pkexec: {exc}") from exc
+        """Try each elevation command in order until one starts the helper."""
+        last_error: OSError | None = None
+        for command in elevation.command:
+            try:
+                self._process = subprocess.Popen(
+                    list(command),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    cwd=str(self.directory),
+                )
+                return
+            except OSError as exc:
+                last_error = exc
+        if last_error is not None:
+            raise PrivilegeError("elevation failed", f"could not run elevation command: {last_error}") from last_error
+        raise PrivilegeError("elevation failed", "no elevation command available")
 
     def _start_windows(self, elevation: Elevation) -> None:  # pragma: no cover - needs Windows
         """UAC through ShellExecuteW. The helper gets its own cwd and arguments.
@@ -378,7 +395,7 @@ def _windows_refusal(code: int) -> tuple[str, str]:
 
 
 def _elevation_failure(code: int | None, process: subprocess.Popen[str] | None) -> tuple[str, str]:
-    """Translate pkexec's exit codes into something a person can act on."""
+    """Translate pkexec/sudo exit codes into something a person can act on."""
     stderr = ""
     if process is not None and process.stderr is not None:
         try:
@@ -389,10 +406,10 @@ def _elevation_failure(code: int | None, process: subprocess.Popen[str] | None) 
         return ("elevation refused",
                 "the permission prompt was dismissed; TunnelConnect needs administrator rights to route "
                 "every application through the tunnel" + (f" ({stderr})" if stderr else ""))
-    if code == 127:
+    if code in (127, 1):
         return ("elevation refused",
-                "authorisation was not granted (pkexec reported 'not authorized'); the account needs to be "
-                "allowed to authenticate as an administrator" + (f" ({stderr})" if stderr else ""))
+                "authorisation was not granted; the account needs to be allowed to authenticate "
+                "as an administrator" + (f" ({stderr})" if stderr else ""))
     if code == 122:
         return ("elevation failed", "the authorisation request was cancelled" + (f" ({stderr})" if stderr else ""))
     return ("elevation failed",
