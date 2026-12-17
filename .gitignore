@@ -30,8 +30,9 @@ MANIFEST
 #   Usually these files are written by a python script from a template
 #   before PyInstaller builds the exe, so as to inject date/other infos into it.
 *.manifest
-# The PyInstaller spec is a committed source file needed for releases
+# The PyInstaller spec and helper manifest are committed source files needed for releases
 !packaging/pyinstaller/tunnelconnect.spec
+!packaging/windows/helper.manifest
 
 # Build output from fetch-cores.py
 vendor/
