@@ -1,0 +1,126 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""One PyInstaller spec for both releases.
+
+    pyinstaller packaging/pyinstaller/tunnelconnect.spec
+
+Produces a folder (``dist/TunnelConnect``) that runs on a machine with no
+Python and no Qt: the interpreter, the Qt plugins and the Python packages are
+all inside it. The bundled cores are copied in beside the executable as
+``cores/``, which ``tunnelconnect.bundled`` puts first on PATH.
+
+Two executables are built on Windows: the window, and the helper that carries
+the administrator manifest. Only the helper is elevated, because Windows UIPI
+stops an unelevated Explorer from dropping a config onto an elevated window.
+"""
+
+import shutil
+import sys
+from pathlib import Path
+
+from PyInstaller.utils.hooks import collect_data_files
+
+ROOT = Path(SPECPATH).resolve().parent.parent
+ENTRY = ROOT / "packaging" / "entry"
+ICONS = ROOT / "packaging" / "icons"
+WINDOWS = sys.platform == "win32"
+PLATFORM_KEY = "windows-x64" if WINDOWS else "linux-x64"
+CORES = ROOT / "vendor" / "cores" / PLATFORM_KEY
+APP_NAME = "TunnelConnect"
+
+# Package data the app reads at run time: the format decoders' tables and the
+# stylesheet. Without these the frozen app starts and then cannot open a config.
+datas = collect_data_files("tunnelcodec") + collect_data_files("tunnelconnect")
+
+# The GTK window is still in the tree and still runs from source, but a Qt
+# release does not carry it (it would pull in PyGObject, typelibs and schemas).
+excludes = [
+    "gi", "PyGObject", "tkinter", "pytest", "setuptools", "pip", "wheel",
+    "mypy", "ruff", "unittest", "pydoc_data",
+]
+
+a = Analysis(
+    [str(ENTRY / "window.py")],
+    pathex=[],
+    binaries=[],
+    datas=datas,
+    hiddenimports=["tunnelconnect.qt", "paramiko", "cryptography", "msgpack"],
+    hookspath=[],
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure)
+
+window = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name=APP_NAME,
+    debug=False,
+    strip=False,
+    upx=False,
+    console=False,
+    icon=str(ICONS / "dev.tunnelconnect.App.ico") if WINDOWS else None,
+)
+
+exes = [window]
+
+if WINDOWS:
+    helper_analysis = Analysis(
+        [str(ENTRY / "helper.py")],
+        pathex=[],
+        binaries=[],
+        datas=datas,
+        hiddenimports=["tunnelconnect.privileged", "tunnelconnect.tun", "tunnelconnect.killswitch",
+                       "tunnelconnect.lifetime", "tunnelconnect.resolver"],
+        hookspath=[],
+        runtime_hooks=[],
+        excludes=excludes,
+        noarchive=False,
+    )
+    exes.append(
+        EXE(
+            PYZ(helper_analysis.pure),
+            helper_analysis.scripts,
+            [],
+            exclude_binaries=True,
+            name="TunnelConnectHelper",
+            debug=False,
+            strip=False,
+            upx=False,
+            # The helper talks on stdout, which is how the window reads its status.
+            console=True,
+            icon=str(ICONS / "dev.tunnelconnect.App.ico"),
+            manifest=str(ROOT / "packaging" / "windows" / "helper.manifest"),
+        )
+    )
+
+COLLECT(
+    *exes,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    name=APP_NAME,
+)
+
+# The cores belong beside the executable, not inside PyInstaller's own folder:
+# that is where the window and the elevated helper both look first.
+dist = Path(DISTPATH) / APP_NAME
+# The window's own icon, for the taskbar and the tray: the source tree it would
+# otherwise read from is not in a frozen build.
+icons_src = ROOT / "packaging" / "icons"
+icons_dst = dist / "icons"
+if icons_dst.exists():
+    shutil.rmtree(icons_dst)
+shutil.copytree(icons_src, icons_dst)
+if CORES.is_dir():
+    target = dist / "cores"
+    if target.exists():
+        shutil.rmtree(target)
+    shutil.copytree(CORES, target)
+else:
+    print(f"WARNING: no bundled cores at {CORES}; the release would need them on PATH")
