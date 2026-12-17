@@ -94,7 +94,7 @@ def check_through_tun(
     try:
         addresses = socket.getaddrinfo(target_host, target_port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
-        where = resolver.describe_current()
+        where = resolver.describe_current(interface)
         return HealthResult(
             False, None, "dns",
             f"the tunnel carries traffic ({carries_detail}) but the lookup of {target_host} was not "

@@ -509,35 +509,41 @@ class _Helper:
                 self._bridge = _WindowsTun({**job, "interface": interface}, self.status)
                 self._bridge.start()
                 self._running = True
+                ready_detail = f"adapter {interface}, route proven by the health probe"
                 self.status.emit("tun", detail=f"{interface} adapter is up")
-                self.status.emit("ready", detail=f"adapter {interface}, route proven by the health probe")
-                return
+            else:
+                ok, message = check_tun_prerequisites()
+                if not ok:
+                    raise TunError(message)
+                endpoints = [tuple(item) for item in job.get("endpoints", []) if len(item) == 2]
+                self._check_still_wanted()
+                self.status.emit("killswitch", detail="installing deny-by-default rules")
+                note = killswitch.install(
+                    interface=interface, endpoints=[(str(ip), int(port)) for ip, port in endpoints]
+                )
+                self._kill_switch = True
+                self.status.emit("killswitch", detail=note)
+                self._check_still_wanted()
+                self._bridge = TunBridge(
+                    upstream_host=str(job["upstream_host"]),
+                    upstream_port=int(job["upstream_port"]),
+                    on_log=lambda line: self.status.log(line),
+                    upstream_supports_udp=bool(job.get("upstream_supports_udp", True)),
+                    # The server's own addresses stay outside the tunnel, or the
+                    # core's dial to the server loops back into the connector.
+                    exclude_addresses=excluded_addresses(job),
+                )
+                self._bridge.start()
+                self._running = True
+                ready_detail = self._bridge.status_detail()
+                self.status.emit("tun", detail=ready_detail)
 
-            ok, message = check_tun_prerequisites()
-            if not ok:
-                raise TunError(message)
-            endpoints = [tuple(item) for item in job.get("endpoints", []) if len(item) == 2]
-            self._check_still_wanted()
-            self.status.emit("killswitch", detail="installing deny-by-default rules")
-            note = killswitch.install(interface=interface, endpoints=[(str(ip), int(port)) for ip, port in endpoints])
-            self._kill_switch = True
-            self.status.emit("killswitch", detail=note)
-            self._check_still_wanted()
-            self._bridge = TunBridge(
-                upstream_host=str(job["upstream_host"]),
-                upstream_port=int(job["upstream_port"]),
-                on_log=lambda line: self.status.log(line),
-                upstream_supports_udp=bool(job.get("upstream_supports_udp", True)),
-                # The server's own addresses stay outside the tunnel, or the
-                # core's dial to the server loops back into the connector.
-                exclude_addresses=excluded_addresses(job),
-            )
-            self._bridge.start()
-            self._running = True
-            self.status.emit("tun", detail=self._bridge.status_detail())
-            # The route is up, so DNS sent to a public resolver now travels
-            # through the tunnel. Until this succeeds, name resolution is still
-            # pointed at a LAN server the kill switch has just cut off.
+            # The same call on both platforms, and the same reason: until this
+            # succeeds, name resolution still points at a server the tunnel has
+            # just cut off - the kill switch on POSIX, strict_route on Windows -
+            # so the tunnel carries traffic and no name resolves. What it does
+            # underneath (resolv.conf, resolvectl, or the adapter's own servers)
+            # is the resolver's business, not this helper's.
             self._check_still_wanted()
             dns_ok, dns_message = resolver.apply(interface)
             self.status.log(f"dns: {dns_message}")
@@ -546,7 +552,7 @@ class _Helper:
                     "the tunnel is up but DNS could not be moved into it: " + dns_message
                 )
             self.status.emit("dns", detail=dns_message)
-            self.status.emit("ready", detail=self._bridge.status_detail())
+            self.status.emit("ready", detail=ready_detail)
         except _Abandoned as exc:
             self.status.log(f"start abandoned: {exc}")
             self._stop()

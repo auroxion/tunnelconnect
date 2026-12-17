@@ -20,6 +20,21 @@ Two mechanisms, in this order of preference:
 * A plain ``/etc/resolv.conf``: the file (or the symlink to it) is backed up and
   replaced, then restored byte for byte. A crash leaves a state file behind, and
   the next start restores from it before doing anything else.
+
+Windows removes half the problem: DNS is per adapter there, and the tunnel
+adapter is created by the core and destroyed with it. The servers are set on
+that adapter alone, so when the tunnel goes down - a disconnect, a crash or a
+kill - the adapter and its DNS go together and there is nothing on the machine
+left pointing at a resolver that is gone. That is why :func:`restore` has
+nothing to do there. The servers are still public resolvers carried by the
+tunnel, for the same reason as on Linux: they are what the tunnel carries, and
+if the tunnel ever disappears they are still real resolvers rather than an
+address inside a device that no longer exists.
+
+Which mechanism applies is decided once, at import, in :data:`backend` at the
+bottom of this file. Everything above it is shared, and every caller - the
+elevated helper, the health probe, the janitor - goes through
+``apply``/``restore``/``describe_current`` without knowing what it is running on.
 """
 
 from __future__ import annotations
@@ -28,6 +43,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -87,7 +103,7 @@ def resolved_available() -> bool:
     return code == 0
 
 
-def describe_current() -> str:
+def _describe_posix(interface: str = "") -> str:
     """One line about who owns DNS right now, for the log."""
     if resolved_available():
         _code, output = _run(["resolvectl", "status", "--no-pager"])
@@ -140,14 +156,14 @@ def _read_state(path: Path) -> ResolverState | None:
         return None
 
 
-def pending(state_dir: Path | None = None) -> ResolverState | None:
+def _pending_state(state_dir: Path | None = None) -> ResolverState | None:
     """A change that was never undone, from a run that did not shut down cleanly."""
     return _read_state(_state_path(state_dir))
 
 
-def apply(interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
-          state_dir: Path | None = None) -> tuple[bool, str]:
-    """Send DNS through the tunnel. Returns (ok, what happened)."""
+def _apply_posix(interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
+                 state_dir: Path | None = None) -> tuple[bool, str]:
+    """Send DNS through the tunnel, the way a POSIX machine does it."""
     directory = _state_dir(state_dir)
     directory.mkdir(parents=True, exist_ok=True)
     state_path = _state_path(state_dir)
@@ -191,9 +207,43 @@ def apply(interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
     return True, f"{RESOLV_CONF} now points at {', '.join(servers)} (through the tunnel)"
 
 
-def restore(*, state_dir: Path | None = None) -> tuple[bool, str]:
+def set_windows_adapter_dns(
+    interface: str, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
+) -> tuple[bool, str]:
+    """Point one Windows adapter at ``servers``.
+
+    Per adapter on purpose: only the tunnel adapter changes, the Wi-Fi or
+    Ethernet adapter keeps the DNS it had, and the change is undone by that
+    adapter disappearing when the core exits. Nothing is saved and nothing is
+    restored, so a kill cannot leave a resolver behind that points at a device
+    that is gone.
+
+    netsh rather than ``SetInterfaceDnsSettings``: the API wants an interface
+    LUID, a GUID and a wide-string struct, none of which can be exercised on the
+    machine this was written on. A wrong struct in the elevated helper fails
+    worse than two hidden netsh calls at connect time.
+    """
+    if not servers:
+        return False, "no DNS servers to set"
+    commands = [
+        ["netsh", "interface", "ipv4", "set", "dns", f"name={interface}", "static", servers[0], "primary"],
+    ]
+    for position, server in enumerate(servers[1:], start=2):
+        commands.append(
+            ["netsh", "interface", "ipv4", "add", "dns", f"name={interface}", server, f"index={position}"]
+        )
+    for command in commands:
+        code, output = _run(command)
+        if code != 0:
+            return False, (
+                f"netsh could not set the DNS on {interface}: {output.strip() or f'exit {code}'}"
+            )
+    return True, f"{interface} now uses {', '.join(servers)}, answered through the tunnel"
+
+
+def _restore_posix(*, state_dir: Path | None = None) -> tuple[bool, str]:
     """Put DNS back the way it was. Safe to call when nothing was changed."""
-    state = pending(state_dir)
+    state = _pending_state(state_dir)
     if state is None:
         return True, "DNS was not changed, so there is nothing to restore"
 
@@ -222,3 +272,94 @@ def restore(*, state_dir: Path | None = None) -> tuple[bool, str]:
     backup.unlink(missing_ok=True)
     _state_path(state_dir).unlink(missing_ok=True)
     return True, f"{RESOLV_CONF} restored to what it was before the tunnel"
+
+
+# -- the platform seam -------------------------------------------------------
+# The one place in this module that knows which OS the process is on, decided
+# once at import. Everything above it is shared; everything that calls
+# apply()/restore()/describe_current() is unaware of the difference.
+
+
+class _ResolverBackend:
+    """What moving DNS into the tunnel means on one platform."""
+
+    def describe(self, interface: str = "") -> str:
+        raise NotImplementedError
+
+    def apply(self, interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
+              state_dir: Path | None = None) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def restore(self, *, state_dir: Path | None = None) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def pending(self, state_dir: Path | None = None) -> ResolverState | None:
+        raise NotImplementedError
+
+
+class _PosixResolver(_ResolverBackend):
+    """The resolver is a file, or systemd-resolved owns it, and state is on disk."""
+
+    def describe(self, interface: str = "") -> str:
+        return _describe_posix(interface)
+
+    def apply(self, interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
+              state_dir: Path | None = None) -> tuple[bool, str]:
+        return _apply_posix(interface, servers=servers, state_dir=state_dir)
+
+    def restore(self, *, state_dir: Path | None = None) -> tuple[bool, str]:
+        return _restore_posix(state_dir=state_dir)
+
+    def pending(self, state_dir: Path | None = None) -> ResolverState | None:
+        return _pending_state(state_dir)
+
+
+class _WindowsResolver(_ResolverBackend):
+    """DNS belongs to an adapter, and the tunnel adapter dies with the core."""
+
+    def describe(self, interface: str = "") -> str:
+        # Never a file path: /etc/resolv.conf does not exist here, and a probe
+        # that names it sends the reader looking for something that was never
+        # meant to be there.
+        name = interface or "the tunnel adapter"
+        return (
+            f"{name} uses {', '.join(PUBLIC_RESOLVERS)}, set when the tunnel came up; "
+            "Windows sends those queries into the tunnel and the core answers them"
+        )
+
+    def apply(self, interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
+              state_dir: Path | None = None) -> tuple[bool, str]:
+        return set_windows_adapter_dns(interface, servers)
+
+    def restore(self, *, state_dir: Path | None = None) -> tuple[bool, str]:
+        return True, (
+            "nothing to restore on Windows: the servers were set on the tunnel adapter, "
+            "which goes away with the core that owns it"
+        )
+
+    def pending(self, state_dir: Path | None = None) -> ResolverState | None:
+        return None
+
+
+backend: _ResolverBackend = _WindowsResolver() if sys.platform == "win32" else _PosixResolver()
+
+
+def describe_current(interface: str = "") -> str:
+    """One line about who owns DNS right now, for the log."""
+    return backend.describe(interface)
+
+
+def apply(interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
+          state_dir: Path | None = None) -> tuple[bool, str]:
+    """Send DNS through the tunnel. Returns (ok, what happened)."""
+    return backend.apply(interface, servers=servers, state_dir=state_dir)
+
+
+def restore(*, state_dir: Path | None = None) -> tuple[bool, str]:
+    """Put DNS back the way it was. Safe to call when nothing was changed."""
+    return backend.restore(state_dir=state_dir)
+
+
+def pending(state_dir: Path | None = None) -> ResolverState | None:
+    """A change that was never undone, from a run that did not shut down cleanly."""
+    return backend.pending(state_dir)
