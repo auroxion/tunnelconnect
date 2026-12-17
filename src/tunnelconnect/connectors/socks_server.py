@@ -1,8 +1,10 @@
-"""A minimal, local-only SOCKS5 server (RFC 1928, CONNECT command only).
+"""A minimal, local-only SOCKS5 server (RFC 1928, CONNECT and UDP ASSOCIATE).
 
 This is deliberately small in scope: no-auth only (it binds to 127.0.0.1 for
-a single local user), CONNECT only (no BIND/UDP ASSOCIATE, which nothing in
-this app's use case needs), and IPv4/IPv6/domain destination addresses.
+a single local user), CONNECT plus UDP ASSOCIATE when the caller supplies a
+``datagram_opener``, and IPv4/IPv6/domain destination addresses. Without a
+datagram opener, UDP ASSOCIATE is answered with "command not supported" so a
+client falls back to TCP instead of hanging on a broken association.
 
 It is transport-agnostic: callers supply a ``channel_opener`` callback that
 turns a requested ``(host, port)`` destination into anything exposing a
@@ -19,7 +21,8 @@ import selectors
 import socket
 import struct
 import threading
-from typing import Callable, Protocol
+from collections.abc import Callable
+from typing import Protocol
 
 _log = logging.getLogger("tunnelconnect.socks_server")
 
@@ -204,7 +207,7 @@ class Socks5Server:
         client_sock.settimeout(_HANDSHAKE_TIMEOUT_SECONDS)
         try:
             self._do_handshake_and_relay(client_sock)
-        except (OSError, ValueError, ConnectionError) as exc:
+        except (OSError, ValueError, ConnectionError, ChannelOpenError) as exc:
             self._on_log(f"SOCKS5 client {addr[0]}:{addr[1]} error: {exc}")
             with contextlib.suppress(OSError):
                 client_sock.close()
@@ -253,11 +256,15 @@ class Socks5Server:
         _relay(client_sock, remote, on_log=self._on_log)
 
     def _handle_udp_associate(self, client_sock: socket.socket) -> None:
+        datagram_opener = self._datagram_opener
+        assert datagram_opener is not None  # caller verified and sent COMMAND_NOT_SUPPORTED otherwise
         udp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         udp_sock.bind((self._bind_host, 0))
         udp_sock.settimeout(_HANDSHAKE_TIMEOUT_SECONDS)
         host, port = udp_sock.getsockname()
-        client_sock.sendall(struct.pack("!BBBB4sH", _SOCKS_VERSION, _REPLY_OK, 0, _ATYP_IPV4, socket.inet_aton(host), port))
+        client_sock.sendall(
+            struct.pack("!BBBB4sH", _SOCKS_VERSION, _REPLY_OK, 0, _ATYP_IPV4, socket.inet_aton(host), port)
+        )
         client_addr = client_sock.getpeername()[0]
         try:
             while True:
@@ -265,7 +272,13 @@ class Socks5Server:
                 if source[0] != client_addr:
                     continue
                 host, port, payload = self._parse_udp_request(packet)
-                reply = self._datagram_opener(host, port, payload)
+                try:
+                    reply = datagram_opener(host, port, payload)
+                except ChannelOpenError as exc:
+                    # One unusable datagram must not tear down the association:
+                    # that took SSH profiles down on their first UDP packet.
+                    self._on_log(f"SOCKS5 UDP datagram to {host}:{port} could not be tunnelled: {exc}")
+                    continue
                 if reply is not None:
                     udp_sock.sendto(self._pack_udp_response(host, port, reply), source)
         except (OSError, ValueError, ConnectionError):
@@ -280,12 +293,16 @@ class Socks5Server:
         offset = 4
         atyp = packet[3]
         if atyp == _ATYP_IPV4:
-            host = socket.inet_ntoa(packet[offset : offset + 4]); offset += 4
+            host = socket.inet_ntoa(packet[offset : offset + 4])
+            offset += 4
         elif atyp == _ATYP_DOMAIN:
-            length = packet[offset]; offset += 1
-            host = packet[offset : offset + length].decode("ascii"); offset += length
+            length = packet[offset]
+            offset += 1
+            host = packet[offset : offset + length].decode("ascii")
+            offset += length
         elif atyp == _ATYP_IPV6:
-            host = socket.inet_ntop(socket.AF_INET6, packet[offset : offset + 16]); offset += 16
+            host = socket.inet_ntop(socket.AF_INET6, packet[offset : offset + 16])
+            offset += 16
         else:
             raise ValueError("unsupported SOCKS5 UDP address type")
         port = struct.unpack("!H", packet[offset : offset + 2])[0]

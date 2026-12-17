@@ -2,14 +2,53 @@
 
 from __future__ import annotations
 
+import collections
+import ctypes
+import ipaddress
 import json
 import os
+import queue
+import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
+
+TUN_INTERFACE = "tunnelconnect0"
+TUN_ADDRESS = "172.19.0.1/30"
+
+# Destinations that must stay on the physical link: loopback, link-local, the
+# three RFC1918 private ranges (so printers, NAS boxes, the router and other
+# LAN devices keep working), and multicast/broadcast for local discovery.
+_DIRECT_CIDRS = (
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "255.255.255.255/32",
+)
+
+# DNS is resolved over the tunnel, never over the physical link. A DoH endpoint
+# addressed by IP needs no bootstrap lookup, and it travels over TCP/443 --
+# the one port every SSH payload gateway and HTTP relay in this app is known to
+# carry. Plain UDP/53 or TCP/53 is deliberately not used: the SSH connector's
+# local SOCKS5 server only carries UDP when the profile configures a remote UDP
+# helper, so a UDP-based resolver would break every SSH profile.
+_DNS_SERVER_HOST = "1.1.1.1"
+_DNS_SERVER_DOH = "https://1.1.1.1/dns-query"
+
+_STARTUP_TIMEOUT_SECONDS = 10.0
+_INTERFACE_GONE_TIMEOUT_SECONDS = 5.0
+_IP_COMMAND_TIMEOUT_SECONDS = 5.0
+_LOG_TAIL_LINES = 20
+
+_PR_SET_PDEATHSIG = 1
 
 
 class TunError(RuntimeError):
@@ -24,93 +63,469 @@ def check_tun_prerequisites() -> tuple[bool, str]:
         return False, "sing-box is not installed; use the bundled AppImage or install sing-box"
     if not Path("/dev/net/tun").exists():
         return False, "Linux TUN device is unavailable at /dev/net/tun"
+    if shutil.which("ip") is None:
+        return False, "the iproute2 'ip' command is missing; it is required to verify the tunnel route"
     return True, "full-device TUN prerequisites found"
+
+
+# -- sing-box config ---------------------------------------------------------
+
+
+def _sing_box_version_tuple() -> tuple[int, int, int] | None:
+    """Return the installed sing-box version, or None when it cannot be read."""
+    binary = shutil.which("sing-box")
+    if binary is None:
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "version"], capture_output=True, text=True, timeout=_IP_COMMAND_TIMEOUT_SECONDS, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    match = re.search(r"version\s+v?(\d+)\.(\d+)\.(\d+)", (result.stdout or "") + (result.stderr or ""))
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _uses_rule_actions(version: tuple[int, int, int] | None) -> bool:
+    """Route rule actions (``hijack-dns``/``reject``) exist from sing-box 1.11.0."""
+    if version is None:
+        return True
+    return version >= (1, 11, 0)
+
+
+def _uses_typed_dns_servers(version: tuple[int, int, int] | None) -> bool:
+    """Typed DNS servers (``type``/``server``) exist from sing-box 1.12.0."""
+    if version is None:
+        return False
+    return version >= (1, 12, 0)
+
+
+def build_tun_config(
+    *,
+    upstream_host: str,
+    upstream_port: int,
+    upstream_supports_udp: bool = True,
+    sing_box_version: tuple[int, int, int] | None = None,
+    exclude_addresses: Sequence[str] = (),
+) -> dict[str, object]:
+    """Build the sing-box TUN configuration without starting a process.
+
+    ``upstream_supports_udp`` says whether the local SOCKS5 endpoint behind
+    ``proxy-out`` can carry UDP at all (an SSH profile without a remote UDP
+    helper cannot). When it cannot, UDP is rejected outright instead of being
+    forwarded to a proxy that will refuse it.
+    """
+    if not upstream_host or not 1 <= upstream_port <= 65535:
+        raise TunError("TUN upstream must have a valid host and port")
+    # The tunnel server itself has to stay reachable outside the tunnel. Without
+    # this the core's own dial to the server enters the TUN, comes back to the
+    # connector, and the tunnel dials itself: the log fills with the server's
+    # address and nothing, DNS included, ever gets an answer.
+    excluded = []
+    for address in exclude_addresses:
+        address = str(address).strip()
+        if not address:
+            continue
+        try:
+            excluded.append(f"{ipaddress.ip_address(address)}/32")
+        except ValueError:
+            continue
+    modern_actions = _uses_rule_actions(sing_box_version)
+    typed_dns = _uses_typed_dns_servers(sing_box_version)
+
+    try:
+        ipaddress.ip_address(upstream_host)
+    except ValueError:
+        endpoint_rule: dict[str, object] = {"domain": [upstream_host], "outbound": "direct"}
+    else:
+        endpoint_rule = {"ip_cidr": [f"{upstream_host}/32"], "outbound": "direct"}
+
+    inbound: dict[str, object] = {
+        "type": "tun",
+        "tag": "tun-in",
+        "interface_name": TUN_INTERFACE,
+        "address": [TUN_ADDRESS],
+        "auto_route": True,
+        "strict_route": True,
+        "stack": "system",
+    }
+    if excluded:
+        modern_tun = sing_box_version is None or sing_box_version >= (1, 11, 0)
+        inbound["route_exclude_address" if modern_tun else "inet4_route_exclude_address"] = excluded
+    if not modern_actions:
+        # sing-box < 1.11 has no rule actions, so sniffing is still an inbound field.
+        inbound["sniff"] = True
+
+    outbounds: list[dict[str, object]] = [
+        {"type": "socks", "tag": "proxy-out", "server": upstream_host, "server_port": upstream_port},
+        {"type": "direct", "tag": "direct"},
+    ]
+
+    rules: list[dict[str, object]] = []
+    if modern_actions:
+        rules.append({"action": "sniff"})
+        # Answer every port-53 packet that reaches the TUN from the tunnel's own
+        # DNS module. This has to be the first matching rule: a LAN DNS server
+        # would otherwise take the query out of the tunnel on the direct rule.
+        rules.append({"protocol": "dns", "action": "hijack-dns"})
+    else:
+        outbounds.append({"type": "dns", "tag": "dns-out"})
+        rules.append({"protocol": "dns", "outbound": "dns-out"})
+    rules.append({"ip_cidr": list(_DIRECT_CIDRS) + excluded, "outbound": "direct"})
+    # Do not send the local SOCKS endpoint back through the TUN.
+    rules.append(endpoint_rule)
+    if not upstream_supports_udp:
+        if modern_actions:
+            rules.append({"network": "udp", "action": "reject"})
+        else:
+            outbounds.append({"type": "block", "tag": "block-out"})
+            rules.append({"network": "udp", "outbound": "block-out"})
+
+    if typed_dns:
+        dns_server: dict[str, object] = {
+            "type": "https",
+            "tag": "proxy-dns",
+            "server": _DNS_SERVER_HOST,
+            "detour": "proxy-out",
+        }
+    else:
+        dns_server = {
+            "tag": "proxy-dns",
+            "address": _DNS_SERVER_DOH,
+            "detour": "proxy-out",
+            # IPv6 is not carried by the TUN, so never hand out AAAA answers
+            # that nothing can reach.
+            "strategy": "ipv4_only",
+        }
+
+    return {
+        "log": {"level": "warn"},
+        "dns": {"servers": [dns_server], "final": "proxy-dns"},
+        "inbounds": [inbound],
+        "outbounds": outbounds,
+        "route": {"auto_detect_interface": True, "rules": rules, "final": "proxy-out"},
+    }
+
+
+# -- interface and route inspection -----------------------------------------
+
+
+def _run_ip(*args: str) -> tuple[int, str]:
+    try:
+        result = subprocess.run(
+            ["ip", *args], capture_output=True, text=True, timeout=_IP_COMMAND_TIMEOUT_SECONDS, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 127, str(exc)
+    return result.returncode, f"{result.stdout or ''}{result.stderr or ''}"
+
+
+def interface_present(interface: str = TUN_INTERFACE) -> bool:
+    """True when the kernel currently has the TUN device."""
+    return Path(f"/sys/class/net/{interface}").exists()
+
+
+def _route_table_for_interface(interface: str = TUN_INTERFACE) -> str | None:
+    """Return the routing table holding the default route via ``interface``."""
+    code, output = _run_ip("-4", "route", "show", "table", "all")
+    if code != 0:
+        return None
+    for line in output.splitlines():
+        fields = line.split()
+        if "dev" not in fields:
+            continue
+        dev_index = fields.index("dev")
+        if fields[dev_index + 1 : dev_index + 2] != [interface]:
+            continue
+        if not fields or fields[0] not in {"default", "0.0.0.0/1", "128.0.0.0/1"}:
+            continue
+        if "table" in fields:
+            return fields[fields.index("table") + 1]
+        return "main"
+    return None
+
+
+def route_present(interface: str = TUN_INTERFACE) -> tuple[bool, str]:
+    """Verify that the default route really goes through the tunnel device."""
+    table = _route_table_for_interface(interface)
+    if table is None:
+        return False, f"no default route through {interface}"
+    if table == "main":
+        return True, f"default route via {interface} in the main table"
+    code, output = _run_ip("-4", "rule", "show")
+    if code != 0:
+        return False, f"could not read the IPv4 policy rules: {output.strip()}"
+    if f"lookup {table}" not in output:
+        return False, f"route table {table} is not selected by any ip rule"
+    return True, f"default route via {interface} (table {table}, selected by an ip rule)"
+
+
+def wait_interface_gone(interface: str = TUN_INTERFACE, timeout: float = _INTERFACE_GONE_TIMEOUT_SECONDS) -> bool:
+    """Wait for the TUN device to disappear; True when it is confirmed gone."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not interface_present(interface):
+            return True
+        time.sleep(0.05)
+    return not interface_present(interface)
+
+
+def remove_stale_interface(interface: str = TUN_INTERFACE) -> tuple[bool, str]:
+    """Delete a TUN device left behind by a crash. Returns (removed, detail)."""
+    if not interface_present(interface):
+        return False, ""
+    code, output = _run_ip("link", "delete", interface)
+    if code != 0:
+        return False, f"could not remove the leftover {interface} device: {output.strip()}"
+    if not wait_interface_gone(interface):
+        return False, f"the leftover {interface} device is still present after removal"
+    return True, f"removed a leftover {interface} device"
+
+
+# -- child process lifetime --------------------------------------------------
+
+_LIBC: ctypes.CDLL | None
+try:  # pragma: no cover - depends on the platform's libc
+    _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+except OSError:  # pragma: no cover
+    _LIBC = None
+
+
+def _child_preexec(expected_parent: int) -> Callable[[], None]:
+    """Build the pre-exec hook that ties the child's life to this process.
+
+    ``PR_SET_PDEATHSIG`` is delivered when the *thread* that forked the child
+    exits, so the child is forked from :class:`_ChildSpawner`'s long-lived
+    thread. The ``getppid`` check closes the window where this process dies
+    between ``fork`` and ``prctl``.
+    """
+
+    def _preexec() -> None:
+        if _LIBC is not None:
+            _LIBC.prctl(_PR_SET_PDEATHSIG, int(signal.SIGTERM), 0, 0, 0)
+        if os.getppid() != expected_parent:  # pragma: no cover - race with parent death
+            os._exit(1)
+
+    return _preexec
+
+
+class _ChildSpawner:
+    """Fork child processes from a thread that lives as long as the app.
+
+    ``subprocess.Popen`` forks from the calling thread, and the parent-death
+    signal fires when that thread exits. Starting sing-box from a short-lived
+    worker thread would therefore kill it the moment the worker returned.
+    """
+
+    def __init__(self) -> None:
+        self._requests: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(target=self._serve, daemon=True, name="tunnelconnect-spawner")
+        self._thread.start()
+
+    def spawn(self, argv: Sequence[str]) -> subprocess.Popen[str]:
+        outcome: dict[str, object] = {}
+        done = threading.Event()
+        self._requests.put((list(argv), os.getpid(), outcome, done))
+        if not done.wait(timeout=30.0):
+            raise TunError("timed out while starting sing-box")
+        error = outcome.get("error")
+        if isinstance(error, OSError):
+            raise TunError(f"could not start sing-box: {error}")
+        process = outcome.get("process")
+        if not isinstance(process, subprocess.Popen):
+            raise TunError("could not start sing-box")
+        return process
+
+    def _serve(self) -> None:
+        while True:
+            argv, expected_parent, outcome, done = self._requests.get()
+            try:
+                outcome["process"] = subprocess.Popen(
+                    argv,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    preexec_fn=_child_preexec(expected_parent),
+                )
+            except OSError as exc:
+                outcome["error"] = exc
+            finally:
+                done.set()
+
+
+_spawner: _ChildSpawner | None = None
+_spawner_lock = threading.Lock()
+
+
+def _child_spawner() -> _ChildSpawner:
+    global _spawner
+    with _spawner_lock:
+        if _spawner is None:
+            _spawner = _ChildSpawner()
+        return _spawner
 
 
 class TunBridge:
     """Run sing-box with a TUN inbound chained to a local SOCKS5 proxy."""
 
-    def __init__(self, *, upstream_host: str, upstream_port: int, on_log) -> None:
+    def __init__(
+        self,
+        *,
+        upstream_host: str,
+        upstream_port: int,
+        on_log: Callable[[str], None],
+        upstream_supports_udp: bool = True,
+        exclude_addresses: Sequence[str] = (),
+    ) -> None:
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
+        self.upstream_supports_udp = upstream_supports_udp
+        self.exclude_addresses = tuple(exclude_addresses)
+        self.interface = TUN_INTERFACE
         self._on_log = on_log
         self._process: subprocess.Popen[str] | None = None
         self._config_path: Path | None = None
         self._reader: threading.Thread | None = None
+        self._recent: collections.deque[str] = collections.deque(maxlen=_LOG_TAIL_LINES)
+
+    # -- lifecycle -----------------------------------------------------------
 
     def start(self) -> None:
+        """Start sing-box and prove the tunnel is actually up before returning."""
+        if self._process is not None and self._process.poll() is None:
+            raise TunError("TUN bridge is already running")
         prerequisites_ok, prerequisite_message = check_tun_prerequisites()
         if not prerequisites_ok:
             raise TunError(prerequisite_message)
         binary = shutil.which("sing-box")
         assert binary is not None
 
-        config = {
-            "log": {"level": "warn"},
-            "inbounds": [
-                {
-                    "type": "tun",
-                    "tag": "tun-in",
-                    "interface_name": "tunnelconnect0",
-                    "address": ["172.19.0.1/30"],
-                    "auto_route": True,
-                    "strict_route": True,
-                    "stack": "system",
-                }
-            ],
-            "outbounds": [
-                {
-                    "type": "socks",
-                    "tag": "proxy-out",
-                    "server": self.upstream_host,
-                    "server_port": self.upstream_port,
-                },
-                {"type": "direct", "tag": "direct"},
-            ],
-            "route": {
-                "auto_detect_interface": True,
-                "rules": [
-                    {"ip_cidr": ["127.0.0.0/8", "169.254.0.0/16"], "outbound": "direct"},
-                ],
-                "final": "proxy-out",
-            },
-        }
+        self._prepare_config(binary)
+
+        try:
+            self._process = _child_spawner().spawn([binary, "run", "-c", str(self._config_path)])
+        except TunError:
+            self.stop()
+            raise
+
+        if self._process.stdout is not None:
+            self._reader = threading.Thread(target=self._read_output, daemon=True, name="tunnelconnect-tun-log")
+            self._reader.start()
+
+        ready, detail = self._wait_until_ready()
+        if not ready:
+            self.stop()
+            raise TunError(detail)
+
+    def _prepare_config(self, binary: str) -> dict[str, object]:
+        """Build the config, validate it, and adapt the DNS block if the core wants the other shape.
+
+        The DNS block has two spellings: typed servers from sing-box 1.12, and the
+        legacy ``address`` form before it. The version comes from ``sing-box
+        version``, and if that output is unreadable the guess can be wrong, so the
+        core is asked and the other spelling is tried before giving up.
+        """
+        detected = _sing_box_version_tuple()
+        # The config has version-shaped fields (the DNS block, the TUN address
+        # field, the route exclusion field). When the version string cannot be
+        # read, the guess can be wrong, so the core is asked and the other
+        # spellings are tried before a connect fails over it.
+        order: list[tuple[int, int, int] | None] = [detected]
+        for fallback in ((1, 12, 0), (1, 10, 0)):
+            if fallback != detected:
+                order.append(fallback)
+
+        last_error: TunError | None = None
+        for index, version in enumerate(order):
+            candidate = build_tun_config(
+                upstream_host=self.upstream_host,
+                upstream_port=self.upstream_port,
+                upstream_supports_udp=self.upstream_supports_udp,
+                sing_box_version=version,
+                exclude_addresses=self.exclude_addresses,
+            )
+            self._write_config(candidate)
+            try:
+                self._check_config(binary)
+                if index:
+                    self._on_log(f"TUN: this sing-box wanted the {version} config shape; using it")
+                return candidate
+            except TunError as exc:
+                last_error = exc
+                text = str(exc).lower()
+                version_shaped = any(marker in text for marker in (
+                    "dns", "unknown field", "legacy", "deprecated", "route_exclude_address",
+                ))
+                if index == len(order) - 1 or not version_shaped:
+                    raise
+                self._on_log(f"TUN: {exc}; retrying with another config shape for this sing-box")
+        raise last_error if last_error is not None else TunError("sing-box config could not be built")
+
+    def _write_config(self, config: dict[str, object]) -> None:
         fd, path = tempfile.mkstemp(prefix="tunnelconnect-tun-", suffix=".json")
         self._config_path = Path(path)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(config, handle)
 
+    def _check_config(self, binary: str) -> None:
+        """Validate the generated config before touching any interface."""
+        if self._config_path is None:
+            return
         try:
-            self._process = subprocess.Popen(
-                [binary, "run", "-c", str(self._config_path)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+            result = subprocess.run(
+                [binary, "check", "-c", str(self._config_path)],
+                capture_output=True,
                 text=True,
-                bufsize=1,
+                timeout=20.0,
+                check=False,
             )
-        except OSError as exc:
-            self.stop()
-            raise TunError(f"could not start sing-box: {exc}") from exc
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self._on_log(f"TUN: could not validate the sing-box config ({exc}); starting anyway")
+            return
+        output = f"{result.stdout or ''}{result.stderr or ''}".strip()
+        if result.returncode == 0:
+            return
+        if "unknown command" in output.lower() or "unknown flag" in output.lower():
+            # sing-box too old for `check`; the startup verification still runs.
+            return
+        raise TunError(f"sing-box rejected the generated config: {output}")
 
-        if self._process.stdout is not None:
-            self._reader = threading.Thread(target=self._read_output, daemon=True, name="tunnelconnect-tun-log")
-            self._reader.start()
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and self._process.poll() is None:
-            time.sleep(0.05)
-        if self._process.poll() is not None:
-            code = self._process.returncode
-            self.stop()
-            raise TunError(f"sing-box exited during TUN startup (code {code}); CAP_NET_ADMIN may be required")
+    def _wait_until_ready(self) -> tuple[bool, str]:
+        """Wait until the process is alive, the interface exists and the route is set."""
+        deadline = time.monotonic() + _STARTUP_TIMEOUT_SECONDS
+        route_detail = "the tunnel route never appeared"
+        while time.monotonic() < deadline:
+            process = self._process
+            if process is not None and process.poll() is not None:
+                code = process.returncode
+                tail = "; ".join(self._recent)
+                suffix = f": {tail}" if tail else ""
+                return False, (
+                    f"sing-box exited during TUN startup (code {code}); CAP_NET_ADMIN may be required{suffix}"
+                )
+            if interface_present(self.interface):
+                route_ok, route_detail = route_present(self.interface)
+                if route_ok:
+                    return True, route_detail
+            time.sleep(0.1)
+        if not interface_present(self.interface):
+            return False, f"sing-box started but the {self.interface} interface never appeared"
+        return False, f"sing-box started but traffic is not routed through {self.interface}: {route_detail}"
 
     def _read_output(self) -> None:
         process = self._process
         if process is None or process.stdout is None:
             return
         for line in process.stdout:
-            self._on_log(f"TUN: {line.rstrip()}")
+            text = line.rstrip()
+            self._recent.append(text)
+            self._on_log(f"TUN: {text}")
 
     def stop(self) -> None:
+        """Stop sing-box and wait until the interface is really gone."""
         process = self._process
         self._process = None
         if process is not None and process.poll() is None:
@@ -120,6 +535,22 @@ class TunBridge:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        if not wait_interface_gone(self.interface):
+            self._on_log(f"TUN: {self.interface} is still present after sing-box exited")
         if self._config_path is not None:
             self._config_path.unlink(missing_ok=True)
             self._config_path = None
+        self._reader = None
+
+    # -- introspection -------------------------------------------------------
+
+    def interface_gone(self) -> tuple[bool, str]:
+        """True when the TUN device is confirmed absent."""
+        if interface_present(self.interface):
+            return False, f"{self.interface} is still present"
+        return True, f"{self.interface} is gone"
+
+    def status_detail(self) -> str:
+        """A one-line description of the verified tunnel state, for the log."""
+        route_ok, route_detail = route_present(self.interface)
+        return route_detail if route_ok else f"route not verified: {route_detail}"

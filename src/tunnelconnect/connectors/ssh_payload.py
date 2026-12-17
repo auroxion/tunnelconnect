@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
 import socket
 import struct
+import subprocess
+import tempfile
 import threading
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -12,8 +18,13 @@ import paramiko
 
 from tunnelconnect.connectors.base import BaseConnector, ConnectorStatus
 from tunnelconnect.connectors.socks_server import ChannelOpenError, SocketLike, Socks5Server
-from tunnelconnect.exceptions import ConnectorError
+from tunnelconnect.connectors.v2ray_core import build_core_config
+from tunnelconnect.core_config import validate_config
+from tunnelconnect.exceptions import ConnectorError, MissingRuntimeError
+from tunnelconnect import bundled
+from tunnelconnect.profile import ConnectionKind, ConnectionProfile, _sanitize_dark_tunnel_v2ray
 
+_CHAIN_STARTUP_GRACE_SECONDS = 1.5
 _TCP_CONNECT_TIMEOUT_SECONDS = 15.0
 _PAYLOAD_RESPONSE_READ_TIMEOUT_SECONDS = 3.0
 _PAYLOAD_RESPONSE_MAX_BYTES = 4096
@@ -21,6 +32,63 @@ _GATEWAY_BODY_PREVIEW_BYTES = 512
 _SSH_BANNER_TIMEOUT_SECONDS = 20.0
 _SSH_AUTH_TIMEOUT_SECONDS = 20.0
 _CHANNEL_OPEN_TIMEOUT_SECONDS = 15.0
+
+
+_CHAIN_TAG = "tunnelconnect-ssh-chain"
+
+
+def _loadable_key_types() -> tuple[Any, ...]:
+    """Private-key classes this paramiko build can load, best first.
+
+    paramiko 4.0 removed DSA support and with it ``DSSKey``, so the list is built
+    from what the installed version ships rather than naming a class that may not
+    exist. Ed25519 first, then ECDSA, then RSA: the same preference order the
+    handshake uses.
+    """
+    return tuple(
+        getattr(paramiko, name)
+        for name in ("Ed25519Key", "ECDSAKey", "RSAKey", "DSSKey")
+        if hasattr(paramiko, name)
+    )
+
+
+def _looks_like_dsa_key(path: Path) -> bool:
+    """True when a private-key file is a DSA key (PEM header or OpenSSH type)."""
+    try:
+        head = path.read_bytes()[:2048]
+    except OSError:
+        return False
+    return b"DSA PRIVATE KEY" in head or b"ssh-dss" in head
+
+
+def _build_chain_config(embedded: dict[str, Any], *, socks_port: int, core_port: int) -> dict[str, Any]:
+    """Assemble the xray config for Dark Tunnel's inject-mode chain.
+
+    The embedded VLESS outbound is preserved untouched from the config, and a
+    sibling SOCKS outbound pointed at the SSH tunnel's local listener dials
+    for it: the core must reach its VLESS endpoint through the SSH tunnel,
+    not directly (the carrier usually can't reach it directly -- that's the
+    whole point of inject mode). ``sockopt.dialerProxy`` carries the tag of
+    that sibling outbound.
+    """
+    core_profile = ConnectionProfile(
+        name="chain",
+        kind=ConnectionKind.VLESS,
+        source_format="dark_tunnel",
+        core_config=_sanitize_dark_tunnel_v2ray(json.loads(json.dumps(embedded))),
+    )
+    config = build_core_config(core_profile, local_port=core_port)
+    if not config["outbounds"]:
+        raise ConnectorError("stage=inject_chain: embedded V2Ray config has no outbounds to chain through")
+    config["outbounds"][0]["sockopt"] = {"dialerProxy": _CHAIN_TAG}
+    config["outbounds"].append(
+        {
+            "protocol": "socks",
+            "tag": _CHAIN_TAG,
+            "settings": {"servers": [{"address": "127.0.0.1", "port": socks_port}]},
+        }
+    )
+    return config
 
 
 class SshPayloadConnector(BaseConnector):
@@ -34,15 +102,43 @@ class SshPayloadConnector(BaseConnector):
         self._forward_listeners: list[socket.socket] = []
         self._forward_threads: list[threading.Thread] = []
         self._jump_transports: list[paramiko.Transport] = []
+        self._chain_process: subprocess.Popen[str] | None = None
+        self._chain_config_path: Path | None = None
+        self._chain_output: deque[str] = deque(maxlen=400)
+        # Resolved once, on the first attempt (before the tunnel exists) and
+        # reused on every retry: a reconnect while the TUN is up would otherwise
+        # ask the tunnel's DNS to resolve the server the tunnel needs in order
+        # to exist, which is the same self-dial loop by another route.
+        self._pinned_address: str = ""
 
     def _connect_and_serve(self, stop_event: threading.Event) -> None:
         profile = self.profile
         if not profile.connect_host or not profile.connect_port:
             raise ConnectorError("stage=configuration: profile has no host/port to connect to")
+        if profile.connect_host in {"localhost", "127.0.0.1", "::1"} and profile.ssh_host not in {
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "",
+        }:
+            # A real SSH endpoint was configured elsewhere; dialing loopback
+            # here would just refuse connections on the local machine.
+            raise ConnectorError(
+                f"stage=configuration: refusing to connect to {profile.connect_host}:{profile.connect_port} "
+                f"when the SSH endpoint is {profile.ssh_host}:{profile.ssh_port}; profile is misconfigured"
+            )
 
+        if not self._pinned_address:
+            try:
+                self._pinned_address = socket.gethostbyname(profile.connect_host)
+            except OSError:
+                self._pinned_address = ""
+        dial_host = self._pinned_address or profile.connect_host
+        if dial_host != profile.connect_host:
+            self.log(f"stage=tcp_connect: dialling {profile.connect_host} at {dial_host}, so no DNS is needed")
         self.log(f"stage=tcp_connect: connecting to {profile.connect_host}:{profile.connect_port} ...")
         sock = socket.create_connection(
-            (profile.connect_host, profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
+            (dial_host, profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
         )
         self._raw_socket = sock
 
@@ -67,10 +163,17 @@ class SshPayloadConnector(BaseConnector):
             self._transport = transport
         except paramiko.SSHException as exc:
             message = str(exc)
-            if "protocol banner" in message.lower():
+            lowered = message.lower()
+            if "protocol banner" in lowered:
                 message = (
                     "SSH server did not send a protocol banner; the socket may have been closed by the gateway "
                     "or the endpoint is not speaking SSH"
+                )
+            elif "kex" in lowered or "incompatible" in lowered or "ssh-rsa" in lowered:
+                message = (
+                    f"{message}. paramiko 5 removed the SHA-1 key exchanges and ssh-rsa signatures, so a server "
+                    "that offers only those cannot be reached from this build; update the server, or use a "
+                    "paramiko 3.x install for that host"
                 )
             raise ConnectorError(f"stage=ssh_banner: {message}") from exc
 
@@ -83,15 +186,101 @@ class SshPayloadConnector(BaseConnector):
             bind_port=self.local_port,
             channel_opener=self._open_channel,
             on_log=self.log,
-            datagram_opener=self._open_datagram if self.profile.enable_udp_forwarding else None,
+            datagram_opener=self._open_datagram if self._datagrams_supported() else None,
         )
         self._socks_server = server
         server.start()
-        self._set_status(ConnectorStatus.CONNECTED, f"127.0.0.1:{server.bound_port}")
+
+        core_port = self._start_embedded_v2ray_core(server.bound_port)
+        if core_port is not None:
+            # Inject mode: the embedded VLESS core is chained behind this SSH
+            # tunnel, so the user-facing proxy is the core's own local SOCKS.
+            self._set_status(ConnectorStatus.CONNECTED, f"127.0.0.1:{core_port}")
+        else:
+            self._set_status(ConnectorStatus.CONNECTED, f"127.0.0.1:{server.bound_port}")
         self._start_configured_forwards()
 
         while not stop_event.is_set() and transport.is_active():
             stop_event.wait(1.0)
+
+    def _start_embedded_v2ray_core(self, socks_port: int) -> int | None:
+        """Spawn xray/v2ray behind this SSH tunnel when the config requested it.
+
+        Dark Tunnel's "inject mode" routes the embedded VLESS core's traffic
+        through the SSH payload connection (the carrier often can't reach the
+        VLESS endpoint directly). The core's own local SOCKS listener becomes
+        the user-facing proxy port. Returns its port, or None when the profile
+        doesn't request the chain.
+        """
+        embedded = self.profile.extra.get("embedded_v2ray") if isinstance(self.profile.extra, dict) else None
+        if not isinstance(embedded, dict):
+            return None
+
+        binary = shutil.which("xray") or shutil.which("v2ray")
+        if binary is None:
+            raise MissingRuntimeError(
+                "This config chains a V2Ray core behind SSH (inject mode), but no xray or v2ray "
+                "binary was found on PATH.",
+                binary_names=("xray", "v2ray"),
+                install_hint=bundled.missing_core_detail(
+                    "xray",
+                    "Install xray-core (https://github.com/XTLS/Xray-core/releases) and ensure the "
+                    "'xray' binary is on your PATH, then reconnect.",
+                ),
+            )
+
+        core_port = self._pick_free_port()
+        config = _build_chain_config(embedded, socks_port=socks_port, core_port=core_port)
+        problems = validate_config(config)
+        if problems:
+            raise ConnectorError(
+                "stage=inject_chain: the chained config would be rejected: " + "; ".join(problems)
+            )
+
+        if self.artifact_dir is not None:
+            self.artifact_dir.mkdir(parents=True, exist_ok=True)
+            config_path = self.artifact_dir / "xray-chain-config.json"
+            config_path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        else:
+            fd, path_str = tempfile.mkstemp(prefix="tunnelconnect-chain-", suffix=".json")
+            config_path = Path(path_str)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(config, fh)
+        self._chain_config_path = config_path
+
+        self.log(f"stage=inject_chain: starting {os.path.basename(binary)} behind SSH on 127.0.0.1:{core_port} ...")
+        process = subprocess.Popen(
+            [binary, "run", "-c", str(config_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        self._chain_process = process
+        threading.Thread(target=self._pump_chain_output, args=(process,), daemon=True, name="inject-chain-log").start()
+        self._stop_event.wait(_CHAIN_STARTUP_GRACE_SECONDS)
+        if process.poll() is not None:
+            tail = "\n".join(list(self._chain_output)[-40:])
+            self.log(f"stage=inject_chain: chained core output was:\n{tail}")
+            raise ConnectorError(
+                f"stage=inject_chain: chained V2Ray core exited immediately with code {process.returncode}; "
+                f"generated config kept at {config_path}"
+            )
+        return core_port
+
+    def _pump_chain_output(self, process: subprocess.Popen[str]) -> None:
+        if process.stdout is None:
+            return
+        for line in process.stdout:
+            text = line.rstrip()
+            self._chain_output.append(text)
+            self.log(text)
+
+    @staticmethod
+    def _pick_free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
 
     def _connect_jump_chain(self, transport: paramiko.Transport) -> paramiko.Transport:
         current = transport
@@ -99,7 +288,9 @@ class SshPayloadConnector(BaseConnector):
             host = str(jump.get("host", ""))
             port = int(jump.get("port", 22))
             username = str(jump.get("username") or self.profile.username or "guest")
-            channel = current.open_channel("direct-tcpip", (host, port), ("127.0.0.1", 0), timeout=_CHANNEL_OPEN_TIMEOUT_SECONDS)
+            channel = current.open_channel(
+                "direct-tcpip", (host, port), ("127.0.0.1", 0), timeout=_CHANNEL_OPEN_TIMEOUT_SECONDS
+            )
             next_transport = paramiko.Transport(channel)
             next_transport.banner_timeout = _SSH_BANNER_TIMEOUT_SECONDS
             next_transport.start_client(timeout=_SSH_BANNER_TIMEOUT_SECONDS)
@@ -200,7 +391,9 @@ class SshPayloadConnector(BaseConnector):
 
         status_code = _status_code(status_line)
         header_summary = ", ".join(
-            f"{name}={value}" for name, value in headers.items() if name.lower() in {"server", "connection", "content-type"}
+            f"{name}={value}"
+            for name, value in headers.items()
+            if name.lower() in {"server", "connection", "content-type"}
         )
         body_preview = _compact_bytes(body[:_GATEWAY_BODY_PREVIEW_BYTES])
         detail = f"status={status_line}"
@@ -232,16 +425,22 @@ class SshPayloadConnector(BaseConnector):
             key_path = Path(private_key).expanduser()
             if not key_path.is_file():
                 raise ConnectorError(f"stage=ssh_auth: private key does not exist: {key_path}")
+            if not hasattr(paramiko, "DSSKey") and _looks_like_dsa_key(key_path):
+                raise ConnectorError(
+                    "stage=ssh_auth: this is a DSA key and paramiko 5 no longer supports DSA; "
+                    "convert it to Ed25519, ECDSA or RSA"
+                )
             key_errors: list[str] = []
-            for key_type in (paramiko.Ed25519Key, paramiko.ECDSAKey, paramiko.RSAKey, paramiko.DSSKey):
+            key_types = _loadable_key_types()
+            if not key_types:  # pragma: no cover - every supported paramiko ships at least RSA
+                raise ConnectorError("stage=ssh_auth: this paramiko build exposes no private-key loaders")
+            for key_type in key_types:
                 try:
-                    key = key_type.from_private_key_file(
-                        str(key_path), password=passphrase
-                    )
+                    key = key_type.from_private_key_file(str(key_path), password=passphrase)
                     transport.auth_publickey(username, key)
                     return
                 except (paramiko.SSHException, ValueError, OSError) as exc:
-                    key_errors.append(str(exc))
+                    key_errors.append(f"{key_type.__name__}: {exc}")
             raise ConnectorError(f"stage=ssh_auth: could not load private key: {'; '.join(key_errors)}")
 
         if use_agent:
@@ -270,7 +469,7 @@ class SshPayloadConnector(BaseConnector):
                 transport.auth_password(username, "", event=None)
                 return
             raise ConnectorError(
-                f"stage=ssh_auth: server requires an authentication method this app doesn't support: {exc.allowed_types}"
+                f"stage=ssh_auth: server requires an unsupported authentication method: {exc.allowed_types}"
             ) from exc
 
     def _open_channel(self, dest_host: str, dest_port: int) -> SocketLike:
@@ -285,6 +484,19 @@ class SshPayloadConnector(BaseConnector):
         if channel is None:
             raise ChannelOpenError(f"server refused to open a channel to {dest_host}:{dest_port}")
         return channel
+
+    def _datagrams_supported(self) -> bool:
+        """Whether UDP over this SSH session can actually work.
+
+        UDP over SSH needs a remote helper command to carry each datagram. When
+        the profile has none, the local SOCKS5 server must answer UDP ASSOCIATE
+        with "command not supported" -- otherwise it accepts the association and
+        then dies on the first datagram, which is what took SSH profiles down.
+        """
+        if not self.profile.enable_udp_forwarding:
+            return False
+        helper = self.profile.extra.get("udp_helper_command") if isinstance(self.profile.extra, dict) else None
+        return bool(helper)
 
     def _open_datagram(self, dest_host: str, dest_port: int, payload: bytes) -> bytes | None:
         helper = self.profile.extra.get("udp_helper_command") if isinstance(self.profile.extra, dict) else None
@@ -310,6 +522,16 @@ class SshPayloadConnector(BaseConnector):
             except OSError:
                 pass
         self._forward_listeners.clear()
+        if self._chain_process is not None and self._chain_process.poll() is None:
+            self._chain_process.terminate()
+            try:
+                self._chain_process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                self._chain_process.kill()
+        self._chain_process = None
+        if self._chain_config_path is not None and self.artifact_dir is None:
+            self._chain_config_path.unlink(missing_ok=True)
+        self._chain_config_path = None
         if self._socks_server is not None:
             self._socks_server.stop()
         if self._transport is not None:

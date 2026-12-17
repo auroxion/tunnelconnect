@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from tunnelconnect.connectors.base import BaseConnector, ConnectorStatus, LogCallback, StatusCallback
 from tunnelconnect.connectors.proxy_relay import ProxyRelayConnector
 from tunnelconnect.connectors.ssh_payload import SshPayloadConnector
@@ -26,6 +28,7 @@ def create_connector(
     on_log: LogCallback,
     on_status: StatusCallback,
     auto_retry: bool = True,
+    artifact_dir: Path | None = None,
 ) -> BaseConnector:
     """Instantiate the right connector backend for ``profile.kind``.
 
@@ -44,6 +47,7 @@ def create_connector(
         on_log=on_log,
         on_status=on_status,
         auto_retry=auto_retry,
+        artifact_dir=artifact_dir,
     )
 
 

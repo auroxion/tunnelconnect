@@ -1,20 +1,26 @@
-# Maintainer: Chafiq El Ibrabimi <piratheon@users.noreply.github.com>
-# Contributor: Chafiq El Ibrabimi
+# Maintainer: AUROXION <auroxion@users.noreply.github.com>
+# Contributor: AUROXION
 pkgname=tunnelconnect
 pkgver=1.0.0
 pkgrel=1
-pkgdesc='GTK4 desktop tunnel client with SSH payload, SOCKS/HTTP proxy, VMess, VLESS, and Trojan support'
+pkgdesc='Qt desktop tunnel client with SSH payload, SOCKS/HTTP proxy, VMess, VLESS, and Trojan support'
 arch=('any')
-url='https://github.com/piratheon/tunnelconnect'
+url='https://github.com/auroxion/tunnelconnect'
 license=('Apache-2.0')
-depends=('python' 'python-gobject' 'gtk4' 'libadwaita' 'python-paramiko' 'python-pycryptodome' 'python-msgpack')
+# Version floors match pyproject.toml: python 3.10 (msgpack 1.2.3 needs it),
+# paramiko 5 for the rsakey SHA-1 advisory, msgpack 1.2.3 for the Unpacker and
+# strict_map_key advisories. cryptography arrives through python-paramiko.
+depends=('python>=3.10' 'python-pyside6' 'python-paramiko>=5.0' 'python-cryptography>=50.0' 'python-pycryptodome' 'python-msgpack>=1.2.3')
 makedepends=('python-build' 'python-installer' 'python-setuptools' 'git')
 optdepends=(
+  'python-gobject: the old GTK window (tunnelconnect-gtk)'
+  'gtk4: the old GTK window (tunnelconnect-gtk)'
+  'libadwaita: the old GTK window (tunnelconnect-gtk)'
   'xray: VMess/VLESS/Trojan runtime (recommended)'
   'v2ray: VMess/VLESS/Trojan runtime (alternative)'
   'ayatana-appindicator: optional tray integration'
 )
-source=("git+https://github.com/piratheon/tunnelconnect.git#tag=v${pkgver}")
+source=("git+https://github.com/auroxion/tunnelconnect.git#tag=v${pkgver}")
 b2sums=('SKIP')
 
 prepare() {

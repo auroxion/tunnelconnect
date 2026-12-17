@@ -1,0 +1,106 @@
+{
+  "comment": [
+    "The core binaries a release carries. Nothing here is fetched at first run:",
+    "scripts/fetch-cores.py downloads these exact archives at build time, checks",
+    "the archive hash, extracts the listed members, checks each member's hash, and",
+    "leaves them in vendor/cores/<platform>/. The build then copies that folder",
+    "next to the executable, where tunnelconnect.bundled puts it first on PATH.",
+    "",
+    "Every entry was downloaded and hashed on 2026-12-17, and the Linux binaries",
+    "were run: `xray version` printed 'Xray 26.11.9 (Xray, Penetrates Everything.)'",
+    "and `sing-box version` printed 'sing-box version 1.14.9'. The same two",
+    "versions were used to check the TUN config the app generates (sing-box 1.14.9",
+    "accepted it, and the 1.10/1.11/1.12 field-name differences were checked",
+    "against those releases), so the bundled pair is the pair the code was tested",
+    "with, not just the newest.",
+    "",
+    "libcronet is shipped by the sing-box release itself and sits next to the",
+    "binary; wintun.dll comes from the Xray release archive, which is where the",
+    "official Windows build carries it, and is what sing-box needs for a TUN on",
+    "Windows."
+  ],
+  "cores": [
+    {
+      "name": "xray",
+      "version": "26.11.9",
+      "release_tag": "v26.11.9",
+      "project": "XTLS/Xray-core",
+      "release_page": "https://github.com/XTLS/Xray-core/releases/tag/v26.11.9",
+      "license": "MPL-2.0",
+      "platforms": {
+        "linux-x64": {
+          "url": "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-linux-64.zip",
+          "archive_sha256": "b651f7e1d9966ee2c1b1ee1bf8b52c72771824d3065dce96bbc8bcc19ed95f82",
+          "members": [
+            {
+              "path": "xray",
+              "as": "xray",
+              "sha256": "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d",
+              "executable": true
+            }
+          ]
+        },
+        "windows-x64": {
+          "url": "https://github.com/XTLS/Xray-core/releases/download/v26.11.9/Xray-windows-64.zip",
+          "archive_sha256": "1262522266337b824f07beb8e1375786b437683b3890105469088f8e17e0a69d",
+          "members": [
+            {
+              "path": "xray.exe",
+              "as": "xray.exe",
+              "sha256": "1ca7a2cf61ba2c5d20b21a80d405b57933939751081cb289f07bd8ddf7cc3185"
+            },
+            {
+              "path": "wintun.dll",
+              "as": "wintun.dll",
+              "sha256": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
+              "note": "WireGuard's TUN driver for Windows; sing-box needs it beside sing-box.exe"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sing-box",
+      "version": "1.14.9",
+      "release_tag": "v1.14.9",
+      "project": "SagerNet/sing-box",
+      "release_page": "https://github.com/SagerNet/sing-box/releases/tag/v1.14.9",
+      "license": "GPL-3.0-or-later",
+      "platforms": {
+        "linux-x64": {
+          "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-linux-amd64.tar.gz",
+          "archive_sha256": "24cadd90f6907ea0c5786a7dd61a3bfc1aa6b6fd0c4455fcf8737b57f6018f33",
+          "members": [
+            {
+              "path": "sing-box-1.14.9-linux-amd64/sing-box",
+              "as": "sing-box",
+              "sha256": "82b7f19e7e5b381d317d4396c1e5d7849ac123ba2719ca4feb9cf1a627befc0f",
+              "executable": true
+            },
+            {
+              "path": "sing-box-1.14.9-linux-amd64/libcronet.so",
+              "as": "libcronet.so",
+              "sha256": "fcc7c263c15e4276a315dc094f584f8737874387d06830fd9c29e3acf7a44aa9"
+            }
+          ]
+        },
+        "windows-x64": {
+          "url": "https://github.com/SagerNet/sing-box/releases/download/v1.14.9/sing-box-1.14.9-windows-amd64.zip",
+          "archive_sha256": "51fe912f6b357aca1863a747e9e521603c922fdc1557eecbef5f1271186c76f1",
+          "members": [
+            {
+              "path": "sing-box-1.14.9-windows-amd64/sing-box.exe",
+              "as": "sing-box.exe",
+              "sha256": "3b05bed4dcbfcaf2cea3de786486d8bcc0354582b104a31db67c3a7c27ff9b2c"
+            },
+            {
+              "path": "sing-box-1.14.9-windows-amd64/libcronet.dll",
+              "as": "libcronet.dll",
+              "sha256": "605af9efeb8daeab3926f6c3f34e0f075edf31645e2952be2e2a5dca13a97fc2"
+            }
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,8 +1,15 @@
 #!/bin/sh
+# AppRun for the frozen build: everything the app needs is inside the image.
 set -eu
 HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-export PATH="${HERE}/usr/bin:${PATH}"
-export LD_LIBRARY_PATH="${HERE}/usr/lib:${HERE}/usr/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
-export GI_TYPELIB_PATH="${HERE}/usr/lib/girepository-1.0:${GI_TYPELIB_PATH:-}"
-export XDG_DATA_DIRS="${HERE}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-exec "${HERE}/usr/lib/tunnelconnect/bin/python" -m tunnelconnect "$@"
+APPDIR="${APPDIR:-$HERE}"
+APP="${APPDIR}/usr/lib/tunnelconnect"
+
+# The bundled cores come first, the same order tunnelconnect.bundled uses.
+export PATH="${APP}/cores:${APP}:${PATH}"
+# Libraries this build carries because the host may not have them (the Qt xcb
+# plugin needs libxcb-cursor, which Ubuntu 22.04 does not install by default).
+export LD_LIBRARY_PATH="${APPDIR}/usr/lib:${APP}:${LD_LIBRARY_PATH:-}"
+export XDG_DATA_DIRS="${APPDIR}/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+exec "${APP}/TunnelConnect" "$@"

@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Wrap a PyInstaller build into an AppImage.
+#
+#   packaging/appimage/build-appimage.sh [dist-folder] [output.AppImage]
+#
+# The frozen folder already carries Python, Qt and the cores, so this only adds
+# the AppImage furniture: AppRun, the desktop entry, the icon, and the two X
+# libraries Ubuntu 22.04 does not ship. No network access is needed beyond
+# downloading appimagetool itself, which is cached under .cache/.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+DIST_DIR="${1:-${ROOT_DIR}/dist/TunnelConnect}"
+VERSION="${VERSION:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${ROOT_DIR}/pyproject.toml" | head -1)}"
+ARCH="${ARCH:-x86_64}"
+OUTPUT="${2:-${ROOT_DIR}/TunnelConnect-${VERSION}-${ARCH}.AppImage}"
+WORK_DIR="${ROOT_DIR}/.appimage-build"
+APP_DIR="${WORK_DIR}/TunnelConnect.AppDir"
+
+if [ ! -x "${DIST_DIR}/TunnelConnect" ]; then
+  echo "No frozen build at ${DIST_DIR}/TunnelConnect; run the PyInstaller step first" >&2
+  exit 1
+fi
+if [ ! -d "${DIST_DIR}/cores" ]; then
+  echo "${DIST_DIR}/cores is missing: the image would need a core from the host" >&2
+  exit 1
+fi
+
+rm -rf "${WORK_DIR}"
+mkdir -p "${APP_DIR}/usr/lib" "${APP_DIR}/usr/bin" \
+  "${APP_DIR}/usr/share/applications" "${APP_DIR}/usr/share/metainfo" \
+  "${APP_DIR}/usr/share/icons/hicolor/512x512/apps"
+
+cp -a "${DIST_DIR}" "${APP_DIR}/usr/lib/tunnelconnect"
+ln -s ../lib/tunnelconnect/TunnelConnect "${APP_DIR}/usr/bin/tunnelconnect"
+
+cp "${ROOT_DIR}/packaging/appimage/AppRun" "${APP_DIR}/AppRun"
+chmod +x "${APP_DIR}/AppRun"
+cp "${ROOT_DIR}/packaging/aur/tunnelconnect.desktop" "${APP_DIR}/usr/share/applications/"
+cp "${ROOT_DIR}/packaging/aur/dev.tunnelconnect.App.metainfo.xml" "${APP_DIR}/usr/share/metainfo/"
+cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" \
+  "${APP_DIR}/usr/share/icons/hicolor/512x512/apps/dev.tunnelconnect.App.png"
+# appimagetool looks for the entry and the icon at the AppDir root.
+cp "${ROOT_DIR}/packaging/aur/tunnelconnect.desktop" "${APP_DIR}/dev.tunnelconnect.App.desktop"
+cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" "${APP_DIR}/dev.tunnelconnect.App.png"
+cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" "${APP_DIR}/.DirIcon"
+cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.svg" "${APP_DIR}/dev.tunnelconnect.App.svg"
+
+# Qt's xcb plugin links these; 22.04 has neither, 24.04 has the first.
+for library in libxcb-cursor.so.0 libxkbcommon-x11.so.0; do
+  # grep -m1 stops early, so the pipe is closed under `pipefail`; tolerate that.
+  source_path="$(ldconfig -p 2>/dev/null | grep -m1 " ${library} " | awk '{print $NF}' || true)"
+  if [ -n "${source_path}" ] && [ -e "${source_path}" ]; then
+    cp -L "${source_path}" "${APP_DIR}/usr/lib/"
+    echo "bundled ${library} from ${source_path}"
+  else
+    echo "warning: ${library} not on this build host, so it is not in the image" >&2
+  fi
+done
+
+TOOL="${WORK_DIR}/appimagetool"
+if [ ! -x "${TOOL}" ]; then
+  mkdir -p "${WORK_DIR}"
+  curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage" -o "${TOOL}"
+  chmod +x "${TOOL}"
+fi
+
+# appimagetool refuses a file the running user alone can read; a build host can
+# carry such modes, so make the tree readable before packaging.
+chmod -R a+rX "${APP_DIR}"
+
+# The tool is itself an AppImage and needs FUSE to mount; extracting it is the
+# supported way to run it in a container.
+export APPIMAGE_EXTRACT_AND_RUN=1
+export ARCH
+rm -f "${OUTPUT}"
+"${TOOL}" --no-appstream "${APP_DIR}" "${OUTPUT}"
+printf 'Built %s (%s)\n' "${OUTPUT}" "$(du -h "${OUTPUT}" | cut -f1)"

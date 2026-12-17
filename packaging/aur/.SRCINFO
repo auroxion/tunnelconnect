@@ -1,0 +1,27 @@
+pkgbase = tunnelconnect
+	pkgdesc = Qt desktop tunnel client with SSH payload, SOCKS/HTTP proxy, VMess, VLESS, and Trojan support
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/auroxion/tunnelconnect
+	arch = any
+	license = Apache-2.0
+	depends = python>=3.10
+	depends = python-pyside6
+	depends = python-paramiko>=5.0
+	depends = python-cryptography>=50.0
+	depends = python-pycryptodome
+	depends = python-msgpack>=1.2.3
+	makedepends = python-build
+	makedepends = python-installer
+	makedepends = python-setuptools
+	makedepends = git
+	optdepends = python-gobject: the old GTK window (tunnelconnect-gtk)
+	optdepends = gtk4: the old GTK window (tunnelconnect-gtk)
+	optdepends = libadwaita: the old GTK window (tunnelconnect-gtk)
+	optdepends = xray: VMess/VLESS/Trojan runtime (recommended)
+	optdepends = v2ray: VMess/VLESS/Trojan runtime (alternative)
+	optdepends = ayatana-appindicator: optional tray integration
+	source = git+https://github.com/auroxion/tunnelconnect.git#tag=v1.0.0
+	b2sums = SKIP
+
+pkgname = tunnelconnect

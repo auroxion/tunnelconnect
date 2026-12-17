@@ -1,0 +1,553 @@
+"""The 340x480 window: header, profile picker, power disc, two-line status.
+
+Geometry comes straight from the approved frames (``s_gtk.py``): the header is
+52 px, the dropdown sits at y=140, the disc is 124 px at y=204 and the status
+word at y=356. Nothing here adds surface to that column.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+
+from PySide6.QtCore import QUrl, QPoint, QRectF, Qt, QTimer
+from PySide6.QtGui import QDesktopServices, QAction, QGuiApplication, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QLabel,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tunnelconnect import __version__ as app_version
+from tunnelconnect.qt import paint, theme
+from tunnelconnect.qt.icons import app_icon_pixmap
+from tunnelconnect.qt.session import (
+    SessionController,
+    describe_prerequisites,
+    endpoint_label,
+    facts_line,
+    kind_label,
+)
+from tunnelconnect.qt.widgets import (
+    DiscButton,
+    HeaderBar,
+    ProfileDropdown,
+    RowButton,
+    StatusBlock,
+)
+
+#: The credit line and where it links. No personal name is stored here: the
+#: handle is what he publishes under.
+ABOUT_CREDIT = "Made by: AUROXION"
+ABOUT_CREDIT_URL = "https://github.com/auroxion"
+
+
+def _menu_style() -> str:
+    return f"""
+    QMenu {{
+        background: {theme.CARD};
+        border: 1px solid {theme.MENU_LINE};
+        padding: 5px;
+        color: {theme.TEXT};
+    }}
+    QMenu::item {{
+        padding: 6px 26px 6px 14px;
+        border-radius: 6px;
+        color: {theme.TEXT};
+    }}
+    QMenu::item:selected {{ background: {theme.FIELD_HOVER}; }}
+    QMenu::item:disabled {{ color: {theme.FAINT}; }}
+    QMenu::separator {{ height: 1px; background: {theme.MENU_LINE}; margin: 5px 8px; }}
+    QMenu::indicator {{ width: 0px; }}
+    """
+
+
+class MainPage(QWidget):
+    """The approved column: dropdown, disc, status. Nothing else."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(theme.W, theme.PAGE_H)
+
+        self.dropdown = ProfileDropdown(self)
+        self.dropdown.move(theme.DD_X, theme.DD_Y - theme.HEADER_H)
+
+        self.disc = DiscButton(self)
+        self.disc.move(theme.DISC_X - DiscButton.INSET, theme.DISC_Y - theme.HEADER_H - DiscButton.INSET)
+
+        self.status = StatusBlock(self)
+        self.status.move(theme.STATUS_X, theme.STATUS_Y - theme.HEADER_H)
+
+        # Tab order: header buttons, picker, disc.
+        QWidget.setTabOrder(self.dropdown, self.disc)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), theme.color(theme.BODY))
+        painter.end()
+
+
+class AboutPage(QWidget):
+    """The about sheet from the approved frames (08-about)."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(theme.W, theme.PAGE_H)
+        self.details_row = RowButton("Details", self)
+        self.details_row.move(20, 300 - theme.HEADER_H)
+        self.legal_row = RowButton("Legal", self)
+        self.legal_row.move(20, 358 - theme.HEADER_H)
+
+    #: The credit line's box in page coordinates, so a click can be matched to it.
+    CREDIT_RECT = QRectF(20, 216 - theme.HEADER_H, 300, 16)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt API
+        """Open the credit link when its line is clicked."""
+        if self.CREDIT_RECT.contains(event.position()):
+            QDesktopServices.openUrl(QUrl(ABOUT_CREDIT_URL))
+            return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.fillRect(self.rect(), theme.color(theme.BODY))
+
+        # The app's own icon, through the same lookup the window and the tray
+        # use, instead of a mark drawn here that could drift from the shipped one.
+        icon = app_icon_pixmap(192)
+        if not icon.isNull():
+            painter.drawPixmap(QRectF(122, 64 - theme.HEADER_H, 96, 96).toRect(), icon)
+
+        paint.draw_text(painter, "TunnelConnect", QRectF(20, 184 - theme.HEADER_H, 300, 26),
+                        theme.font(21, 700), theme.color(theme.TEXT))
+        # A link, so it is drawn in the accent colour and is clickable below.
+        paint.draw_text(painter, ABOUT_CREDIT, QRectF(20, 216 - theme.HEADER_H, 300, 16),
+                        theme.font(11.5, 400), theme.color(theme.ACCENT))
+
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme.color(theme.FIELD_HOVER))
+        painter.drawRoundedRect(QRectF(140, 242 - theme.HEADER_H, 60, 24), 12, 12)
+        paint.draw_text(painter, app_version, QRectF(140, 248 - theme.HEADER_H, 60, 14),
+                        theme.font(10, 400, mono=True), theme.color("#9BA3B2"))
+        painter.end()
+
+
+class LogWindow(QDialog):
+    """The log surface the terminal button opens; the window itself stays clean."""
+
+    def __init__(self, controller: SessionController, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("TunnelConnect logs")
+        self.setFixedSize(460, 320)
+        self.setStyleSheet(f"QDialog {{ background: {theme.BODY}; }}")
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(8)
+        self.text = QPlainTextEdit(self)
+        self.text.setReadOnly(True)
+        self.text.setStyleSheet(
+            f"QPlainTextEdit {{ background: {theme.FIELD}; color: {theme.DIM};"
+            f" border: 1px solid {theme.LINE}; border-radius: 8px; padding: 8px; }}"
+        )
+        font = theme.font(11, 400, mono=True)
+        self.text.setFont(font)
+        layout.addWidget(self.text)
+        self._controller = controller
+        self.text.setPlainText("\n".join(controller.log_history))
+
+        copy = QPushButton("Copy", self)
+        copy.clicked.connect(self._copy)
+        close = QPushButton("Close", self)
+        close.clicked.connect(self.close)
+        for button in (copy, close):
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setStyleSheet(
+                f"QPushButton {{ background: {theme.BTN}; color: {theme.TEXT}; border: 1px solid {theme.LINE};"
+                f" border-radius: 8px; padding: 6px 16px; }}"
+                f"QPushButton:hover {{ background: {theme.BTN_HOVER}; }}"
+            )
+            layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignRight)
+
+    def _copy(self) -> None:
+        QGuiApplication.clipboard().setText("\n".join(self._controller.log_history))
+
+    def append(self, line: str) -> None:
+        self.text.appendPlainText(line)
+
+
+class MainWindow(QWidget):
+    """The app window: frameless 340x480, drag-and-drop, four states, three interactions."""
+
+    def __init__(self, controller: SessionController | None = None, *, blocked_reason: str = "") -> None:
+        super().__init__()
+        self.setWindowTitle("TunnelConnect")
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self.setFixedSize(theme.W, theme.H)
+        self.setAcceptDrops(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, False)
+        # The window itself holds focus until someone tabs into a control, so the
+        # idle state shows no focus ring anywhere.
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._set_window_icon()
+
+        self.controller = controller or SessionController(self)
+        if blocked_reason:
+            self.controller.blocked_reason = blocked_reason
+        self._state = "ready"
+        self._facts = ""
+        self._quitting = False
+        self._log_window: LogWindow | None = None
+
+        self.header = HeaderBar(self)
+        self.header.move(0, 0)
+
+        self.stack = QStackedWidget(self)
+        self.stack.setGeometry(0, theme.HEADER_H, theme.W, theme.PAGE_H)
+        self.main_page = MainPage(self.stack)
+        self.about_page = AboutPage(self.stack)
+        self.stack.addWidget(self.main_page)
+        self.stack.addWidget(self.about_page)
+
+        self.dropdown = self.main_page.dropdown
+        self.disc = self.main_page.disc
+        self.status = self.main_page.status
+
+        self.header.menu_clicked.connect(self._on_menu)
+        self.header.logs_clicked.connect(self._show_logs)
+        self.header.close_clicked.connect(self.close)
+
+        self.dropdown.activated.connect(self._open_profile_popup)
+        self.dropdown.chosen.connect(self._on_profile_chosen)
+        self.disc.clicked.connect(self._on_disc)
+
+        self.about_page.details_row.clicked.connect(self._show_details)
+        self.about_page.legal_row.clicked.connect(self._show_legal)
+
+        self.controller.ready.connect(self._on_ready)
+        self.controller.stage.connect(self._on_stage)
+        self.controller.connected.connect(self._on_connected)
+        self.controller.failed.connect(self._on_failed)
+        self.controller.profiles_changed.connect(self._sync_profiles)
+        self.controller.log.connect(self._on_log)
+
+        shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
+        shortcut.activated.connect(self.controller.toggle)
+        # Quit without hunting for the title bar: Ctrl+Q everywhere, Cmd+Q on macOS.
+        for sequence in ("Ctrl+Q", "Meta+Q"):
+            quit_shortcut = QShortcut(QKeySequence(sequence), self)
+            quit_shortcut.activated.connect(self.close)
+        escape = QShortcut(QKeySequence("Escape"), self)
+        escape.activated.connect(self._on_escape)
+
+        self.controller.restore()
+        self._sync_profiles()
+        self._on_ready(facts_line(self.controller.current()))
+        self.controller.reclaim_leftovers()
+        QTimer.singleShot(0, self._take_initial_focus)
+
+    # -- window plumbing ------------------------------------------------------
+
+    def _set_window_icon(self) -> None:
+        here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        for candidate in (
+            os.path.join(here, "packaging", "icons", "hicolor", "256x256", "apps", "dev.tunnelconnect.App.png"),
+            os.path.join(here, "packaging", "icons", "dev.tunnelconnect.App.png"),
+        ):
+            if os.path.exists(candidate):
+                self.setWindowIcon(self.windowIcon().__class__(candidate))
+                return
+
+    def _take_initial_focus(self) -> None:
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_escape(self) -> None:
+        if self.stack.currentIndex() == 1:
+            self._show_main()
+        else:
+            self.disc.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    # -- state rendering ------------------------------------------------------
+
+    def _sync_profiles(self) -> None:
+        rows = [(p.name, p.connect_host + (f":{p.connect_port}" if p.connect_port else ""))
+                for p in self.controller.profiles]
+        self.dropdown.set_profiles(rows, self.controller.selected)
+
+    def _open_profile_popup(self) -> None:
+        self.dropdown.show_popup()
+
+    def _on_profile_chosen(self, index: int) -> None:
+        self.controller.select(index)
+
+    def _render(self, state: str, word: str, detail: str, detail_color: str = theme.SUB) -> None:
+        self._state = state
+        self.disc.set_state(state)
+        self.status.set_status(word, detail, self._word_color(state), detail_color)
+
+    def _word_color(self, state: str) -> str:
+        return {
+            "ready": theme.READY,
+            "connecting": theme.LILAC,
+            "connected": theme.MINT,
+            "failed": theme.RED,
+        }.get(state, theme.READY)
+
+    def _on_ready(self, detail: str) -> None:
+        if self.controller.is_active():
+            return
+        self._facts = detail or facts_line(self.controller.current())
+        if self.controller.blocked_reason:
+            self._render("ready", "Limited", self.controller.blocked_reason, theme.FAIL_DETAIL)
+            return
+        self._render("ready", "Ready", self._facts)
+
+    def _on_stage(self, text: str) -> None:
+        if text == "disconnecting":
+            self._render("connecting", "Disconnecting", self._facts or facts_line(self.controller.current()))
+            return
+        self._render("connecting", "Connecting", text)
+
+    def _on_connected(self, latency_ms: float) -> None:
+        self._facts = facts_line(self.controller.current())
+        word = f"Connected · {latency_ms:.0f} ms · healthy" if latency_ms else "Connected · healthy"
+        self._render("connected", word, self._facts)
+
+    def _on_failed(self, short: str, reason: str) -> None:
+        if not self.isVisible():
+            # A tunnel that breaks while the window is hidden has to say so.
+            self.show()
+            self.raise_()
+            self.activateWindow()
+        self._render("failed", f"Failed · {short}", reason, theme.FAIL_DETAIL)
+
+    def _on_log(self, line: str) -> None:
+        if self._log_window is not None:
+            self._log_window.append(line)
+
+    def _on_disc(self) -> None:
+        self.controller.toggle()
+
+    # -- menus ----------------------------------------------------------------
+
+    def _new_menu(self) -> QMenu:
+        menu = QMenu(self)
+        menu.setStyleSheet(_menu_style())
+        return menu
+
+    def _build_menu(self) -> QMenu:
+        """The main menu: import, paste, connect, logs, minimise, about, quit.
+
+        Everything the window can do lives here, so no action needs a second icon
+        in the header to reach it.
+        """
+        menu = self._new_menu()
+        import_action = QAction("Import config…", menu)
+        import_action.triggered.connect(self._import_config)
+        menu.addAction(import_action)
+        paste_action = QAction("Paste config", menu)
+        paste_action.triggered.connect(self._paste_config)
+        menu.addAction(paste_action)
+        if self.controller.current() is not None:
+            delete_action = QAction("Delete config…", menu)
+            delete_action.setEnabled(self.controller.can_delete())
+            delete_action.triggered.connect(self._delete_current_config)
+            menu.addAction(delete_action)
+        menu.addSeparator()
+
+        if self.controller.is_active():
+            disconnect_action = QAction("Disconnect", menu)
+            disconnect_action.triggered.connect(self.controller.disconnect)
+            menu.addAction(disconnect_action)
+        else:
+            connect_action = QAction("Connect", menu)
+            connect_action.triggered.connect(self.controller.connect)
+            menu.addAction(connect_action)
+        copy_action = QAction("Copy logs", menu)
+        copy_action.triggered.connect(self._copy_logs)
+        menu.addAction(copy_action)
+        minimize_action = QAction("Minimize", menu)
+        minimize_action.triggered.connect(self.showMinimized)
+        menu.addAction(minimize_action)
+        menu.addSeparator()
+
+        about_action = QAction("About", menu)
+        about_action.triggered.connect(self._show_about)
+        menu.addAction(about_action)
+        quit_action = QAction("Quit", menu)
+        quit_action.triggered.connect(self.quit_app)
+        menu.addAction(quit_action)
+        return menu
+
+    def _on_menu(self) -> None:
+        if self.stack.currentIndex() == 1:
+            self._show_main()
+            return
+        self._build_menu().exec(self.header.mapToGlobal(QPoint(12, theme.HEADER_H - 6)))
+
+    def _copy_logs(self) -> None:
+        QGuiApplication.clipboard().setText("\n".join(self.controller.log_history))
+
+    def _import_config(self) -> None:
+        paths, _filter = QFileDialog.getOpenFileNames(self, "Import config", "",
+                                                      "Tunnel configs (*.hc *.ehi *.npvt *.ssc *.dark *.nm *.json *.txt);;All files (*)")
+        if paths:
+            self.controller.load_files(paths)
+
+    def _paste_config(self) -> None:
+        text = QGuiApplication.clipboard().text()
+        if text.strip():
+            self.controller.load_text(text)
+
+    def _delete_current_config(self) -> None:
+        """Remove the selected config, after asking: there is no undo for it."""
+        profile = self.controller.current()
+        if profile is None:
+            return
+        if not self.controller.can_delete():
+            self.controller.log_line("not deleting a config while the tunnel is up; disconnect first")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Delete config",
+            f'Delete "{profile.name}" ({kind_label(profile)} · {endpoint_label(profile)})?\n\n'
+            "It is removed from TunnelConnect. The file it was imported from stays where it is, "
+            "so you can import it again.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.controller.delete_current()
+
+    # -- pages ----------------------------------------------------------------
+
+    def _show_about(self) -> None:
+        self.header.set_title("About")
+        self.header.set_back(True)
+        self.stack.setCurrentIndex(1)
+
+    def _show_main(self) -> None:
+        self.header.set_title("TunnelConnect")
+        self.header.set_back(False)
+        self.stack.setCurrentIndex(0)
+
+    def _show_logs(self) -> None:
+        if self._log_window is None:
+            self._log_window = LogWindow(self.controller, self)
+            self._log_window.finished.connect(self._on_logs_closed)
+        self._log_window.show()
+        self._log_window.raise_()
+
+    def _on_logs_closed(self, _result: int) -> None:
+        self._log_window = None
+
+    def _show_details(self) -> None:
+        profile = self.controller.current()
+        lines = [
+            f"version   {app_version}",
+            f"platform  {sys.platform}",
+            f"profile   {profile.name if profile else '-'}",
+            f"kind      {kind_label(profile) if profile else '-'}",
+            f"endpoint  {profile.connect_host + ':' + str(profile.connect_port) if profile else '-'}",
+            "",
+            "full device needs:",
+            describe_prerequisites(),
+        ]
+        self._message("Details", "\n".join(lines))
+
+    def _show_legal(self) -> None:
+        self._message("Legal", "TunnelConnect 1.0.0\nApache-2.0 licence.\n\n"
+                               "tunnelcodec is bundled and licensed GPL-3.0-or-later.")
+
+    def _message(self, title: str, body: str) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle(title)
+        dialog.setFixedSize(340, 190)
+        dialog.setStyleSheet(f"QDialog {{ background: {theme.BODY}; }}")
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        label = QLabel(body, dialog)
+        label.setWordWrap(True)
+        label.setFont(theme.font(11.5, 400, mono=True))
+        label.setStyleSheet(f"color: {theme.DIM};")
+        layout.addWidget(label)
+        close = QPushButton("Close", dialog)
+        close.clicked.connect(dialog.accept)
+        close.setStyleSheet(
+            f"QPushButton {{ background: {theme.BTN}; color: {theme.TEXT}; border: 1px solid {theme.LINE};"
+            f" border-radius: 8px; padding: 6px 16px; }}"
+            f"QPushButton:hover {{ background: {theme.BTN_HOVER}; }}"
+        )
+        layout.addWidget(close, alignment=Qt.AlignmentFlag.AlignRight)
+        dialog.exec()
+
+    # -- drag and drop --------------------------------------------------------
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802 - Qt API
+        data = event.mimeData()
+        if data.hasUrls() and any(url.isLocalFile() for url in data.urls()):
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    def dropEvent(self, event) -> None:  # noqa: N802 - Qt API
+        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        if paths:
+            self.controller.load_files(paths)
+            event.acceptProposedAction()
+            return
+        event.ignore()
+
+    # -- lifecycle ------------------------------------------------------------
+
+    def shutdown(self) -> None:
+        self.controller.shutdown()
+
+    def quit_app(self) -> None:
+        """Quit for real, even with the tunnel up (the menu's Quit)."""
+        self._quitting = True
+        self.close()
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        if not self._quitting and self.controller.is_active():
+            # The tunnel is up: closing the window must not take it down. Hide
+            # instead, and let a second launch bring the window back.
+            event.ignore()
+            self.hide()
+            self.controller.log_line(
+                "window hidden; the tunnel keeps running. Launch TunnelConnect again to bring the window back"
+            )
+            return
+        # Closing must always complete: a failure while tearing the tunnel down
+        # would otherwise leave a window that cannot be closed at all.
+        try:
+            self.shutdown()
+        except Exception:  # noqa: BLE001
+            logging.getLogger("tunnelconnect").exception("teardown during close failed")
+        if self._log_window is not None:
+            self._log_window.close()
+            self._log_window = None
+        event.accept()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+
+def main_window_for_tests(controller: SessionController) -> MainWindow:
+    """Small seam for the screenshot harness and the geometry tests."""
+    window = MainWindow(controller)
+    window.show()
+    return window
+
+
+__all__ = ["MainWindow", "MainPage", "AboutPage", "LogWindow", "main_window_for_tests"]

@@ -1,0 +1,644 @@
+"""The elevated half of TunnelConnect: kill switch, TUN, and teardown.
+
+The window runs unprivileged. When it connects it starts this module once, under
+``pkexec`` on Linux or a UAC elevation on Windows, and from then on the two talk
+through a directory of files: the window writes ``job.json``, this process
+appends JSON lines to ``status.jsonl``. Nothing else crosses the boundary, which
+keeps the protocol identical on both platforms and keeps a root process from
+ever parsing a socket.
+
+The helper holds no policy of its own. It does exactly what the core already
+does for a privileged caller: deny-by-default rules first, then the interface,
+then proof that traffic really goes through it; on the way down, interface first
+and rules second. If any step fails it says so and leaves the machine safe.
+
+Everything this process installs lives in the kernel, so it cannot simply be
+allowed to outlive the process. Three things make that true, and they are all in
+:mod:`tunnelconnect.lifetime`:
+
+* catchable signals set a stop flag and the main loop tears down in order;
+* a watchdog notices that the window it was started for is gone;
+* a forked janitor tears the machine down if this process is killed outright.
+
+Run by hand for debugging (as root)::
+
+    python -m tunnelconnect.privileged --session-dir /run/tunnelconnect-session
+
+The window starts it by file path instead, because neither pkexec nor UAC
+promises the parent's environment reaches the child.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+# Both elevation routes start this file by absolute path and hand the child a
+# fresh environment: pkexec clears the environment, and Windows builds one from
+# the consent process. So the package root is put on sys.path here rather than
+# relied on from PYTHONPATH, which the parent cannot promise the child.
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tunnelconnect import bundled, killswitch, lifetime, resolver
+from tunnelconnect.tun import (
+    TUN_INTERFACE,
+    TunBridge,
+    TunError,
+    check_tun_prerequisites,
+    interface_present,
+    remove_stale_interface,
+)
+
+_POLL_SECONDS = 0.1
+_JOB = "job.json"
+_JOB_TAKEN = "job.taken"
+_STATUS = "status.jsonl"
+_PID = "helper.pid"
+_LOG = "helper.log"
+
+
+class _Abandoned(RuntimeError):
+    """Startup was told to stop part-way through; the caller tears down."""
+
+
+def _windows_interface_present(name: str) -> bool:
+    """Windows has no /sys/class/net; ask netsh, which is present everywhere."""
+    try:
+        result = subprocess.run(
+            ["netsh", "interface", "show", "interface", f"name={name}"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and name.lower() in (result.stdout or "").lower()
+
+
+class _Status:
+    """Append-only status channel back to the window."""
+
+    def __init__(self, directory: Path) -> None:
+        self.path = directory / _STATUS
+        self.log_path = directory / _LOG
+
+    def emit(self, event: str, **fields: Any) -> None:
+        line = json.dumps({"event": event, "ts": time.time(), **fields}, ensure_ascii=False)
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
+    def log(self, message: str) -> None:
+        try:
+            with self.log_path.open("a", encoding="utf-8") as handle:
+                handle.write(f"{time.strftime('%H:%M:%S')}  {message}\n")
+        except OSError:
+            pass
+
+
+# -- Windows: the tunnel core must not outlive this process -------------------
+
+_KILL_ON_JOB_CLOSE = 0x00002000
+_JOBOBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+_PROCESS_SET_QUOTA = 0x0100
+_PROCESS_TERMINATE = 0x0001
+
+
+def _windows_job_structs():  # pragma: no cover - needs Windows
+    import ctypes
+    import ctypes.wintypes as wintypes
+
+    class _BasicLimit(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_uint64),
+            ("WriteOperationCount", ctypes.c_uint64),
+            ("OtherOperationCount", ctypes.c_uint64),
+            ("ReadTransferCount", ctypes.c_uint64),
+            ("WriteTransferCount", ctypes.c_uint64),
+            ("OtherTransferCount", ctypes.c_uint64),
+        ]
+
+    class _ExtendedLimit(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimit),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    return ctypes, _ExtendedLimit
+
+
+def keep_child_with_us(process: subprocess.Popen, log: Callable[[str], None]) -> bool:
+    """Windows: kill the child when this process dies, however it dies.
+
+    ``PR_SET_PDEATHSIG`` does not exist here, and a killed helper would otherwise
+    leave sing-box holding the Wintun adapter and the default route: every
+    application pointed at a tunnel with nothing behind it. A job object with
+    KILL_ON_JOB_CLOSE is the Windows equivalent, and the kernel applies it even
+    for a process that was killed with no chance to clean up.
+
+    Best effort: a machine that refuses the job object keeps the old behaviour
+    (the core dies with the adapter when the helper's teardown runs) and says so
+    in the log instead of failing the connect.
+    """
+    if sys.platform != "win32":  # pragma: no cover - nothing to do elsewhere
+        return False
+    try:  # pragma: no cover - needs Windows
+        ctypes, extended_limit = _windows_job_structs()
+        kernel32 = ctypes.windll.kernel32
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            log("windows: could not create a job object; a killed helper would leave the adapter up")
+            return False
+        information = extended_limit()
+        information.BasicLimitInformation.LimitFlags = _KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+            job, _JOBOBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(information), ctypes.sizeof(information),
+        ):
+            log("windows: could not set kill-on-close on the job object")
+            kernel32.CloseHandle(job)
+            return False
+        handle = kernel32.OpenProcess(_PROCESS_SET_QUOTA | _PROCESS_TERMINATE, False, int(process.pid))
+        if not handle:
+            log("windows: could not open the tunnel core to tie it to this process")
+            kernel32.CloseHandle(job)
+            return False
+        try:
+            if not kernel32.AssignProcessToJobObject(job, handle):
+                log("windows: could not tie the tunnel core to this process")
+                kernel32.CloseHandle(job)
+                return False
+        finally:
+            kernel32.CloseHandle(handle)
+        # The job handle is deliberately leaked: closing it is what kills the
+        # child, and it must happen when this process dies, not before.
+        log("windows: the tunnel core is tied to this process and dies with it")
+        return True
+    except Exception as exc:  # noqa: BLE001 - never fail a connect over this
+        log(f"windows: job object unavailable ({exc})")
+        return False
+
+
+class _WindowsTun:
+    """Full-device routing on Windows: sing-box with Wintun, no nftables.
+
+    There is no kill switch here yet, and this class says so in the log rather
+    than pretending. Readiness is the process being alive and the adapter
+    appearing; the route is proven afterwards by the health probe the window
+    runs through the device.
+    """
+
+    def __init__(self, job: dict[str, Any], status: _Status) -> None:
+        self.job = job
+        self.status = status
+        self.interface = job.get("interface") or TUN_INTERFACE
+        self._process: subprocess.Popen[str] | None = None
+        self._config_path: Path | None = None
+
+    def start(self) -> None:
+        from tunnelconnect.tun import _sing_box_version_tuple, build_tun_config  # noqa: PLC0415
+
+        binary = shutil.which("sing-box") or shutil.which("sing-box.exe")
+        if binary is None:
+            raise TunError(bundled.missing_core_detail(
+                "sing-box", "sing-box.exe is not on PATH; install sing-box for Windows and put it on PATH"))
+        wintun = Path(binary).with_name("wintun.dll")
+        if not wintun.exists():
+            raise TunError(
+                f"wintun.dll is missing next to {binary}; full-device routing on Windows needs Wintun "
+                "(the sing-box Windows release ships it, or download it from wintun.net)"
+            )
+        config = build_tun_config(
+            upstream_host=self.job["upstream_host"],
+            upstream_port=int(self.job["upstream_port"]),
+            upstream_supports_udp=bool(self.job.get("upstream_supports_udp", True)),
+            sing_box_version=_sing_box_version_tuple(),
+        )
+        config["inbounds"][0]["interface_name"] = self.interface
+        directory = Path(self.job["session_dir"])
+        self._config_path = directory / "sing-box-windows.json"
+        self._config_path.write_text(json.dumps(config), encoding="utf-8")
+        self._process = subprocess.Popen(
+            [binary, "run", "-c", str(self._config_path)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+        )
+        keep_child_with_us(self._process, self.status.log)
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if self._process.poll() is not None:
+                tail = (self._process.stdout.read() or "")[-400:] if self._process.stdout else ""
+                raise TunError(f"sing-box exited during startup (code {self._process.returncode}): {tail}")
+            if _windows_interface_present(self.interface):
+                self.status.log(f"windows adapter {self.interface} is up; no kill switch on Windows yet, "
+                                "so a dropped tunnel can fall back to the physical link")
+                return
+            time.sleep(0.2)
+        raise TunError(f"sing-box started but the {self.interface} adapter never appeared")
+
+    def stop(self) -> None:
+        process, self._process = self._process, None
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if self._config_path is not None:
+            self._config_path.unlink(missing_ok=True)
+            self._config_path = None
+
+    def interface_gone(self) -> tuple[bool, str]:
+        if _windows_interface_present(self.interface):
+            return False, f"{self.interface} is still present"
+        return True, f"{self.interface} is gone"
+
+
+def excluded_addresses(job: dict) -> list[str]:
+    """The addresses that must never enter the TUN: the tunnel server's own.
+
+    They come from the same resolved endpoints the kill switch allows, so a
+    server that changes address (or a helper that restarts and re-reads the
+    job) is excluded by whatever it resolves to at connect time, not by a
+    value baked into the app.
+    """
+    addresses: list[str] = []
+    for item in job.get("endpoints", []) or []:
+        try:
+            host = str(item[0])
+        except (IndexError, TypeError):
+            continue
+        if host and host not in addresses:
+            addresses.append(host)
+    return addresses
+
+
+# -- the machine, put back with no state from the run that died ---------------
+
+
+def emergency_teardown(log: Callable[[str], None] | None = None) -> str:
+    """Undo everything this app installs, without knowing what was installed.
+
+    This is the janitor's whole job, and it is deliberately stateless: it reads
+    the world instead of a variable, so it works in a process that never ran a
+    connect. Every step is idempotent, and the nftables step refuses a table
+    this app did not create, so running it when there is nothing to undo costs
+    one failed lookup and nothing else.
+
+    The order is the one teardown always uses: the interface first (so no route
+    points at a dead device), then the rules, then DNS.
+    """
+    notes: list[str] = []
+
+    def say(message: str) -> None:
+        notes.append(message)
+        if log is not None:
+            log(message)
+
+    if sys.platform == "win32":  # pragma: no cover - needs Windows
+        say("windows: the adapter goes with the core that owns it")
+    else:
+        try:
+            removed, detail = remove_stale_interface()
+            if detail:
+                say(detail if removed else f"tun: {detail}")
+        except Exception as exc:  # noqa: BLE001 - keep going, the rules matter more
+            say(f"could not remove the tunnel device: {exc}")
+        try:
+            _removed, message = killswitch.remove()
+            say(f"kill switch: {message}")
+        except Exception as exc:  # noqa: BLE001
+            say(f"could not remove the kill switch: {exc}")
+    try:
+        ok, message = resolver.restore()
+        say(f"dns: {message}")
+    except Exception as exc:  # noqa: BLE001
+        say(f"could not restore DNS: {exc}")
+    return "; ".join(notes)
+
+
+class _Helper:
+    def __init__(self, directory: Path, parent_pid: int = 0) -> None:
+        self.directory = directory
+        self.status = _Status(directory)
+        self._bridge: Any = None
+        self._kill_switch = False
+        self._running = False
+        # Set by any signal, by the watchdog, or by a quit job: the main loop
+        # stops at the next opportunity and tears down on its own thread.
+        self._closing = threading.Event()
+        self._stop_reason = ""
+        self._parent_pid = parent_pid if parent_pid > 0 and parent_pid != os.getpid() else 0
+        self._watchdog: lifetime.ParentWatchdog | None = None
+        self._janitor: lifetime.Janitor | None = None
+        self._handlers: list[tuple[int, object]] = []
+        self._finished = False
+        # True once a teardown has run to the end. It starts true (a helper that
+        # never touched the machine has nothing to undo) and is cleared for the
+        # duration of every teardown, so a teardown that fails half-way leaves
+        # the janitor to try instead of telling it all is well.
+        self._torn_down = True
+
+    # -- jobs ----------------------------------------------------------------
+
+    def serve(self) -> int:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        (self.directory / _PID).write_text(str(os.getpid()), encoding="utf-8")
+        self.status.emit("helper", pid=os.getpid(), platform=sys.platform, parent_pid=self._parent_pid)
+        self.status.log(f"helper started as uid {getattr(os, 'geteuid', lambda: 'n/a')()} on {sys.platform}")
+        # Before anything can be installed: from here on every way out of this
+        # process runs the teardown.
+        if lifetime.set_parent_death_signal():
+            self.status.log("a parent-death signal is armed on the helper")
+        self._reclaim()
+        self._handlers = lifetime.install_stop_handlers(
+            self._closing, on_signal=self._on_signal, signals=_catchable_signals())
+        self._start_janitor()
+        self._start_watchdog()
+        try:
+            while not self._closing.is_set():
+                job = self._take_job()
+                if job is None:
+                    self._closing.wait(_POLL_SECONDS)
+                    continue
+                action = str(job.get("action", ""))
+                if action == "quit":
+                    self._stop()
+                    self.status.emit("bye")
+                    return 0
+                if action == "start":
+                    self._start(job)
+                elif action == "stop":
+                    self._stop()
+                else:
+                    self.status.emit("error", reason=f"unknown action {action!r}")
+            self.status.log(f"stopping: {self._stop_reason or 'asked to stop'}")
+            self._stop()
+            return 0
+        except KeyboardInterrupt:  # pragma: no cover - the handler covers this
+            self._stop()
+            return 0
+        finally:
+            self._finish()
+
+    def _reclaim(self) -> None:
+        """Clear what a previous run left behind, now that we are privileged."""
+        try:
+            leftover = resolver.pending()
+            if leftover is not None:
+                ok, message = resolver.restore()
+                self.status.log(f"dns: {message}")
+                self.status.emit("reclaimed", detail=message)
+            ok, message = killswitch.reclaim_leftover()
+            if message:
+                self.status.log(f"kill switch: {message}")
+                self.status.emit("reclaimed", detail=message)
+            removed, detail = remove_stale_interface()
+            if detail:
+                self.status.log(detail if removed else f"tun: {detail}")
+        except Exception as exc:  # noqa: BLE001 - a stale table must not stop the helper
+            self.status.log(f"reclaim failed: {exc}")
+
+    # -- staying honest about who we belong to -------------------------------
+
+    def _start_janitor(self) -> None:
+        janitor = lifetime.Janitor(lambda: emergency_teardown(self.status.log), self.status.log)
+        if janitor.start():
+            self._janitor = janitor
+            self.status.log(
+                f"janitor armed (pid {janitor.pid}): if this helper is killed outright, it tears the machine down"
+            )
+        else:
+            self.status.log(
+                "no janitor on this platform: a hard kill of the helper relies on the window's own teardown"
+            )
+
+    def _start_watchdog(self) -> None:
+        if not self._parent_pid:
+            self.status.log("no parent pid was given; the window going away cannot be noticed from here")
+            return
+        token = lifetime.process_start_token(self._parent_pid)
+        if token is None:
+            self.status.log(f"the window (pid {self._parent_pid}) is already gone; not staying up for it")
+            self._stop_reason = f"the window (pid {self._parent_pid}) was already gone"
+            self._closing.set()
+            return
+        self._watchdog = lifetime.ParentWatchdog(token, self._on_parent_gone, self.status.log)
+        self._watchdog.start()
+        self.status.log(f"watching the window (pid {token[0]}): if it goes away, the tunnel comes down")
+
+    def _on_parent_gone(self, token: tuple[int, int]) -> None:
+        self._stop_reason = f"the window (pid {token[0]}) is gone"
+        self._closing.set()
+
+    def _on_signal(self, name: str) -> None:
+        self._stop_reason = f"received {name}"
+        self.status.log(f"{name} received: tearing the tunnel down")
+
+    def _finish(self) -> None:
+        if self._finished:
+            return
+        self._finished = True
+        if self._watchdog is not None:
+            self._watchdog.stop()
+            self._watchdog = None
+        # Tell the janitor this was a clean exit before the pipe closes under it.
+        # If the teardown did not finish, say nothing: an empty read is what makes
+        # the janitor run the stateless cleanup.
+        if self._janitor is not None:
+            if self._torn_down:
+                self._janitor.finish()
+            else:
+                self.status.log("the teardown did not finish; leaving it to the janitor")
+                self._janitor.abandon()
+            self._janitor = None
+        lifetime.restore_handlers(self._handlers)
+        self._handlers = []
+        try:
+            (self.directory / _PID).unlink(missing_ok=True)
+        except OSError:  # pragma: no cover
+            pass
+
+    def _take_job(self) -> dict[str, Any] | None:
+        job_path = self.directory / _JOB
+        if not job_path.exists():
+            return None
+        try:
+            job_path.replace(self.directory / _JOB_TAKEN)
+        except OSError:
+            return None
+        try:
+            payload = json.loads((self.directory / _JOB_TAKEN).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            self.status.emit("error", reason=f"could not read the job: {exc}")
+            return None
+        finally:
+            (self.directory / _JOB_TAKEN).unlink(missing_ok=True)
+        return payload if isinstance(payload, dict) else None
+
+    # -- start / stop --------------------------------------------------------
+
+    def _check_still_wanted(self) -> None:
+        if self._closing.is_set():
+            raise _Abandoned(self._stop_reason or "the helper was asked to stop during startup")
+
+    def _start(self, job: dict[str, Any]) -> None:
+        if self._running:
+            self.status.emit("error", reason="a tunnel is already running in this helper")
+            return
+        interface = str(job.get("interface") or TUN_INTERFACE)
+        try:
+            if sys.platform == "win32":
+                self._check_still_wanted()
+                self._bridge = _WindowsTun({**job, "interface": interface}, self.status)
+                self._bridge.start()
+                self._running = True
+                self.status.emit("tun", detail=f"{interface} adapter is up")
+                self.status.emit("ready", detail=f"adapter {interface}, route proven by the health probe")
+                return
+
+            ok, message = check_tun_prerequisites()
+            if not ok:
+                raise TunError(message)
+            endpoints = [tuple(item) for item in job.get("endpoints", []) if len(item) == 2]
+            self._check_still_wanted()
+            self.status.emit("killswitch", detail="installing deny-by-default rules")
+            note = killswitch.install(interface=interface, endpoints=[(str(ip), int(port)) for ip, port in endpoints])
+            self._kill_switch = True
+            self.status.emit("killswitch", detail=note)
+            self._check_still_wanted()
+            self._bridge = TunBridge(
+                upstream_host=str(job["upstream_host"]),
+                upstream_port=int(job["upstream_port"]),
+                on_log=lambda line: self.status.log(line),
+                upstream_supports_udp=bool(job.get("upstream_supports_udp", True)),
+                # The server's own addresses stay outside the tunnel, or the
+                # core's dial to the server loops back into the connector.
+                exclude_addresses=excluded_addresses(job),
+            )
+            self._bridge.start()
+            self._running = True
+            self.status.emit("tun", detail=self._bridge.status_detail())
+            # The route is up, so DNS sent to a public resolver now travels
+            # through the tunnel. Until this succeeds, name resolution is still
+            # pointed at a LAN server the kill switch has just cut off.
+            self._check_still_wanted()
+            dns_ok, dns_message = resolver.apply(interface)
+            self.status.log(f"dns: {dns_message}")
+            if not dns_ok:
+                raise TunError(
+                    "the tunnel is up but DNS could not be moved into it: " + dns_message
+                )
+            self.status.emit("dns", detail=dns_message)
+            self.status.emit("ready", detail=self._bridge.status_detail())
+        except _Abandoned as exc:
+            self.status.log(f"start abandoned: {exc}")
+            self._stop()
+        except (TunError, killswitch.KillSwitchError) as exc:
+            self.status.log(f"start failed: {exc}")
+            self._stop()
+            self.status.emit("error", reason=str(exc))
+        except Exception as exc:  # noqa: BLE001 - never leave the machine in a half state
+            self.status.log(f"start failed unexpectedly: {exc!r}")
+            self._stop()
+            self.status.emit("error", reason=f"privileged start failed: {exc}")
+
+    def _stop(self) -> None:
+        """Take everything down, whatever this helper thinks it installed.
+
+        The rules come off even when the interface is somehow still there: a
+        table left in place with nothing behind it is the state that reads to
+        the user as "my internet is broken", and a route to a dead device fails
+        fast on its own. Removal refuses a table this app did not create, so
+        being liberal here cannot touch anyone else's firewall.
+        """
+        self._torn_down = False
+        bridge, self._bridge = self._bridge, None
+        if bridge is not None:
+            try:
+                bridge.stop()
+            except Exception as exc:  # noqa: BLE001
+                self.status.log(f"tunnel stop error: {exc}")
+
+        detail = ""
+        if sys.platform == "win32":
+            detail = "adapter down"
+        else:
+            if interface_present(TUN_INTERFACE):
+                removed, removal = remove_stale_interface()
+                self.status.log(removal if removed else f"tun: {removal}")
+                if not removed:
+                    self.status.log("the tunnel device survived teardown; removing the rules anyway")
+            try:
+                ok, message = killswitch.remove()
+            except Exception as exc:  # noqa: BLE001
+                ok, message = False, f"could not remove the kill switch: {exc}"
+            self.status.log(f"kill switch: {message}")
+            detail = message if ok else f"kill switch removal failed: {message}"
+        self._kill_switch = False
+
+        dns_ok, dns_message = resolver.restore()
+        self.status.log(f"dns: {dns_message}")
+        self.status.emit("dns", detail=dns_message)
+        self._running = False
+        self._torn_down = True
+        self.status.emit("stopped", detail=detail or "nothing was running")
+
+
+def _catchable_signals() -> tuple[int, ...]:
+    import signal
+
+    return tuple(
+        getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, name)
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    # The helper is started by pkexec or ShellExecuteW with a fresh environment,
+    # so it puts the bundled cores on PATH itself instead of inheriting it.
+    bundled.install()
+    parser = argparse.ArgumentParser(description="TunnelConnect privileged helper")
+    parser.add_argument("--session-dir", required=True)
+    parser.add_argument(
+        "--parent-pid", type=int, default=0,
+        help="the process that asked for this helper; when it goes away, so does the tunnel",
+    )
+    parser.add_argument("--selftest", action="store_true",
+                        help="report the prerequisites this helper can see, then exit")
+    args = parser.parse_args(argv)
+
+    directory = Path(args.session_dir)
+    if args.selftest:
+        ok, message = check_tun_prerequisites()
+        print(json.dumps({"ok": ok, "detail": message, "platform": sys.platform}))
+        return 0 if ok else 1
+    return _Helper(directory, parent_pid=args.parent_pid).serve()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

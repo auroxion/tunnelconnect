@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import signal
 import sys
 
 # A number of Wayland environments expose EGL incompletely. GTK4 otherwise
@@ -16,14 +17,15 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio  # noqa: E402
+from gi.repository import Adw, Gio, GLib  # noqa: E402
 
-from tunnelconnect import theme  # noqa: E402
+from tunnelconnect import bundled, theme  # noqa: E402
 from tunnelconnect.tray import TrayController  # noqa: E402
 from tunnelconnect.window import MainWindow  # noqa: E402
 
 _APPLICATION_ID = "dev.tunnelconnect.App"
 _APP_FLAGS = getattr(Gio.ApplicationFlags, "DEFAULT_FLAGS", Gio.ApplicationFlags.FLAGS_NONE)
+_log = logging.getLogger("tunnelconnect.app")
 
 
 class TunnelConnectApplication(Adw.Application):
@@ -35,9 +37,28 @@ class TunnelConnectApplication(Adw.Application):
     def do_startup(self) -> None:
         Adw.Application.do_startup(self)
         self._install_application_actions()
+        self._install_signal_handlers()
         self._tray = TrayController(on_show=self._show_window, on_quit=self._quit_from_tray)
         if self._tray.available:
             self.hold()
+
+    def _install_signal_handlers(self) -> None:
+        """Make a killed app tear its tunnel down instead of orphaning it.
+
+        SIGTERM/SIGINT/SIGHUP go through the same shutdown path as Quit, so the
+        TUN device and the kill switch are removed. SIGKILL cannot be caught:
+        sing-box still dies with this process through PR_SET_PDEATHSIG, and the
+        next start takes over any rules left behind.
+        """
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            try:
+                GLib.unix_signal_add(GLib.PRIORITY_HIGH, signum, self._on_termination_signal)
+            except Exception:
+                _log.debug("could not install a handler for signal %s", signum)
+
+    def _on_termination_signal(self) -> bool:
+        self._quit_from_tray()
+        return GLib.SOURCE_REMOVE
 
     def _install_application_actions(self) -> None:
         show = Gio.SimpleAction.new("show", None)
@@ -84,6 +105,7 @@ class TunnelConnectApplication(Adw.Application):
 
 def run(argv: list[str] | None = None) -> int:
     """Console-script entry point (``tunnelconnect``)."""
+    bundled.install()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     # Paramiko logs its worker-thread banner exception (including a full
     # traceback) before the connector can turn it into a concise, stage-aware

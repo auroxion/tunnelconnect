@@ -5,9 +5,9 @@
   <summary>Developer-friendly SSH and V2Ray tunnel client</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>MIT</project_license>
-  <url type="homepage">https://github.com/piratheon/tunnelconnect</url>
-  <developer id="io.github.piratheon">
-    <name>Chafiq El Ibrabimi</name>
+  <url type="homepage">https://github.com/auroxion/tunnelconnect</url>
+  <developer id="io.github.auroxion">
+    <name>AUROXION</name>
   </developer>
   <provides>
     <binary>tunnelconnect</binary>

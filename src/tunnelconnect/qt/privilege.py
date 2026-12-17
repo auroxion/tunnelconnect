@@ -1,0 +1,416 @@
+"""Asking for permission once, and talking to the elevated helper.
+
+The window is never privileged. The privileged work lives in
+``tunnelconnect.privileged``, a separate process the window starts through the
+platform's own elevation prompt and keeps for the whole session, so permission
+is asked once and never again while the app is open.
+
+When it is asked differs by platform, and the reason is drag and drop:
+
+* Windows asks at application start. An elevated window cannot receive a drag
+  from Explorer (UIPI blocks a lower-integrity source into a higher-integrity
+  window), and dropping a config on the window is one of the acceptance steps.
+  So the window stays unelevated and only the helper is elevated.
+* Linux asks at the first connect, through ``pkexec``. The window stays
+  unprivileged there too, for the same reason.
+
+Either way the protocol is the same: files in a session directory. The window
+writes a job, the helper appends status. No elevated process parses a socket.
+
+The helper is started by absolute path rather than with ``-m``, because both
+elevation routes hand the child a fresh environment: ``pkexec`` clears the
+environment and Windows builds one from the consent process, so a PYTHONPATH
+that works in the parent proves nothing about the child. The module puts its own
+package root on ``sys.path`` when it is run as a file.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+_JOB = "job.json"
+_STATUS = "status.jsonl"
+_PID = "helper.pid"
+_START_TIMEOUT = 60.0
+_STOP_TIMEOUT = 45.0
+
+
+class PrivilegeError(RuntimeError):
+    """Elevation could not be arranged, or the helper refused the job."""
+
+    def __init__(self, short: str, reason: str) -> None:
+        super().__init__(reason)
+        self.short = short
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Elevation:
+    """Whether this machine can raise privileges at all, and how."""
+
+    available: bool
+    detail: str
+    command: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class StartupPrivileges:
+    """What launch-time privilege handling produced."""
+
+    blocked_reason: str = ""
+    detail: str = ""
+
+
+# -- where the helper lives, and where the two of them meet --------------------
+
+def helper_path() -> Path:
+    """The helper's own file, so it can be started by path and not by module name."""
+    return Path(__file__).resolve().parents[1] / "privileged.py"
+
+
+def session_directory() -> Path:
+    """A directory both the unprivileged window and the elevated helper can write.
+
+    Windows: under ProgramData, because an elevated helper may run as a
+    different administrator account that cannot write the user's %TEMP%.
+    Everywhere else: a fresh directory in the temp dir, which the window owns.
+    """
+    if sys.platform == "win32":
+        base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "TunnelConnect"
+    else:
+        base = Path(tempfile.gettempdir()) / "tunnelconnect"
+    directory = base / f"session-{os.getpid()}"
+    directory.mkdir(parents=True, exist_ok=True)
+    return directory
+
+
+def _helper_arguments(session_dir: Path) -> tuple[str, ...]:
+    """What the helper needs to know to outlive nothing.
+
+    ``--parent-pid`` is this window. The helper watches it and tears the tunnel
+    down when it goes, which is what stops a Ctrl+C in a terminal from leaving
+    the kill switch in place with the machine offline.
+    """
+    return ("--session-dir", str(session_dir), "--parent-pid", str(os.getpid()))
+
+
+def elevation_command(session_dir: Path) -> Elevation:
+    """How to start the helper elevated on this platform."""
+    if sys.platform.startswith("linux"):
+        pkexec = shutil.which("pkexec")
+        if pkexec is None:
+            return Elevation(
+                False,
+                "pkexec is missing; install polkit (package 'polkit' or 'policykit-1') so TunnelConnect "
+                "can ask for permission once",
+            )
+        return Elevation(True, f"elevation through {pkexec}",
+                         (pkexec, sys.executable, str(helper_path()), *_helper_arguments(session_dir)))
+    if sys.platform == "win32":
+        if getattr(sys, "frozen", False):
+            # A packaged build ships the helper as its own executable, which is the
+            # one that carries the requireAdministrator manifest.
+            exe = Path(sys.executable).with_name("TunnelConnectHelper.exe")
+            return Elevation(True, "elevation through the Windows UAC prompt",
+                             (str(exe), *_helper_arguments(session_dir)))
+        return Elevation(True, "elevation through the Windows UAC prompt",
+                         (sys.executable, str(helper_path()), *_helper_arguments(session_dir)))
+    return Elevation(
+        False,
+        f"{sys.platform}: full-device routing is implemented for Linux and Windows only",
+    )
+
+
+class PrivilegedSession:
+    """Owns the helper process and the session directory it works in."""
+
+    def __init__(self, log: Callable[[str], None], directory: Path | None = None) -> None:
+        self._log = log
+        self._directory = directory
+        self._process: subprocess.Popen[str] | None = None
+        self._offset = 0
+        self._ever_started = False
+
+    # -- lifecycle -----------------------------------------------------------
+
+    @property
+    def directory(self) -> Path:
+        if self._directory is None:
+            self._directory = session_directory()
+        return self._directory
+
+    def running(self) -> bool:
+        """Whether the helper is alive right now, not merely recorded."""
+        pid_file = self.directory / _PID
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return False
+        if self._process is not None and self._process.poll() is not None:
+            return False
+        return _process_alive(pid)
+
+    def ensure_started(self, *, at_launch: bool = False) -> None:
+        """Start the helper if it is not already up. Raises on refusal.
+
+        ``at_launch`` is what Windows does: the prompt appears when the app opens.
+        A later connect never prompts there, so if the helper is gone by then the
+        connect is refused and the app has to be restarted. Linux starts it here,
+        at connect, on first use.
+        """
+        if self.running():
+            self._log("privileged helper is already running; not asking again")
+            return
+        elevation = elevation_command(self.directory)
+        if not elevation.available:
+            raise PrivilegeError("elevation unavailable", elevation.detail)
+        if sys.platform == "win32" and not at_launch:
+            raise PrivilegeError(
+                "needs elevation",
+                "the privileged helper is not running; restart TunnelConnect so Windows can start it "
+                "again (permission is asked at start, not at connect)",
+            )
+
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._log(f"starting the privileged helper: {elevation.detail}")
+        self._offset = 0
+        if sys.platform == "win32":
+            self._start_windows(elevation)
+        else:
+            self._start_pkexec(elevation)
+
+        deadline = time.monotonic() + _START_TIMEOUT
+        while time.monotonic() < deadline:
+            if self.running():
+                self._ever_started = True
+                self._log("privileged helper is up")
+                return
+            if self._process is not None and self._process.poll() is not None:
+                raise PrivilegeError(*_elevation_failure(self._process.returncode, self._process))
+            time.sleep(0.05)
+        raise PrivilegeError("elevation timed out",
+                             "the permission prompt was not answered in time; connect again to retry")
+
+    def _start_pkexec(self, elevation: Elevation) -> None:
+        try:
+            self._process = subprocess.Popen(
+                list(elevation.command),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=str(self.directory),
+            )
+        except OSError as exc:
+            raise PrivilegeError("elevation failed", f"could not run pkexec: {exc}") from exc
+
+    def _start_windows(self, elevation: Elevation) -> None:  # pragma: no cover - needs Windows
+        """UAC through ShellExecuteW. The helper gets its own cwd and arguments.
+
+        ``runas`` gives the child the environment of the consent process, so the
+        helper is started by absolute path and told its session directory on the
+        command line; nothing else is assumed to survive.
+        """
+        import ctypes
+
+        program, *arguments = elevation.command
+        params = subprocess.list2cmdline(list(arguments))
+        result = int(ctypes.windll.shell32.ShellExecuteW(
+            None, "runas", program, params, str(self.directory), 0,  # SW_HIDE
+        ))
+        if result <= 32:
+            raise PrivilegeError(*_windows_refusal(result))
+
+    # -- jobs ----------------------------------------------------------------
+
+    def send(self, job: dict, *, expect: str = "ready", timeout: float = _START_TIMEOUT) -> str:
+        """Write one job and wait for the helper's terminal event for it."""
+        self._write_job(job)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for event in self._read_status():
+                if event.get("event") == "error":
+                    raise PrivilegeError("privileged step failed", str(event.get("reason", "")))
+                if event.get("event") == expect:
+                    return str(event.get("detail", ""))
+            if not self.running():
+                raise PrivilegeError(
+                    "helper exited",
+                    "the privileged helper stopped before finishing; the tunnel is down",
+                )
+            time.sleep(0.05)
+        raise PrivilegeError("privileged step timed out",
+                             f"the helper did not report '{expect}' within {timeout:.0f}s")
+
+    def start_tunnel(self, *, interface: str, upstream_host: str, upstream_port: int,
+                     upstream_supports_udp: bool, endpoints: list[tuple[str, int]]) -> str:
+        return self.send({
+            "action": "start",
+            "interface": interface,
+            "session_dir": str(self.directory),
+            "upstream_host": upstream_host,
+            "upstream_port": upstream_port,
+            "upstream_supports_udp": upstream_supports_udp,
+            "endpoints": [[ip, port] for ip, port in endpoints],
+        }, expect="ready")
+
+    def stop_tunnel(self, timeout: float = _STOP_TIMEOUT) -> str:
+        if not self.running():
+            if self._ever_started:
+                return "the privileged helper is no longer running, so there is no tunnel to stop"
+            return ("no privileged helper to stop: it had not been started yet, because the connector "
+                    "failed before the permission step")
+        try:
+            return self.send({"action": "stop"}, expect="stopped", timeout=timeout)
+        except PrivilegeError as exc:
+            self._log(f"privileged stop: {exc.reason}")
+            return exc.reason
+
+    def quit(self) -> None:
+        """Ask the helper to tear down and exit; safe to call at any time."""
+        if self.running():
+            try:
+                self.send({"action": "quit"}, expect="bye", timeout=_STOP_TIMEOUT)
+            except PrivilegeError as exc:
+                self._log(f"privileged helper: {exc.reason}")
+        process, self._process = self._process, None
+        if process is not None and process.poll() is None:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+        try:
+            (self.directory / _PID).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # -- plumbing ------------------------------------------------------------
+
+    def _write_job(self, job: dict) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        target = self.directory / _JOB
+        temporary = self.directory / (job.get("action", "job") + ".tmp")
+        temporary.write_text(json.dumps(job), encoding="utf-8")
+        os.replace(temporary, target)
+
+    def _read_status(self) -> list[dict]:
+        path = self.directory / _STATUS
+        if not path.exists():
+            return []
+        events: list[dict] = []
+        with path.open("r", encoding="utf-8") as handle:
+            handle.seek(self._offset)
+            # readline(), not iteration: tell() is refused inside a for loop over
+            # a text file, and the offset is how the next poll resumes.
+            while True:
+                line = handle.readline()
+                if not line:
+                    break
+                self._offset = handle.tell()
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                events.append(event)
+                self._report(event)
+        return events
+
+    def _report(self, event: dict) -> None:
+        kind = event.get("event")
+        detail = event.get("detail") or event.get("reason") or ""
+        if kind == "helper":
+            self._log(f"privileged helper started (pid {event.get('pid')})")
+        elif kind in {"killswitch", "tun", "dns", "ready", "stopped", "reclaimed", "bye", "error"} and detail:
+            self._log(f"privileged: {kind}: {detail}")
+
+
+def _process_alive(pid: int) -> bool:
+    """Whether a pid is a live process, without needing to have started it."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":  # pragma: no cover - needs Windows
+        import ctypes
+
+        process_query_limited_information = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(process_query_limited_information, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if not ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259  # STILL_ACTIVE
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # alive, just not ours
+    except OSError:
+        return False
+    return True
+
+
+def _windows_refusal(code: int) -> tuple[str, str]:
+    """ShellExecuteW's error codes, as something a person can act on."""
+    if code in (5, 1223):
+        return ("elevation refused",
+                "The Windows permission prompt was declined, so TunnelConnect cannot route every "
+                "application through the tunnel; restart it and accept the prompt to cover every app")
+    if code in (2, 3):
+        return ("elevation failed", "the privileged helper could not be found next to TunnelConnect")
+    return ("elevation failed", f"Windows would not start the privileged helper (error {code})")
+
+
+def _elevation_failure(code: int | None, process: subprocess.Popen[str] | None) -> tuple[str, str]:
+    """Translate pkexec's exit codes into something a person can act on."""
+    stderr = ""
+    if process is not None and process.stderr is not None:
+        try:
+            stderr = (process.stderr.read() or "").strip()
+        except (OSError, ValueError):
+            stderr = ""
+    if code == 126:
+        return ("elevation refused",
+                "the permission prompt was dismissed; TunnelConnect needs administrator rights to route "
+                "every application through the tunnel" + (f" ({stderr})" if stderr else ""))
+    if code == 127:
+        return ("elevation refused",
+                "authorisation was not granted (pkexec reported 'not authorized'); the account needs to be "
+                "allowed to authenticate as an administrator" + (f" ({stderr})" if stderr else ""))
+    if code == 122:
+        return ("elevation failed", "the authorisation request was cancelled" + (f" ({stderr})" if stderr else ""))
+    return ("elevation failed",
+            f"the elevated helper could not start (exit code {code})" + (f": {stderr}" if stderr else ""))
+
+
+def start_privileges_at_launch(session: PrivilegedSession, *, platform: str | None = None) -> StartupPrivileges:
+    """Ask for privileges at launch, where the platform wants it there.
+
+    Windows only: the helper is elevated now, at application start, so the window
+    itself stays unelevated (drag and drop keeps working) and connect never
+    prompts. Linux asks at connect instead, so there is nothing to do here.
+    """
+    current = sys.platform if platform is None else platform
+    if not current.startswith("win"):
+        return StartupPrivileges(detail="privileges are asked for at connect (pkexec)")
+    try:
+        session.ensure_started(at_launch=True)
+    except PrivilegeError as exc:
+        return StartupPrivileges(blocked_reason=exc.reason, detail=exc.reason)
+    return StartupPrivileges(detail="the privileged helper is up; connect will not prompt")

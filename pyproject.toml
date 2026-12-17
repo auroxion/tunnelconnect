@@ -5,45 +5,72 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "tunnelconnect"
 version = "1.0.0"
-description = "Minimal GTK4/libadwaita VPN connector that decrypts HTTP Custom / EHI / NPVT / SSC / Dark Tunnel configs with tunnelcodec and connects using them."
+description = "Minimal Qt desktop VPN connector that decrypts HTTP Custom / EHI / NPVT / SSC / Dark Tunnel configs with tunnelcodec and connects using them."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
-authors = [{ name = "Chafiq El Ibrabimi", email = "piratheon@users.noreply.github.com" }]
-urls = { Homepage = "https://github.com/piratheon/tunnelconnect", Repository = "https://github.com/piratheon/tunnelconnect" }
-keywords = ["vpn", "gtk4", "libadwaita", "ssh", "v2ray", "vmess", "tunnel"]
+authors = [{ name = "AUROXION", email = "auroxion@users.noreply.github.com" }]
+urls = { Homepage = "https://github.com/auroxion/tunnelconnect", Repository = "https://github.com/auroxion/tunnelconnect" }
+keywords = ["vpn", "qt", "pyside6", "ssh", "v2ray", "vmess", "tunnel"]
 classifiers = [
     "Development Status :: 4 - Beta",
-    "Environment :: X11 Applications :: GTK",
+    "Environment :: X11 Applications :: Qt",
+    "Environment :: Win32 (MS Windows)",
     "Intended Audience :: End Users/Desktop",
     "License :: OSI Approved :: Apache Software License",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Internet :: Proxy Servers",
     "Topic :: Security :: Cryptography",
 ]
 
 dependencies = [
-    "PyGObject>=3.46,<4",
-    "paramiko>=3.4,<4",
+    "PySide6>=6.5",
+    # paramiko 5 is where the rsakey SHA-1 advisory is fixed. It also removed DSA
+    # keys, the SHA-1 key exchanges and ssh-rsa signatures; the SSH connector is
+    # written for that (see connectors/ssh_payload.py).
+    "paramiko>=5.0,<6",
+    # cryptography comes in through paramiko, so it is pinned here too: a floor
+    # only on paramiko would let a resolver keep an older, vulnerable build.
+    # 50.0.0 clears the OpenSSL, permittedSubtrees, PKCS#7 and path-building
+    # advisories.
+    "cryptography>=50.0.0,<52",
+    "pycryptodome>=3.19,<4",
+    # 1.2.3 clears the Unpacker reuse and strict_map_key memory advisories; the
+    # codec calls unpackb with strict_map_key=False.
+    "msgpack>=1.2.3,<2",
 ]
 
 [project.optional-dependencies]
+# The GTK4 window is still in the tree and still runs; the Qt window is the default.
+gtk = ["PyGObject>=3.46,<4"]
 ehi = ["argon2-cffi>=23.1.0,<24"]
 dev = [
-    "pytest>=7.4",
+    "pytest>=9.0.3,<10",
     "mypy>=1.7",
     "ruff>=0.4",
 ]
 
 [project.scripts]
-tunnelconnect = "tunnelconnect.app:run"
+tunnelconnect = "tunnelconnect.qt.app:run"
+tunnelconnect-gtk = "tunnelconnect.app:run"
+
+[dependency-groups]
+# Everything a release build needs, so `uv sync --group build` is the whole setup.
+# PyInstaller freezes the interpreter, Qt and the Python packages into the
+# artefact; the core binaries come from packaging/cores.json.
+build = ["pyinstaller>=6.11,<7"]
 
 [tool.setuptools]
 package-dir = {"" = "src", "tunnelcodec" = "src/tunnelcodec/src/tunnelcodec"}
 packages = [
     "tunnelconnect",
     "tunnelconnect.connectors",
+    "tunnelconnect.qt",
     "tunnelcodec",
     "tunnelcodec.formats",
 ]
@@ -74,6 +101,10 @@ ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = "paramiko.*"
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = "msgpack.*"
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

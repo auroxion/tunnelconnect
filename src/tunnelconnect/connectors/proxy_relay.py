@@ -10,7 +10,6 @@ from __future__ import annotations
 import base64
 import socket
 import struct
-import struct
 import threading
 from typing import Any
 
@@ -46,12 +45,16 @@ def _decode_udp_packet(packet: bytes) -> tuple[str, int, bytes]:
     offset = 4
     atyp = packet[3]
     if atyp == 1:
-        host = socket.inet_ntoa(packet[offset : offset + 4]); offset += 4
+        host = socket.inet_ntoa(packet[offset : offset + 4])
+        offset += 4
     elif atyp == 3:
-        length = packet[offset]; offset += 1
-        host = packet[offset : offset + length].decode("idna"); offset += length
+        length = packet[offset]
+        offset += 1
+        host = packet[offset : offset + length].decode("idna")
+        offset += length
     elif atyp == 4:
-        host = socket.inet_ntop(socket.AF_INET6, packet[offset : offset + 16]); offset += 16
+        host = socket.inet_ntop(socket.AF_INET6, packet[offset : offset + 16])
+        offset += 16
     else:
         raise ValueError("unsupported upstream SOCKS5 UDP address type")
     port = struct.unpack("!H", packet[offset : offset + 2])[0]

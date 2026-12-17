@@ -7,7 +7,7 @@ name = "tunnelcodec"
 version = "1.0.0"
 description = "Cross-platform decoder library and CLI for proprietary VPN/SSH-tunnel client configuration formats (HTTP Custom, EHI/HTTP Injector, NPV Tunnel, SSC, Dark Tunnel)."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "GPL-3.0-or-later" }
 authors = [{ name = "tunnelcodec contributors" }]
 keywords = ["vpn", "tunnel", "config", "decoder", "http-injector", "ssh", "cli"]
@@ -18,17 +18,17 @@ classifiers = [
     "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Security :: Cryptography",
     "Topic :: Utilities",
 ]
 
 dependencies = [
     "pycryptodome>=3.19.0,<4",
-    "msgpack>=1.0.5,<2",
+    "msgpack>=1.2.3,<2",
 ]
 
 [project.optional-dependencies]

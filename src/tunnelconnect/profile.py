@@ -27,7 +27,6 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from tunnelcodec import DecodedConfig
-
 from tunnelconnect.exceptions import ProfileError
 
 
@@ -307,12 +306,25 @@ def _parse_v2ray_share_link(link: str, *, source_format: str, raw: dict[str, Any
     return None
 
 
+_UUID_PATTERN = re.compile(r"^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{12}$")
+
+
+def _looks_like_uuid(value: str) -> bool:
+    return bool(_UUID_PATTERN.match(value.strip()))
+
+
 def _parse_v2ray_json(obj: dict[str, Any], *, source_format: str, raw: dict[str, Any]) -> ConnectionProfile | None:
-    """Parse a raw (non share-link) v2ray outbound-style JSON object."""
+    """Parse a raw (non share-link) v2ray outbound-style JSON object.
+
+    A VMess/VLESS identity is a UUID. Anything else that merely carries a host,
+    a port and a password is not an outbound: an HTTP Custom config's SSH block
+    looks exactly like that, and reading it as VMess used to produce a phantom
+    profile with an empty id that xray then refused.
+    """
     host = str(obj.get("add") or obj.get("address") or obj.get("host") or "")
     port = _to_int(obj.get("port"), 0)
-    identity = obj.get("id") or obj.get("uuid") or obj.get("password")
-    if not host or not port or not identity:
+    identity = str(obj.get("id") or obj.get("uuid") or "")
+    if not host or not port or not _looks_like_uuid(identity):
         return None
     return ConnectionProfile(
         name=str(obj.get("ps") or obj.get("remarks") or f"{host}:{port} (v2ray)"),
@@ -362,7 +374,9 @@ def _try_parse_embedded_v2ray(value: Any, *, source_format: str, raw: dict[str, 
     return None
 
 
-def _find_embedded_v2ray(value: Any, *, source_format: str, raw: dict[str, Any], depth: int = 0) -> ConnectionProfile | None:
+def _find_embedded_v2ray(
+    value: Any, *, source_format: str, raw: dict[str, Any], depth: int = 0
+) -> ConnectionProfile | None:
     """Find a supported Xray/V2Ray object inside format-specific wrappers."""
     if depth > 6:
         return None
@@ -494,9 +508,7 @@ def _ssc_item_to_outbound(item: dict[str, Any], kind: ConnectionKind) -> dict[st
     else:
         outbound = {
             "protocol": "trojan",
-            "settings": {
-                "servers": [{"address": address, "port": port, "password": str(item.get("password") or "")}]
-            },
+            "settings": {"servers": [{"address": address, "port": port, "password": str(item.get("password") or "")}]},
         }
     outbound["streamSettings"] = stream
     return outbound
@@ -572,7 +584,12 @@ def _from_ssc(decoded: DecodedConfig) -> list[ConnectionProfile]:
                     tls=item_type in {"vless", "trojan"},
                     sni=str(item.get("dns") or ""),
                     outbound=outbound,
-                    extra={"source_entry": item, "dns": item.get("dns"), "nsServer": item.get("nsServer"), "pubKey": item.get("pubKey")},
+                    extra={
+                        "source_entry": item,
+                        "dns": item.get("dns"),
+                        "nsServer": item.get("nsServer"),
+                        "pubKey": item.get("pubKey"),
+                    },
                     raw=item,
                 )
             )
@@ -603,28 +620,55 @@ def _from_dark_tunnel(decoded: DecodedConfig) -> list[ConnectionProfile]:
     locked_outer = data.get("encryptedLockedConfig")
     locked = locked_outer.get("EncryptedLockedConfig") if isinstance(locked_outer, dict) else None
     if not isinstance(locked, dict):
-        raise ProfileError("Dark Tunnel config is missing its decrypted 'EncryptedLockedConfig' section.")
+        top_level = ", ".join(sorted(str(key) for key in data)) or "none"
+        raise ProfileError(
+            "Dark Tunnel config is missing its decrypted 'EncryptedLockedConfig' section "
+            f"(top-level fields: {top_level})."
+        )
 
     ssh_section_raw = locked.get("SshConfig")
     ssh_section: dict[str, Any] = ssh_section_raw if isinstance(ssh_section_raw, dict) else {}
     inject_section_raw = locked.get("InjectConfig")
     inject_section: dict[str, Any] = inject_section_raw if isinstance(inject_section_raw, dict) else {}
 
-    ssh_host, ssh_port = _split_host_port(str(ssh_section.get("EncryptedHost", "")), 22)
-    username = str(ssh_section.get("EncryptedUsername", ""))
-    password = ssh_section.get("EncryptedPassword") or None
+    def _clean(value: Any) -> str:
+        # Empty decrypted fields arrive as "" (or legacy "[]" from older saves).
+        text = str(value).strip()
+        return "" if text in {"", "[]"} else text
 
-    proxy_value = inject_section.get("EncryptedProxyHost", "")
-    proxy_host, proxy_port = _split_host_port(str(proxy_value), 80)
+    ssh_host, ssh_port = _split_host_port(_clean(ssh_section.get("EncryptedHost")), 22)
+    ssh_port = _to_int(ssh_section.get("EncryptedPort"), ssh_port)
+    username = _clean(ssh_section.get("EncryptedUsername"))
+    password = _clean(ssh_section.get("EncryptedPassword")) or None
+
+    proxy_host, proxy_port = _split_host_port(_clean(inject_section.get("EncryptedProxyHost")), 80)
+    proxy_port = _to_int(inject_section.get("EncryptedProxyPort"), proxy_port)
     payload = _substitute_payload(
-        str(inject_section.get("EncryptedPayload", "")), target_host=ssh_host, target_port=ssh_port
+        _clean(inject_section.get("EncryptedPayload")), target_host=ssh_host, target_port=ssh_port
+    )
+
+    v2ray_section = locked.get("V2RayConfig")
+    v2ray_config = v2ray_section.get("EncryptedConfig") if isinstance(v2ray_section, dict) else None
+    if isinstance(v2ray_config, dict):
+        v2ray_config = _sanitize_dark_tunnel_v2ray(v2ray_config)
+    v2ray_profile = (
+        _find_embedded_v2ray(v2ray_config, source_format=decoded.format_id, raw=locked) if v2ray_config else None
     )
 
     if not ssh_host:
-        raise ProfileError("Dark Tunnel config has no SSH host in its decrypted SshConfig section.")
+        # SSH fields empty => this is a V2Ray-only config (the official Dark
+        # Tunnel app routes everything through its embedded VLESS core),
+        # so fall back to that instead of producing a broken SSH profile.
+        if v2ray_profile is not None:
+            v2ray_profile.name = name if name else v2ray_profile.name
+            return [v2ray_profile]
+        raise ProfileError(
+            "Dark Tunnel config has neither an SSH host nor a usable embedded V2Ray config. "
+            f"decrypted sections: {_describe_dark_tunnel_sections(locked)}"
+        )
 
     connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (ssh_host, ssh_port)
-    return [
+    profiles = [
         ConnectionProfile(
             name=name,
             kind=ConnectionKind.SSH_PAYLOAD,
@@ -640,6 +684,95 @@ def _from_dark_tunnel(decoded: DecodedConfig) -> list[ConnectionProfile]:
             extra={"source_config": locked},
         )
     ]
+
+    inject_mode = _to_bool(inject_section.get("IsInjectModeEnabled"))
+    if v2ray_profile is not None and inject_mode:
+        # "Inject mode": the app chains the embedded VLESS core behind the
+        # SSH payload connection (the SSH tunnel carries the VLESS stream,
+        # typically because the carrier can't reach the VLESS endpoint
+        # directly). The SSH connector detects extra["embedded_v2ray"] and
+        # spawns the core behind its local SOCKS listener. The standalone
+        # VLESS profile stays in the list for direct-connect fallback.
+        profiles[0].extra["embedded_v2ray"] = v2ray_config
+        profiles.append(v2ray_profile)
+        v2ray_profile.name = f"{name} (via SSH)" if name else v2ray_profile.name
+    return profiles
+
+
+def _describe_dark_tunnel_sections(locked: dict[str, Any]) -> str:
+    """One-line summary of which Dark Tunnel sections are present and which
+    of their fields are non-empty, so a failed mapping is self-explanatory
+    in the log panel. Sensitive values are never rendered (passwords show
+    as set/unset, payloads as a byte length).
+    """
+    summarized: dict[str, tuple[tuple[str, str], ...]] = {
+        "SshConfig": (
+            ("Host", "EncryptedHost"),
+            ("Port", "EncryptedPort"),
+            ("User", "EncryptedUsername"),
+        ),
+        "InjectConfig": (
+            ("Mode", "EncryptedMode"),
+            ("ProxyHost", "EncryptedProxyHost"),
+            ("ProxyPort", "EncryptedProxyPort"),
+        ),
+    }
+
+    def _render(value: Any) -> str:
+        if isinstance(value, (bytes, bytearray)):
+            return f"{len(value)}B" if value else "-"
+        text = str(value).strip() if value is not None else ""
+        return "-" if text in {"", "[]"} else text
+
+    parts: list[str] = []
+    for section_name, fields in summarized.items():
+        section = locked.get(section_name)
+        if not isinstance(section, dict):
+            parts.append(f"{section_name}=missing")
+            continue
+        rendered = [f"{label}={_render(section.get(key))}" for label, key in fields]
+        if "EncryptedPassword" in section:
+            rendered.append(f"Pass={'set' if _render(section.get('EncryptedPassword')) != '-' else '-'}")
+        if "EncryptedPayload" in section:
+            payload_value = section.get("EncryptedPayload")
+            if isinstance(payload_value, (bytes, bytearray)):
+                rendered.append(f"Payload={len(payload_value)}B" if payload_value else "Payload=-")
+            else:
+                text = str(payload_value).strip() if payload_value is not None else ""
+                rendered.append("Payload=-" if text in {"", "[]"} else f"Payload={len(str(payload_value))}B")
+        parts.append(f"{section_name}({', '.join(rendered)})")
+
+    v2ray_section = locked.get("V2RayConfig")
+    if not isinstance(v2ray_section, dict):
+        parts.append("V2RayConfig=missing")
+    else:
+        config = v2ray_section.get("EncryptedConfig")
+        outbounds = config.get("outbounds") if isinstance(config, dict) else None
+        if isinstance(outbounds, list) and outbounds:
+            protocols = ",".join(
+                sorted({str(outbound.get("protocol", "?")) for outbound in outbounds if isinstance(outbound, dict)})
+            )
+            parts.append(
+                f"V2RayConfig(inject={v2ray_section.get('IsInjectModeEnabled', False)}, outbounds={protocols})"
+            )
+        else:
+            parts.append(f"V2RayConfig(inject={v2ray_section.get('IsInjectModeEnabled', False)}, outbounds=-)")
+    return "; ".join(parts)
+
+
+def _sanitize_dark_tunnel_v2ray(config: dict[str, Any]) -> dict[str, Any]:
+    """Replace Dark Tunnel's unsubstituted template placeholders ("$MUX_ENABLED"
+    and friends) with values xray-core will accept. Inbound listen/port
+    placeholders don't need this: build_core_config replaces the inbounds
+    wholesale with our own local SOCKS listener.
+    """
+    sanitized = json.loads(json.dumps(config))
+    for outbound in sanitized.get("outbounds", []):
+        if isinstance(outbound, dict):
+            mux = outbound.get("mux")
+            if isinstance(mux, dict) and not isinstance(mux.get("enabled"), bool):
+                mux["enabled"] = False
+    return sanitized
 
 
 # ---------------------------------------------------------------------------
@@ -773,7 +906,8 @@ def _profile_from_core_outbound(outbound: dict[str, Any]) -> ConnectionProfile |
         path = str(ws_settings_raw.get("path", ""))
         headers_raw = ws_settings_raw.get("headers")
         headers: dict[str, Any] = headers_raw if isinstance(headers_raw, dict) else {}
-        host_header = str(headers.get("Host", ""))
+        # xray's new top-level spelling wins over the deprecated headers.Host.
+        host_header = str(ws_settings_raw.get("host") or "") or str(headers.get("Host", ""))
     else:
         grpc_settings_raw = stream.get("grpcSettings")
         if network == "grpc" and isinstance(grpc_settings_raw, dict):
@@ -792,11 +926,21 @@ def _profile_from_core_outbound(outbound: dict[str, Any]) -> ConnectionProfile |
         if not host or not port:
             return None
         return ConnectionProfile(
-            name=f"{host}:{port} (vmess)", kind=ConnectionKind.VMESS, source_format="v2ray_json",
-            connect_host=host, connect_port=port,
-            uuid=str(user.get("id", "")), alter_id=_to_int(user.get("alterId"), 0),
-            security=str(user.get("security", "auto")), network=network, path=path,
-            host_header=host_header, tls=tls, sni=sni or host_header, outbound=outbound, raw=outbound,
+            name=f"{host}:{port} (vmess)",
+            kind=ConnectionKind.VMESS,
+            source_format="v2ray_json",
+            connect_host=host,
+            connect_port=port,
+            uuid=str(user.get("id", "")),
+            alter_id=_to_int(user.get("alterId"), 0),
+            security=str(user.get("security", "auto")),
+            network=network,
+            path=path,
+            host_header=host_header,
+            tls=tls,
+            sni=sni or host_header,
+            outbound=outbound,
+            raw=outbound,
         )
 
     if protocol == "vless":
@@ -812,10 +956,20 @@ def _profile_from_core_outbound(outbound: dict[str, Any]) -> ConnectionProfile |
         if not host or not port:
             return None
         return ConnectionProfile(
-            name=f"{host}:{port} (vless)", kind=ConnectionKind.VLESS, source_format="v2ray_json",
-            connect_host=host, connect_port=port, uuid=str(user.get("id", "")),
-            security=str(user.get("encryption", "none")), network=network, path=path,
-            host_header=host_header, tls=tls, sni=sni or host_header, outbound=outbound, raw=outbound,
+            name=f"{host}:{port} (vless)",
+            kind=ConnectionKind.VLESS,
+            source_format="v2ray_json",
+            connect_host=host,
+            connect_port=port,
+            uuid=str(user.get("id", "")),
+            security=str(user.get("encryption", "none")),
+            network=network,
+            path=path,
+            host_header=host_header,
+            tls=tls,
+            sni=sni or host_header,
+            outbound=outbound,
+            raw=outbound,
         )
 
     if protocol == "trojan":
@@ -828,11 +982,19 @@ def _profile_from_core_outbound(outbound: dict[str, Any]) -> ConnectionProfile |
         if not host or not port:
             return None
         return ConnectionProfile(
-            name=f"{host}:{port} (trojan)", kind=ConnectionKind.TROJAN, source_format="v2ray_json",
-            connect_host=host, connect_port=port, password_trojan=str(server.get("password", "")),
-            network=network, path=path, host_header=host_header,
-            tls=stream.get("security") != "none", sni=sni or host,
-            outbound=outbound, raw=outbound,
+            name=f"{host}:{port} (trojan)",
+            kind=ConnectionKind.TROJAN,
+            source_format="v2ray_json",
+            connect_host=host,
+            connect_port=port,
+            password_trojan=str(server.get("password", "")),
+            network=network,
+            path=path,
+            host_header=host_header,
+            tls=stream.get("security") != "none",
+            sni=sni or host,
+            outbound=outbound,
+            raw=outbound,
         )
 
     return None
@@ -864,7 +1026,9 @@ def build_profiles_from_text(text: str) -> list[ConnectionProfile]:
     if not text:
         raise ProfileError("There is no text to import.")
 
-    link_lines = [line.strip() for line in text.splitlines() if line.strip().startswith(("vmess://", "vless://", "trojan://"))]
+    link_lines = [
+        line.strip() for line in text.splitlines() if line.strip().startswith(("vmess://", "vless://", "trojan://"))
+    ]
     if link_lines:
         profiles = []
         for link in link_lines:
@@ -895,9 +1059,9 @@ def build_profiles_from_text(text: str) -> list[ConnectionProfile]:
     elif isinstance(obj, list):
         for item in obj:
             if isinstance(item, dict):
-                profile = _parse_v2ray_json(
-                    item, source_format="v2ray_json", raw=item
-                ) or _profile_from_core_outbound(item)
+                profile = _parse_v2ray_json(item, source_format="v2ray_json", raw=item) or _profile_from_core_outbound(
+                    item
+                )
                 if profile is not None:
                     profiles.append(profile)
     elif isinstance(obj, dict):

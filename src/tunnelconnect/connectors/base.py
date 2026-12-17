@@ -6,8 +6,10 @@ import abc
 import enum
 import logging
 import threading
-from typing import Callable
+from collections.abc import Callable
+from pathlib import Path
 
+from tunnelconnect.exceptions import PermanentConnectorError
 from tunnelconnect.profile import ConnectionProfile
 
 _log = logging.getLogger("tunnelconnect.connectors")
@@ -42,6 +44,7 @@ class BaseConnector(abc.ABC):
         auto_retry: bool = True,
         max_retries: int = 3,
         retry_backoff: float = 2.0,
+        artifact_dir: Path | None = None,
     ) -> None:
         self.profile = profile
         self.local_port = local_port
@@ -50,6 +53,10 @@ class BaseConnector(abc.ABC):
         self.auto_retry = auto_retry
         self.max_retries = max(0, max_retries)
         self.retry_backoff = max(0.1, retry_backoff)
+        # Where a backend puts the files a failure needs explaining with: the
+        # generated config and the core's own output. None means "wherever is
+        # sensible for this backend", which for a subprocess core is a temp dir.
+        self.artifact_dir = artifact_dir
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._status = ConnectorStatus.DISCONNECTED
@@ -90,6 +97,11 @@ class BaseConnector(abc.ABC):
         while not self._stop_event.is_set():
             try:
                 self._connect_and_serve(self._stop_event)
+                return
+            except PermanentConnectorError as exc:
+                # The same inputs will fail the same way; say it once.
+                self.log(f"connection failed: {exc}")
+                self._set_status(ConnectorStatus.ERROR, str(exc))
                 return
             except Exception as exc:
                 if self._stop_event.is_set():

@@ -71,6 +71,9 @@ def _normalize_for_json(value: Any) -> Any:
         return {k: _normalize_for_json(v) for k, v in value.items() if k != "Password"}
     if isinstance(value, list):
         return [_normalize_for_json(v) for v in value]
+    if isinstance(value, (bytes, bytearray)) and not value:
+        # Empty decrypted fields must look "empty", not like the string "[]".
+        return ""
     if isinstance(value, bytes):
         return _try_parse_json_string(value.decode("utf-8")) if _is_utf8_printable(value) else list(value)
     if isinstance(value, str):

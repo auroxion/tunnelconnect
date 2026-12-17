@@ -14,8 +14,11 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
+import hmac
 import json
 import re
+import struct
 from typing import Any
 
 from Crypto.Cipher import AES, ChaCha20
@@ -68,6 +71,37 @@ _BRAILLE_ALPHABET: str = "⠁⠃⠉⠙⠑⠋⠛⠓⠊⠚⠅⠇⠍⠝⠕⠏⠟⠗
 _STATIC_NONCE: bytes = b"\xdb" * 8
 _RST_XOR_KEY: bytes = bytes(range(2, 22))
 _ENTRY_XOR_KEY_HEX: str = "e382e4b8adc386f09f9293"
+
+# --- verified record layer -------------------------------------------------
+# Real files wrap every individual value in a ChaCha20-Poly1305 record using
+# the *original* Poly1305 construction (message = LE64(0) || ciphertext ||
+# LE64(len), no AAD) rather than the RFC 8439 layout, and the record key is
+# fixed per slot class.  Slot 27 ("version") tells which content key the file
+# generation used.
+_FIELD_COUNT = 32
+_RECORD_MIN_HEX = 32
+_MAIN_KEY: bytes = _CHACHA_KEYS[1]
+_FIELD_KEY: bytes = _CHACHA_KEYS[7]
+_CONTENT_KEY_BY_VERCFG: dict[int, int] = {51: 5, 54: 0, 57: 1}
+_FIELD_MARKER: str = "88a05e8772eac3e5703e0cd26c6e6f23de72fb09f7ee5a43283d1681f19d"
+_SKIP_SLOTS: frozenset[int] = frozenset({22, 24})
+
+# --- modern HCCFG envelope (app builds 8.x) --------------------------------
+# An XChaCha20 envelope: 24-byte salt, then the JSON manifest, then a 16-byte
+# trailer.  Keys come from two published implementations (see README).
+_HCCFG_OUTER_KEY: bytes = bytes.fromhex("88702df6ae8c089c9478b8cd2bd3f30961b3574a58063d024bdc50f6b779e26f")
+_HCCFG_SEAL_KEY: bytes = bytes.fromhex("9ba7ff3baf33db7aad807a86574b7ca55bef2f048ead51f3a1fe0cff389db3b3")
+_HCCFG_SEAL_INFO: bytes = bytes.fromhex(
+    "95dd433d7e4a0be02d55cc62553edcfc8f077fe780be5a7da7f861c2558dc181"
+    "38cabb40b2f81a5a30b11a97cbcf0fed755aa8c2b5495e9bc0c1902077a4cd92"
+)
+_HCCFG_APP_ID = "xyz.easypro.httpcustom"
+_HCCFG_SCHEMAS = frozenset({2, 5, 7})
+_HCCFG_SCHEDULE = "n7"
+_HCCFG_NONCE_BYTES = 24
+_HCCFG_TAG_BYTES = 16
+_HCCFG_RUNTIME_HEADER = b"HPR1"
+_HCCFG_SECTION_HEADER = b"HPC1"
 
 
 def _clean_hex(raw: str) -> str:
@@ -209,16 +243,444 @@ def _decrypt_token_field(token: str, dynamic_nonce: bytes) -> str:
     return token
 
 
-def _extract_initial_payload(data: bytes, hex_key: str) -> str | None:
-    with contextlib.suppress(Exception):
-        key_bytes = bytes.fromhex(hex_key)
-        key_len = len(key_bytes)
-        try:
-            encrypted = data.decode("utf-8", errors="ignore").encode("latin-1", errors="ignore")
-        except Exception:
-            encrypted = data
-        return bytes(b ^ key_bytes[i % key_len] for i, b in enumerate(encrypted)).decode("utf-8")
+def _latin_bytes(data: bytes) -> bytes:
+    """Return the byte sequence the app XORs, without losing bytes.
+
+    The outer layer XORs the file's *character* values, so a UTF-8 file has to
+    be mapped back to one byte per character.  Invalid UTF-8 is used raw, and a
+    character above 0xFF (which cannot round-trip) aborts the mapping instead of
+    silently shifting every later byte.
+    """
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    out = bytearray()
+    for char in text:
+        code = ord(char)
+        if code > 0xFF:
+            return data
+        out.append(code)
+    return bytes(out)
+
+
+def _unwrap_outer_hex(data: bytes) -> str | None:
+    """XOR the outer layer and return the hexadecimal text it carries.
+
+    Real files are sometimes saved with a stray trailing newline or space that
+    is not part of the ciphertext, so a few trailing bytes are trimmed before
+    giving up.
+    """
+    if not data:
+        return None
+    latin = _latin_bytes(data)
+    key = bytes.fromhex(_ENTRY_XOR_KEY_HEX)
+    key_len = len(key)
+    for cut in range(0, 9):
+        body = latin[: len(latin) - cut] if cut else latin
+        if not body:
+            continue
+        raw = bytes(b ^ key[i % key_len] for i, b in enumerate(body))
+        text = raw.decode("latin-1")
+        cleaned = re.sub(r"[^0-9a-fA-F]", "", text)
+        if len(cleaned) >= 32 and len(cleaned) == len(text):
+            return cleaned
     return None
+
+
+def _poly1305(one_time_key: bytes, message: bytes) -> bytes:
+    """Raw Poly1305 (the layout the app uses), without any RFC 8439 framing.
+
+    pycryptodome only exposes Poly1305 through its AES or RFC 8439 helpers, so
+    the MAC is computed here directly from the one-time key.
+    """
+    r = int.from_bytes(one_time_key[:16], "little") & 0x0FFFFFFC0FFFFFFC0FFFFFFC0FFFFFFF
+    s = int.from_bytes(one_time_key[16:32], "little")
+    modulus = (1 << 130) - 5
+    accumulator = 0
+    for start in range(0, len(message), 16):
+        block = message[start : start + 16]
+        accumulator = ((accumulator + int.from_bytes(block + b"\x01", "little")) * r) % modulus
+    return ((accumulator + s) & ((1 << 128) - 1)).to_bytes(16, "little")
+
+
+def _keystream(key: bytes, nbytes: int, offset: int = 0) -> bytes:
+    cipher = ChaCha20.new(key=key, nonce=_STATIC_NONCE)
+    if offset:
+        cipher.seek(offset)
+    return cipher.encrypt(bytes(nbytes))
+
+
+def _open_sealed(key: bytes, blob: bytes) -> bytes | None:
+    """Open one ChaCha20-Poly1305 record, verifying its tag.
+
+    Returns ``None`` when the tag does not verify, which is the only honest
+    answer for a wrong key: the caller must not treat a bad tag as plaintext.
+    """
+    if len(blob) < 16:
+        return None
+    ciphertext, tag = blob[:-16], blob[-16:]
+    one_time_key = _keystream(key, 32)
+    authenticated = bytes(8) + ciphertext + struct.pack("<Q", len(ciphertext))
+    if not hmac.compare_digest(_poly1305(one_time_key, authenticated), tag):
+        return None
+    cipher = ChaCha20.new(key=key, nonce=_STATIC_NONCE)
+    cipher.seek(64)
+    return cipher.decrypt(ciphertext)
+
+
+def _is_record(value: str) -> bool:
+    """The app's own rule: an even-length hex token of at least 32 chars."""
+    return (
+        bool(value)
+        and len(value) >= _RECORD_MIN_HEX
+        and len(value) % 2 == 0
+        and re.fullmatch(r"[0-9a-fA-F]+", value) is not None
+    )
+
+
+def _open_record(key: bytes, value: str) -> str | None:
+    if not _is_record(value):
+        return None
+    with contextlib.suppress(Exception):
+        plain = _open_sealed(key, bytes.fromhex(value))
+        if plain is not None:
+            return plain.decode("utf-8")
+    return None
+
+
+def _jkl_open(value: str) -> str:
+    """Strip the JKL layer (base64 -> repeating XOR -> base64) when it applies.
+
+    The value is returned unchanged unless both base64 layers decode and the
+    result reads as text, so ordinary values are never mangled.
+    """
+    if not value or len(value) < 8:
+        return value
+    with contextlib.suppress(Exception):
+        first = base64.b64decode(value.strip() + "=" * (-len(value.strip()) % 4), validate=True)
+        middle = bytes(b ^ _JKL_KEY_OLD[i % 20] for i, b in enumerate(first))
+        text = base64.b64decode(middle, validate=True).decode("utf-8")
+        if text and _is_mostly_printable(text):
+            return text
+    return value
+
+
+def _open_envelope(data: bytes) -> dict[str, Any] | None:
+    """Recover the outer JSON shell, or ``None`` if this is not one."""
+    hex_payload = _unwrap_outer_hex(data)
+    if not hex_payload:
+        return None
+    outer_text = _chacha_decrypt(hex_payload, _CHACHA_KEYS[5])
+    if not outer_text.startswith("{"):
+        return None
+    with contextlib.suppress(json.JSONDecodeError, UnicodeDecodeError):
+        outer = json.loads(outer_text)
+        if isinstance(outer, dict):
+            return outer
+    return None
+
+
+def _decode_verified(outer: dict[str, Any], format_id: str, format_label: str) -> DecodedConfig | None:
+    """Decode a shell whose records authenticate, or return ``None``.
+
+    ``None`` means this file does not use the authenticated record layer (an
+    older or hand-built file), and the caller must fall back to the historical
+    decoder rather than guess.
+    """
+    container: dict[str, Any] | None = None
+    content = outer.get("cfg")
+    if isinstance(content, dict) and isinstance(content.get("content"), str):
+        blob = content["content"]
+        delimiter = "[splitConfig]"
+        ver_cfg = outer.get("verCfg")
+        key_index = _CONTENT_KEY_BY_VERCFG.get(ver_cfg) if isinstance(ver_cfg, int) else None
+        keys = [_CHACHA_KEYS[key_index]] if key_index is not None else []
+        keys += [k for i, k in enumerate(_CHACHA_KEYS) if i != key_index]
+    else:
+        candidate = outer.get("a")
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("xy"), str):
+            return None
+        blob = candidate["xy"]
+        delimiter = candidate.get("uv")
+        container = candidate
+        keys = [_MAIN_KEY]
+        if not isinstance(delimiter, str) or not delimiter:
+            return None
+
+    joined: str | None = None
+    for key in keys:
+        with contextlib.suppress(Exception):
+            plain = _open_sealed(key, bytes.fromhex(blob))
+            if plain is None:
+                continue
+            text = plain.decode("utf-8")
+            if text.count(delimiter) == _FIELD_COUNT - 1:
+                joined = text
+                break
+    if joined is None:
+        return None
+
+    protections: dict[str, str] = {}
+    if container is not None:
+        for key, name in {"bb": "hwid", "e": "password", "fe": "area", "ed": "provider"}.items():
+            value = _open_record(_FIELD_KEY, container.get(key) or "")
+            if value:
+                protections[name] = value
+        build = _open_record(_FIELD_KEY, container.get("vw") or "")
+        if build:
+            protections["build"] = build
+
+    config: dict[str, Any] = {}
+    warnings: list[str] = []
+    for index, token in enumerate(joined.split(delimiter)):
+        if index in _SKIP_SLOTS:
+            continue
+        label = _TOKEN_MAP.get(index, f"field_{index}")
+        value: Any = _open_record(_FIELD_KEY, token)
+        if value is None:
+            value = token
+        value = _jkl_open(value)
+        if index == 7:
+            value = _process_credentials(value, is_ssh=True)
+        elif index == 11:
+            value = _process_credentials(value, is_ssh=False)
+        if not value:
+            continue
+        if isinstance(value, str):
+            value = value.replace(_FIELD_MARKER, "")
+            if value.startswith(("{", "[")):
+                try:
+                    value = json.loads(value)
+                except json.JSONDecodeError:
+                    warnings.append(f"Field '{label}' looked like JSON but failed to parse.")
+        if isinstance(value, str) and _is_hex(value):
+            # A record that did not authenticate stays opaque; do not emit it.
+            warnings.append(f"Field '{label}' could not be decrypted.")
+            continue
+        config[label] = value
+
+    if not config:
+        return None
+    return DecodedConfig(
+        format_id=format_id,
+        format_label=format_label,
+        data={"protections": protections, "config": config},
+        warnings=tuple(warnings),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Modern HCCFG envelope
+# ---------------------------------------------------------------------------
+def _hkdf_sha256(secret: bytes, salt: bytes, info: bytes, length: int = 32) -> bytes:
+    prk = hmac.new(salt or bytes(32), secret, hashlib.sha256).digest()
+    okm = b""
+    block = b""
+    counter = 1
+    while len(okm) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+        okm += block
+        counter += 1
+    return okm[:length]
+
+
+def _xchacha_decrypt(key: bytes, nonce: bytes, data: bytes) -> bytes | None:
+    with contextlib.suppress(Exception):
+        cipher = ChaCha20.new(key=key, nonce=nonce)
+        cipher.seek(64)
+        return cipher.decrypt(data)
+    return None
+
+
+def _hccfg_manifest(data: bytes) -> dict[str, Any] | None:
+    """Open the outer XChaCha20 envelope of a modern .hc file."""
+    latin = _latin_bytes(data)
+    for candidate in (data, latin):
+        if len(candidate) < _HCCFG_NONCE_BYTES + _HCCFG_TAG_BYTES + 2:
+            continue
+        for cut in range(0, 9):
+            body = candidate[: len(candidate) - cut] if cut else candidate
+            if len(body) <= _HCCFG_NONCE_BYTES + _HCCFG_TAG_BYTES:
+                continue
+            plain = _xchacha_decrypt(
+                _HCCFG_OUTER_KEY,
+                body[:_HCCFG_NONCE_BYTES],
+                body[_HCCFG_NONCE_BYTES : len(body) - _HCCFG_TAG_BYTES],
+            )
+            if not plain:
+                continue
+            with contextlib.suppress(json.JSONDecodeError, UnicodeDecodeError):
+                manifest = json.loads(plain)
+                if isinstance(manifest, dict) and manifest.get("a") == "HCCFG":
+                    return manifest
+    return None
+
+
+def _hccfg_item(item: Any, key: bytes) -> bytes | None:
+    if not isinstance(item, dict):
+        return None
+    salt = item.get("b")
+    blob = item.get("c")
+    if not isinstance(salt, str) or not isinstance(blob, str):
+        return None
+    with contextlib.suppress(Exception):
+        salt_bytes = bytes.fromhex(salt)
+        ciphertext = bytes.fromhex(blob)
+        if len(salt_bytes) != _HCCFG_NONCE_BYTES or len(ciphertext) <= _HCCFG_TAG_BYTES:
+            return None
+        plain = _xchacha_decrypt(key, salt_bytes, ciphertext[:-_HCCFG_TAG_BYTES])
+        if plain is None:
+            return None
+        if plain.startswith(_HCCFG_RUNTIME_HEADER) and len(plain) > 4 + _HCCFG_NONCE_BYTES + _HCCFG_TAG_BYTES:
+            rest = plain[4:]
+            return _xchacha_decrypt(key, rest[:_HCCFG_NONCE_BYTES], rest[_HCCFG_NONCE_BYTES : -_HCCFG_TAG_BYTES])
+        return plain
+    return None
+
+
+def _parse_hpc1(data: bytes) -> dict[str, Any] | None:
+    """Parse a length-prefixed HPC1 profile section."""
+    if not data.startswith(_HCCFG_SECTION_HEADER):
+        return None
+    view = memoryview(data)[len(_HCCFG_SECTION_HEADER) :]
+    offset = 0
+
+    def read_uint() -> int | None:
+        nonlocal offset
+        if offset + 4 > len(view):
+            return None
+        value = int.from_bytes(view[offset : offset + 4], "big")
+        offset += 4
+        return value
+
+    def read_text() -> str | None:
+        nonlocal offset
+        length = read_uint()
+        if length is None or offset + length > len(view):
+            return None
+        text = bytes(view[offset : offset + length]).decode("utf-8", errors="replace")
+        offset += length
+        return text
+
+    if read_uint() is None:
+        return None
+    fields = {}
+    for name in ("name", "protocol", "host"):
+        value = read_text()
+        if value is None:
+            return None
+        fields[name] = value
+    port = read_uint()
+    if port is None:
+        return None
+    fields["port"] = port
+    for name in ("username", "password", "payload", "options"):
+        value = read_text()
+        if value is None:
+            return None
+        fields[name] = value
+    options = fields.get("options")
+    if isinstance(options, str) and options.startswith("{"):
+        with contextlib.suppress(json.JSONDecodeError):
+            fields["options"] = json.loads(options)
+    return fields
+
+
+def _hccfg_section(plain: bytes) -> Any:
+    profile = _parse_hpc1(plain)
+    if profile is not None:
+        return profile
+    text = plain.decode("utf-8", errors="replace")
+    with contextlib.suppress(json.JSONDecodeError, UnicodeDecodeError):
+        return json.loads(text)
+    return text
+
+
+def _decode_hccfg(data: bytes, format_id: str, format_label: str) -> DecodedConfig | None:
+    """Decode a modern HCCFG envelope, or ``None`` when this is not one."""
+    manifest = _hccfg_manifest(data)
+    if manifest is None:
+        return None
+
+    schema = manifest.get("b")
+    schedule = manifest.get("e")
+    protected = manifest.get("h")
+    if protected not in (0, None, False):
+        raise DecodingError(
+            "This .hc file is password protected; the unlock key is not recoverable offline.",
+            format_name=format_id,
+        )
+    if schema not in _HCCFG_SCHEMAS:
+        raise DecodingError(
+            f"HCCFG schema {schema!r} is not supported (known: 2, 5, 7).", format_name=format_id
+        )
+    if schedule != _HCCFG_SCHEDULE:
+        raise DecodingError(
+            f"HCCFG key schedule {schedule!r} is not supported (known: {_HCCFG_SCHEDULE}).",
+            format_name=format_id,
+        )
+
+    key_hex = manifest.get("g")
+    fields = manifest.get("f")
+    version = manifest.get("n")
+    if not isinstance(key_hex, str) or not isinstance(fields, list):
+        raise DecodingError("HCCFG manifest is missing its key or field list.", format_name=format_id)
+    try:
+        gkey = bytes.fromhex(key_hex)
+    except ValueError as exc:
+        raise DecodingError("HCCFG manifest carries an invalid key.", format_name=format_id) from exc
+    if len(gkey) != 32:
+        raise DecodingError("HCCFG manifest carries an invalid key.", format_name=format_id)
+
+    version_text = "" if version is None else str(version)
+    field_csv = ",".join(str(item) for item in fields)
+    header = b"\x00".join(
+        [b"HCCFG", _HCCFG_APP_ID.encode(), b"1", field_csv.encode(), version_text.encode(), gkey]
+    )
+    header_key = hmac.new(
+        _HCCFG_SEAL_KEY, b"\xd3" + _HCCFG_SEAL_INFO[:32] + header, hashlib.sha256
+    ).digest()
+    info = f"app-config|{schedule}|{_HCCFG_APP_ID}|1|{field_csv}"
+    if version_text:
+        info += f"|{version_text}"
+    session_key = _hkdf_sha256(header_key, gkey, info.encode())
+
+    sections: dict[str, Any] = {}
+    main_item = manifest.get("i")
+    if isinstance(main_item, dict):
+        plain = _hccfg_item(main_item, session_key)
+        if plain is None:
+            raise DecodingError(
+                "HCCFG manifest section did not decrypt with the derived key.", format_name=format_id
+            )
+        sections[str(main_item.get("a") or "main")] = _hccfg_section(plain)
+    for item in manifest.get("j") or []:
+        label = item.get("a") if isinstance(item, dict) else None
+        plain = _hccfg_item(item, session_key)
+        if plain is None:
+            raise DecodingError(
+                f"HCCFG section {label!r} did not decrypt with the derived key.", format_name=format_id
+            )
+        sections[str(label or len(sections))] = _hccfg_section(plain)
+
+    if not sections:
+        raise DecodingError("HCCFG envelope carried no sections.", format_name=format_id)
+
+    return DecodedConfig(
+        format_id=format_id,
+        format_label=format_label,
+        data={
+            "protections": {},
+            "config": sections,
+            "container": {
+                "schema": schema,
+                "schedule": schedule,
+                "version": version_text,
+                "fields": [str(item) for item in fields],
+            },
+        },
+    )
 
 
 class HttpCustomFormat(FormatDecoder):
@@ -236,19 +698,20 @@ class HttpCustomFormat(FormatDecoder):
         return False
 
     def decode(self, data: bytes) -> DecodedConfig:
-        hex_payload = _extract_initial_payload(data, _ENTRY_XOR_KEY_HEX) if data else None
-        if not hex_payload:
-            raise DecodingError("Could not recover the outer payload envelope.", format_name=self.format_id)
+        outer = _open_envelope(data) if data else None
+        if outer is not None:
+            verified = _decode_verified(outer, self.format_id, self.format_label)
+            if verified is not None:
+                return verified
+            return self._decode_legacy_shell(outer)
 
-        outer_text = _chacha_decrypt(hex_payload, _CHACHA_KEYS[5])
-        if not outer_text.startswith("{"):
-            raise DecodingError("Outer layer did not decode to a JSON object.", format_name=self.format_id)
+        modern = _decode_hccfg(data, self.format_id, self.format_label)
+        if modern is not None:
+            return modern
 
-        try:
-            outer: dict[str, Any] = json.loads(outer_text)
-        except json.JSONDecodeError as exc:
-            raise DecodingError(f"Outer JSON envelope is malformed: {exc}", format_name=self.format_id) from exc
+        raise DecodingError("Could not recover the outer payload envelope.", format_name=self.format_id)
 
+    def _decode_legacy_shell(self, outer: dict[str, Any]) -> DecodedConfig:
         cfg_obj = outer.get("cfg", {})
         is_new_format = isinstance(cfg_obj, dict) and "content" in cfg_obj
 

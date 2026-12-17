@@ -1,0 +1,722 @@
+"""The connection session the window drives.
+
+This owns the real core: preflight, the connector, the elevated helper that
+brings the tunnel up, and the health probe through it. It never touches widgets;
+it reports through signals, so every blocking call stays on a worker thread and
+the UI thread only paints.
+
+There is one routing mode: full device, every application through the tunnel.
+When that cannot be done the connect fails and says which piece is missing --
+there is no quieter mode to fall back to, because a green disc that means "some
+apps, maybe" is the failure this app exists to avoid.
+"""
+
+from __future__ import annotations
+
+import re
+import shutil
+import socket
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Signal
+
+from tunnelconnect import bundled, storage
+from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
+from tunnelconnect.dependencies import check_profile_dependencies
+from tunnelconnect.health import check_through_tun
+from tunnelconnect.loader import load_from_bytes
+from tunnelconnect.profile import ConnectionKind, ConnectionProfile
+from tunnelconnect.qt.privilege import PrivilegedSession, PrivilegeError, elevation_command
+from tunnelconnect.tun import TUN_INTERFACE, remove_stale_interface
+
+KIND_LABELS = {
+    ConnectionKind.SSH_PAYLOAD: "SSH",
+    ConnectionKind.VMESS: "VMess",
+    ConnectionKind.VLESS: "VLESS",
+    ConnectionKind.TROJAN: "Trojan",
+    ConnectionKind.SOCKS_PROXY: "SOCKS5",
+    ConnectionKind.HTTP_PROXY: "HTTP",
+}
+
+
+def kind_label(profile: ConnectionProfile) -> str:
+    return KIND_LABELS.get(profile.kind, profile.kind.value.upper())
+
+
+def endpoint_label(profile: ConnectionProfile) -> str:
+    host = profile.connect_host or "?"
+    port = profile.connect_port or 0
+    return f"{host}:{port}" if port else host
+
+
+def facts_line(profile: ConnectionProfile | None) -> str:
+    """The dropdown cannot fit protocol and endpoint; the status line can."""
+    if profile is None:
+        return "drag a config file here to load a profile"
+    return f"{kind_label(profile)} · {endpoint_label(profile)}"
+
+
+class ConnectError(RuntimeError):
+    """A failure that already knows how to introduce itself on screen."""
+
+    def __init__(self, short: str, reason: str) -> None:
+        super().__init__(reason)
+        self.short = short
+        self.reason = reason
+
+
+@dataclass(frozen=True)
+class Prerequisite:
+    """One thing full-device routing needs, whether it is there, and the fix."""
+
+    name: str
+    ok: bool
+    detail: str
+    short: str
+
+
+def prerequisites() -> list[Prerequisite]:
+    """Everything full-device routing needs on this machine, checked without privileges."""
+    items: list[Prerequisite] = []
+
+    if sys.platform == "win32":
+        binary = shutil.which("sing-box") or shutil.which("sing-box.exe")
+        items.append(Prerequisite(
+            "sing-box", binary is not None,
+            binary or bundled.missing_core_detail(
+                "sing-box", "install sing-box for Windows and put sing-box.exe on PATH"),
+            "needs sing-box"))
+        wintun_ok = False
+        wintun_detail = "install sing-box first: wintun.dll has to sit next to sing-box.exe"
+        if binary:
+            wintun = Path(binary).with_name("wintun.dll")
+            wintun_ok = wintun.exists()
+            wintun_detail = (str(wintun) if wintun_ok else
+                             f"wintun.dll is missing next to {binary}; the sing-box Windows release ships it, "
+                             "or download it from wintun.net")
+        items.append(Prerequisite("wintun", wintun_ok, wintun_detail, "needs wintun"))
+    elif sys.platform.startswith("linux"):
+        binary = shutil.which("sing-box")
+        items.append(Prerequisite(
+            "sing-box", binary is not None,
+            binary or bundled.missing_core_detail(
+                "sing-box", "install sing-box and put it on PATH"),
+            "needs sing-box"))
+        nft = shutil.which("nft")
+        items.append(Prerequisite(
+            "nftables", nft is not None,
+            nft or "install nftables so traffic can be blocked outside the tunnel (package 'nftables')",
+            "needs nftables"))
+        tun_device = Path("/dev/net/tun")
+        items.append(Prerequisite(
+            "/dev/net/tun", tun_device.exists(),
+            str(tun_device) if tun_device.exists()
+            else "the Linux TUN device is missing; load the module with: sudo modprobe tun",
+            "no TUN device"))
+        ip = shutil.which("ip")
+        items.append(Prerequisite(
+            "iproute2", ip is not None,
+            ip or "install iproute2 so the tunnel route can be verified",
+            "needs iproute2"))
+    else:
+        items.append(Prerequisite(
+            "full-device routing", False,
+            f"{sys.platform}: full-device routing is implemented for Linux and Windows only",
+            "unsupported platform"))
+
+    elevation = elevation_command(Path("/tmp"))
+    items.append(Prerequisite("elevation", elevation.available, elevation.detail, "elevation unavailable"))
+    return items
+
+
+def missing_prerequisites() -> list[Prerequisite]:
+    return [item for item in prerequisites() if not item.ok]
+
+
+def describe_prerequisites() -> str:
+    """One line per prerequisite, for the Details dialog and the log."""
+    return "\n".join(f"{'ok  ' if item.ok else 'MISS'} {item.name:12} {item.detail}" for item in prerequisites())
+
+
+#: Health categories where retrying cannot change the answer.
+_STRUCTURAL_FAILURES = ("tunnel_down", "route_missing")
+
+
+def classify_failure(profile: ConnectionProfile | None, message: str) -> ConnectError:
+    """Turn a core error into the two lines the window shows.
+
+    Both lines describe the same failure: the short one names it, the reason
+    line carries what the user needs to act on.
+    """
+    text = (message or "").strip()
+    lowered = text.lower()
+
+    if "missing dependency" in lowered or "no v2ray-family core" in lowered:
+        return ConnectError("needs a core", text.replace("missing dependency: ", ""))
+
+    if "refused the generated config" in lowered or "generated config would be rejected" in lowered:
+        # The core's own words, plus where the config and its output were kept.
+        return ConnectError("bad config", text)
+
+    if profile is not None and profile.kind is ConnectionKind.SSH_PAYLOAD and (
+        "authentication failed" in lowered or "authentication exception" in lowered
+        or "auth_password" in lowered or "authentication" in lowered
+    ):
+        who = profile.username or "this user"
+        return ConnectError("password rejected", f"the server rejected the password for {who}")
+
+    if "kill switch" in lowered or "nft" in lowered:
+        return ConnectError("kill switch", text)
+    if "wintun" in lowered:
+        return ConnectError("needs wintun", text)
+    if "/dev/net/tun" in lowered or re.search(r"\btun\b", lowered):
+        return ConnectError("no TUN device", text)
+    if "the tunnel is not passing traffic" in lowered:
+        return ConnectError("tunnel not passing traffic", text)
+    if "was not answered" in lowered or "resolver was moved into the tunnel" in lowered:
+        return ConnectError("DNS did not answer", text)
+    if "timed out" in lowered or "timeout" in lowered:
+        return ConnectError("timed out", text)
+    if "refused" in lowered:
+        return ConnectError("connection refused", text)
+    if "resolve" in lowered or "name or service" in lowered or "nodename" in lowered:
+        return ConnectError("cannot resolve", text)
+    return ConnectError("connect error", text or "the tunnel could not be established")
+
+
+def profile_supports_udp(profile: ConnectionProfile | None) -> bool:
+    """Whether the connector behind the local SOCKS port can carry UDP."""
+    if profile is None:
+        return False
+    if profile.kind is ConnectionKind.SSH_PAYLOAD:
+        helper = profile.extra.get("udp_helper_command") if isinstance(profile.extra, dict) else None
+        return bool(profile.enable_udp_forwarding and helper)
+    return True
+
+
+class SessionController(QObject):
+    """Owns the tunnel. Emits what the window needs; blocks only its own threads."""
+
+    stage = Signal(str)                  # connecting: what step it is on
+    connected = Signal(float)            # latency ms from the health probe
+    failed = Signal(str, str)            # short reason, full reason
+    ready = Signal(str)                  # facts line for the idle state
+    log = Signal(str)
+    profiles_changed = Signal()
+    busy_changed = Signal(bool)
+
+    def __init__(self, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self.profiles: list[ConnectionProfile] = []
+        self.selected = -1
+        # Settings that live beside the profile list in state.json; today that
+        # is only which profile was selected last, kept by key so a rename of
+        # the list order cannot point at the wrong config.
+        self._settings: dict[str, object] = {}
+        self._session = 0
+        self._connector: BaseConnector | None = None
+        self._privileged = PrivilegedSession(self.log_line)
+        self._busy = False
+        self._endpoint: tuple[str, int] | None = None
+        self._endpoint_event = threading.Event()
+        self._connector_error = ""
+        self._monitor_stop = threading.Event()
+        self._monitor_thread: threading.Thread | None = None
+        self._log_history: list[str] = []
+        # Keys deleted in this process, so the next save tombstones them and the
+        # merge cannot put them back from the copy on disk.
+        self._deletions: set[str] = set()
+        # Set at launch when the platform could not give us the privileges full
+        # device needs (Windows, UAC declined). Connect refuses while it is set.
+        self.blocked_reason = ""
+
+    # -- profiles ------------------------------------------------------------
+
+    def restore(self) -> None:
+        """Bring back the profile list and the selection the last run left behind."""
+        try:
+            profiles, settings = storage.restore_snapshot()
+        except Exception as exc:
+            self.log_line(f"could not read the saved profiles: {exc}")
+            return
+        self._settings = dict(settings)
+        if not profiles:
+            return
+        self.profiles = profiles
+        self.selected = self._saved_selection(profiles)
+        self._emit(self.profiles_changed)
+        self._emit(self.ready, facts_line(self.current()))
+        self.log_line(f"restored {len(profiles)} saved profile(s)")
+
+    def _saved_selection(self, profiles: list[ConnectionProfile]) -> int:
+        """The index of the profile that was selected last time, or 0."""
+        wanted = self._settings.get("selected")
+        if isinstance(wanted, str):
+            for index, profile in enumerate(profiles):
+                if storage.profile_key(profile) == wanted:
+                    return index
+        return 0
+
+    def _remember_selection(self) -> None:
+        """Record the current selection so the next launch starts on it."""
+        profile = self.current()
+        self._settings["selected"] = storage.profile_key(profile) if profile is not None else None
+
+    def _persist(self) -> None:
+        """Save the profile list off the UI thread; never fatal."""
+        profiles = list(self.profiles)
+        settings = dict(self._settings)
+        deleted = tuple(self._deletions)
+
+        def worker() -> None:
+            try:
+                storage.save_state_merged(settings=settings, profiles=profiles, deleted_keys=deleted)
+            except Exception as exc:
+                self.log_line(f"could not save the profile list: {exc}")
+                return
+            for key in deleted:
+                self._deletions.discard(key)
+
+        threading.Thread(target=worker, daemon=True, name="tunnelconnect-save").start()
+
+    def set_profiles(self, profiles: list[ConnectionProfile], selected: int = 0) -> None:
+        self.profiles = list(profiles)
+        self.selected = selected if profiles else -1
+        self._remember_selection()
+        self._emit(self.profiles_changed)
+        if not self.is_active():
+            self._emit(self.ready, facts_line(self.current()))
+
+    def current(self) -> ConnectionProfile | None:
+        if 0 <= self.selected < len(self.profiles):
+            return self.profiles[self.selected]
+        return None
+
+    def select(self, index: int) -> None:
+        if 0 <= index < len(self.profiles):
+            self.selected = index
+            self._remember_selection()
+            self._emit(self.profiles_changed)
+            if not self.is_active():
+                self._emit(self.ready, facts_line(self.current()))
+            self._persist()
+
+    def add_profiles(self, incoming: list[ConnectionProfile]) -> int:
+        """Merge new profiles, keeping the current selection stable."""
+        existing = {self._key(p) for p in self.profiles}
+        added = 0
+        for profile in incoming:
+            if self._key(profile) in existing:
+                continue
+            self.profiles.append(profile)
+            existing.add(self._key(profile))
+            added += 1
+        if added:
+            self.selected = len(self.profiles) - added
+            self._remember_selection()
+            self._emit(self.profiles_changed)
+            # Importing a config while the tunnel is up must not repaint the
+            # status as idle: the tunnel is still running.
+            if not self.is_active():
+                self._emit(self.ready, facts_line(self.current()))
+            self._persist()
+        return added
+
+    @staticmethod
+    def _key(profile: ConnectionProfile) -> tuple[str, str, int, str]:
+        return (profile.kind.value, profile.connect_host, profile.connect_port, profile.name)
+
+    def can_delete(self) -> bool:
+        """Whether the selected config may be deleted right now.
+
+        Not while a tunnel is up: the tunnel is running on that config's
+        connector, and removing the row underneath it would leave a live tunnel
+        with nothing on screen to explain it.
+        """
+        return self.current() is not None and not self.is_active()
+
+    def delete_current(self) -> ConnectionProfile | None:
+        """Forget the selected config. Returns the profile that was deleted.
+
+        Only the app's own copy goes: a profile is stored in the app's state,
+        never as a path to the file it came from, so the config file the user
+        dragged in is untouched by design. The deletion is tombstoned on save so
+        a merge with the state on disk cannot bring it back.
+        """
+        profile = self.current()
+        if profile is None:
+            return None
+        if self.is_active():
+            self.log_line("not deleting a config while the tunnel is up; disconnect first")
+            return None
+        key = storage.profile_key(profile)
+        index = self.selected
+        del self.profiles[index]
+        self._deletions.add(key)
+        self.selected = min(index, len(self.profiles) - 1) if self.profiles else -1
+        self._remember_selection()
+        self._emit(self.profiles_changed)
+        self._emit(self.ready, facts_line(self.current()))
+        self._persist()
+        self.log_line(f"deleted the config {profile.name!r}; the file it was imported from is untouched")
+        return profile
+
+    def load_files(self, paths: list[str]) -> None:
+        """Parse config files off the UI thread (the codec is the entry point)."""
+
+        def worker() -> None:
+            loaded: list[ConnectionProfile] = []
+            for path in paths:
+                try:
+                    with open(path, "rb") as handle:
+                        data = handle.read()
+                except OSError as exc:
+                    self.log_line(f"could not read {path}: {exc}")
+                    continue
+                try:
+                    result = load_from_bytes(data, filename=path.rsplit("/", 1)[-1])
+                except Exception as exc:
+                    self.log_line(f"{path.rsplit('/', 1)[-1]}: {exc}")
+                    continue
+                loaded.extend(result.profiles)
+                self.log_line(f"decoded {path.rsplit('/', 1)[-1]} as {result.source_label}: "
+                              f"{len(result.profiles)} profile(s)")
+                for warning in result.warnings:
+                    self.log_line(f"warning: {warning}")
+            if not loaded:
+                self.log_line("no usable profile in that drop")
+                return
+            added = self.add_profiles(loaded)
+            self.log_line(f"{added} new profile(s) added, {len(self.profiles)} loaded")
+
+        threading.Thread(target=worker, daemon=True, name="tunnelconnect-load").start()
+
+    def load_text(self, text: str) -> None:
+        from tunnelconnect.loader import load_from_text
+
+        def worker() -> None:
+            try:
+                result = load_from_text(text)
+            except Exception as exc:
+                self.log_line(f"pasted config: {exc}")
+                return
+            added = self.add_profiles(result.profiles)
+            self.log_line(f"decoded pasted text as {result.source_label}: {added} new profile(s)")
+
+        threading.Thread(target=worker, daemon=True, name="tunnelconnect-load-text").start()
+
+    # -- state ---------------------------------------------------------------
+
+    def is_active(self) -> bool:
+        return self._busy or self._connector is not None
+
+    def log_line(self, message: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        entry = f"{stamp}  {message}"
+        self._log_history.append(entry)
+        self._emit(self.log, entry)
+
+    @property
+    def log_history(self) -> list[str]:
+        return list(self._log_history)
+
+    def _emit(self, signal, *args) -> None:
+        """Emit from a worker thread, tolerating a window that has already gone."""
+        try:
+            signal.emit(*args)
+        except RuntimeError:  # the Qt object was deleted while a worker was running
+            pass
+
+    # -- startup -------------------------------------------------------------
+
+    def start_privileges_at_launch(self):
+        """Ask for privileges at launch where the platform wants it there.
+
+        Windows elevates the helper now, so the window stays unelevated and the
+        first connect does not prompt. Linux does nothing here.
+        """
+        from tunnelconnect.qt.privilege import start_privileges_at_launch
+
+        startup = start_privileges_at_launch(self._privileged)
+        if startup.blocked_reason:
+            self.blocked_reason = startup.blocked_reason
+            self.log_line(f"privileges: {startup.detail}")
+        else:
+            self.log_line(f"privileges: {startup.detail}")
+        return startup
+
+
+    def reclaim_leftovers(self) -> None:
+        """Report what routing needs, and clear a stale TUN device if we can."""
+
+        def worker() -> None:
+            removed, detail = remove_stale_interface()
+            if detail:
+                self.log_line(detail if removed else f"tun: {detail}")
+            missing = missing_prerequisites()
+            if missing:
+                self.log_line("routing: full device is not ready here — "
+                              + "; ".join(f"{item.short}: {item.detail}" for item in missing))
+            else:
+                self.log_line("routing: full device is ready (every application goes through the tunnel)")
+
+        threading.Thread(target=worker, daemon=True, name="tunnelconnect-reclaim").start()
+
+    # -- connect / disconnect ------------------------------------------------
+
+    def toggle(self) -> None:
+        if self._connector is not None or self._busy:
+            self.disconnect()
+        else:
+            self.connect()
+
+    def connect(self) -> None:
+        if self.blocked_reason:
+            self._emit(self.failed, "needs elevation", self.blocked_reason)
+            self.log_line(f"connect refused: {self.blocked_reason}")
+            return
+        profile = self.current()
+        if profile is None:
+            self._emit(self.failed, "no profile", "drag a config file onto the window to load a profile")
+            return
+        if self.is_active():
+            return
+        self._session += 1
+        session = self._session
+        self._set_busy(True)
+        threading.Thread(target=self._run_connect, args=(session, profile), daemon=True,
+                         name="tunnelconnect-connect").start()
+
+    def disconnect(self) -> None:
+        if not self.is_active():
+            return
+        self._session += 1
+        session = self._session
+        self._set_busy(True)
+        self._emit(self.stage, "disconnecting")
+        threading.Thread(target=self._run_disconnect, args=(session,), daemon=True,
+                         name="tunnelconnect-disconnect").start()
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self._emit(self.busy_changed, busy)
+
+    def _run_connect(self, session: int, profile: ConnectionProfile) -> None:
+        try:
+            # Cheapest, most specific failure first: a missing core is a property
+            # of the profile, not of the machine.
+            ok, message = check_profile_dependencies(profile)
+            if not ok:
+                raise classify_failure(profile, message)
+
+            missing = missing_prerequisites()
+            if missing:
+                first = missing[0]
+                raise ConnectError(first.short, first.detail)
+            self.log_line("routing: full device, every application goes through the tunnel")
+            self.log_line(f"diagnostics for this attempt go to {self._privileged.directory}")
+
+            self._emit(self.stage, f"handshake · {endpoint_label(profile)}")
+            connector = create_connector(
+                profile,
+                local_port=0,
+                on_log=lambda line: self.log_line(line),
+                on_status=lambda status, detail: self._on_connector_status(status, detail),
+                auto_retry=True,
+                artifact_dir=self._privileged.directory,
+            )
+            self._connector = connector
+            self._endpoint = None
+            self._connector_error = ""
+            self._endpoint_event = threading.Event()
+            connector.start()
+            endpoint = self._await_endpoint(session, timeout=45.0)
+            if session != self._session:
+                return
+            if endpoint is None:
+                raise ConnectError("no endpoint", "the connector never reported a local endpoint")
+            host, port = endpoint
+            self._endpoint = endpoint
+            self.log_line(f"connector is up at {host}:{port}")
+
+            self._emit(self.stage, "permission")
+            self._privileged.ensure_started()
+
+            self._emit(self.stage, "kill switch · TUN")
+            detail = self._privileged.start_tunnel(
+                interface=TUN_INTERFACE,
+                upstream_host=host,
+                upstream_port=port,
+                upstream_supports_udp=profile_supports_udp(profile),
+                endpoints=self._kill_switch_endpoints(profile),
+            )
+            if session != self._session:
+                self._privileged.stop_tunnel()
+                return
+            self.log_line(f"tunnel is up: {detail}")
+
+            self._emit(self.stage, "health")
+            health = check_through_tun()
+            if session != self._session:
+                self._privileged.stop_tunnel()
+                return
+            if not health.ok and health.category not in _STRUCTURAL_FAILURES:
+                # One probe that did not pass is not a verdict on the tunnel.
+                self.log_line(f"health check did not pass ({health.detail}); asking again once")
+                time.sleep(2.0)
+                if session != self._session:
+                    self._privileged.stop_tunnel()
+                    return
+                health = check_through_tun()
+                if session != self._session:
+                    self._privileged.stop_tunnel()
+                    return
+            if not health.ok:
+                raise classify_failure(profile, health.detail)
+            self.log_line(health.detail)
+            self._emit(self.connected, float(health.latency_ms or 0.0))
+            self._set_busy(False)
+            self._start_monitor(session, profile)
+        except (ConnectError, PrivilegeError) as exc:
+            self.log_line(f"error: {exc.reason}")
+            if session == self._session:
+                self._teardown()
+                self._emit(self.failed, exc.short, exc.reason)
+                self._set_busy(False)
+        except Exception as exc:
+            self.log_line(f"error: {exc}")
+            if session == self._session:
+                self._teardown()
+                error = classify_failure(profile, str(exc))
+                self._emit(self.failed, error.short, error.reason)
+                self._set_busy(False)
+
+    def _run_disconnect(self, session: int) -> None:
+        try:
+            self._teardown()
+        finally:
+            if session == self._session:
+                self._emit(self.ready, facts_line(self.current()))
+                self._set_busy(False)
+                self.log_line("disconnected")
+
+    # -- connector plumbing ---------------------------------------------------
+
+    def _on_connector_status(self, status: ConnectorStatus, detail: str) -> None:
+        if status is ConnectorStatus.CONNECTED:
+            host, _, port_text = detail.rpartition(":")
+            if port_text.isdigit():
+                self._endpoint = (host, int(port_text))
+                self._endpoint_event.set()
+        elif status is ConnectorStatus.ERROR:
+            self._connector_error = detail
+            self._endpoint_event.set()
+
+    def _await_endpoint(self, session: int, timeout: float) -> tuple[str, int] | None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if session != self._session:
+                return None
+            if self._endpoint_event.wait(0.1):
+                if self._endpoint is not None:
+                    return self._endpoint
+                raise classify_failure(self.current(), self._connector_error)
+        return None
+
+    def _kill_switch_endpoints(self, profile: ConnectionProfile) -> list[tuple[str, int]]:
+        """The connector's own upstream addresses, which must stay reachable."""
+        try:
+            infos = socket.getaddrinfo(profile.connect_host, profile.connect_port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ConnectError("cannot resolve",
+                               f"could not resolve {profile.connect_host} for the kill switch: {exc}") from exc
+        addresses = sorted({str(info[4][0]) for info in infos})
+        if not addresses:
+            raise ConnectError("cannot resolve", f"could not resolve {profile.connect_host}")
+        return [(address, profile.connect_port) for address in addresses]
+
+    def _teardown(self) -> None:
+        """Tunnel and rules down first, then the connector under them."""
+        self._stop_monitor()
+        detail = self._privileged.stop_tunnel()
+        if detail:
+            self.log_line(f"tunnel down: {detail}")
+        connector, self._connector = self._connector, None
+        if connector is not None:
+            try:
+                connector.stop()
+            except Exception as exc:
+                self.log_line(f"connector stop error: {exc}")
+        self._endpoint = None
+
+    # -- health ---------------------------------------------------------------
+
+    def _start_monitor(self, session: int, profile: ConnectionProfile) -> None:
+        self._stop_monitor()
+        self._monitor_stop = threading.Event()
+        stop = self._monitor_stop
+
+        strikes = 0
+
+        def worker() -> None:
+            nonlocal strikes
+            while not stop.wait(20.0):
+                if session != self._session:
+                    return
+                if not self._privileged.running():
+                    # The tunnel lived in the helper. It is gone, so nothing is
+                    # routed any more; say that instead of showing Connected.
+                    error = ConnectError(
+                        "helper exited",
+                        "the privileged helper stopped, so the tunnel went down with it; DNS may be left "
+                        "pointing at the tunnel's resolver until the next connect puts it back",
+                    )
+                    self.log_line("health check skipped: the privileged helper is gone")
+                    self._teardown()
+                    if session == self._session:
+                        self._emit(self.failed, error.short, error.reason)
+                    return
+                health = check_through_tun()
+                if session != self._session:
+                    return
+                if health.ok:
+                    strikes = 0
+                    self._emit(self.connected, float(health.latency_ms or 0.0))
+                    continue
+                strikes += 1
+                structural = health.category in _STRUCTURAL_FAILURES
+                if not structural and strikes < 2:
+                    # A single unanswered probe can be a dropped packet, not a
+                    # dead tunnel. Say so and ask again on the next round.
+                    self.log_line(f"health check did not pass ({health.detail}); checking again before tearing down")
+                    continue
+                error = classify_failure(profile, health.detail)
+                self.log_line(f"health check failed: {health.detail}")
+                self._teardown()
+                if session == self._session:
+                    self._emit(self.failed, error.short, error.reason)
+                return
+
+        self._monitor_thread = threading.Thread(target=worker, daemon=True, name="tunnelconnect-health")
+        self._monitor_thread.start()
+
+    def _stop_monitor(self) -> None:
+        self._monitor_stop.set()
+        thread = self._monitor_thread
+        self._monitor_thread = None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.0)
+
+    # -- shutdown -------------------------------------------------------------
+
+    def shutdown(self) -> None:
+        """Blocking teardown for app exit: leave no rules and no interface behind."""
+        self._session += 1
+        if self.is_active():
+            self._teardown()
+        self._privileged.quit()
+        self._set_busy(False)

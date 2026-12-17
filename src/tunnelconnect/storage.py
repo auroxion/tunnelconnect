@@ -1,21 +1,43 @@
-"""Small, permission-restricted JSON store for app settings and profile history."""
+"""Small, permission-restricted JSON store for app settings and profile history.
+
+Saves are merge-aware: ``save_state_merged`` re-reads the on-disk state and
+keeps profiles this process never had (added by a second instance or an
+external editor of state.json), drops profiles that vanished from disk
+(deleted externally), and never resurrects profiles deleted in the UI
+(deletions are recorded as bounded tombstones keyed like
+:func:`profile_key`). A cross-process advisory lock keeps the
+read-merge-write cycle atomic between instances.
+"""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
+import threading
+from collections.abc import Iterable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 from tunnelconnect.profile import ConnectionKind, ConnectionProfile
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
 _APP_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "tunnelconnect"
 _STATE_PATH = _APP_DIR / "state.json"
+_STATE_VERSION = 1
+_MAX_TOMBSTONES = 500
+
+_THREAD_LOCK = threading.Lock()
 
 
-def _profile_key(profile: ConnectionProfile) -> str:
+def profile_key(profile: ConnectionProfile) -> str:
+    """Stable identity used for deduplication, merging, and tombstones."""
     values = (
         profile.kind.value,
         profile.connect_host,
@@ -32,6 +54,10 @@ def _profile_key(profile: ConnectionProfile) -> str:
         profile.sni,
     )
     return "|".join(values)
+
+
+# Backward-compatible alias for older callers of the private name.
+_profile_key = profile_key
 
 
 def deduplicate_profiles(profiles: list[ConnectionProfile]) -> tuple[list[ConnectionProfile], int]:
@@ -62,15 +88,57 @@ def _from_jsonable(data: dict[str, Any]) -> ConnectionProfile:
 
 
 def load_state() -> dict[str, Any]:
+    empty: dict[str, Any] = {"version": _STATE_VERSION, "settings": {}, "profiles": [], "deleted": []}
     try:
-        return json.loads(_STATE_PATH.read_text(encoding="utf-8"))
+        payload = json.loads(_STATE_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
-        return {"settings": {}, "profiles": []}
+        return empty
+    if not isinstance(payload, dict):
+        return empty
+    settings = payload.get("settings")
+    profiles = payload.get("profiles")
+    deleted = payload.get("deleted")
+    return {
+        "version": payload.get("version", 0),
+        "settings": settings if isinstance(settings, dict) else {},
+        "profiles": profiles if isinstance(profiles, list) else [],
+        "deleted": [item for item in deleted if isinstance(item, str)] if isinstance(deleted, list) else [],
+    }
 
 
-def save_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile]) -> None:
-    _APP_DIR.mkdir(parents=True, exist_ok=True)
-    payload = {"settings": settings, "profiles": [_to_jsonable(profile) for profile in profiles]}
+def _profiles_from_state(state: dict[str, Any]) -> list[ConnectionProfile]:
+    profiles: list[ConnectionProfile] = []
+    for item in state.get("profiles", []):
+        try:
+            profiles.append(_from_jsonable(item))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return profiles
+
+
+@contextlib.contextmanager
+def _exclusive_lock():
+    """Serialize read-merge-write cycles across threads and instances."""
+    with _THREAD_LOCK:
+        _APP_DIR.mkdir(parents=True, exist_ok=True)
+        handle = open(_APP_DIR / "state.lock", "w")
+        try:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            handle.close()
+
+
+def _write_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile], deleted: list[str]) -> None:
+    payload = {
+        "version": _STATE_VERSION,
+        "settings": settings,
+        "profiles": [_to_jsonable(profile) for profile in profiles],
+        "deleted": deleted,
+    }
     fd, temporary = tempfile.mkstemp(prefix="state-", suffix=".json", dir=_APP_DIR)
     try:
         os.fchmod(fd, 0o600)
@@ -82,18 +150,91 @@ def save_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile]) -
         Path(temporary).unlink(missing_ok=True)
 
 
+def save_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile]) -> None:
+    """Full-overwrite save (legacy shape; prefer :func:`save_state_merged`)."""
+    with _exclusive_lock():
+        _write_state(settings=settings, profiles=profiles, deleted=[])
+
+
+def save_state_merged(
+    *,
+    settings: dict[str, Any],
+    profiles: list[ConnectionProfile],
+    deleted_keys: Iterable[str] = (),
+    known_keys: set[str] | None = None,
+) -> list[ConnectionProfile]:
+    """Merge ``profiles`` with what is currently on disk and persist the result.
+
+    Merge rules, in order:
+
+    1. In-memory profiles win over same-key disk copies (fresh edits).
+    2. Profiles tombstoned here or on disk are dropped and stay dropped.
+    3. When ``known_keys`` is given, an in-memory profile that used to be on
+       disk but is now missing there was deleted externally (editor/other
+       instance) and is dropped + tombstoned as well.
+    4. Disk-only profiles not covered by a tombstone are additions from
+       elsewhere and are appended.
+
+    Args:
+        settings: Settings to persist as-is (last writer wins).
+        profiles: This process's current profile list.
+        deleted_keys: Keys deleted in this process since the last sync.
+        known_keys: Keys that existed on disk at this process's last
+            load/save (``None`` disables external-deletion detection).
+
+    Returns:
+        The merged list that was persisted; callers should adopt it as their
+        new in-memory list so the UI reflects external changes.
+    """
+    with _exclusive_lock():
+        disk_state = load_state()
+        disk_profiles = _profiles_from_state(disk_state)
+        tombstones = set(disk_state.get("deleted", [])) | set(deleted_keys)
+        disk_keys = {profile_key(profile) for profile in disk_profiles}
+
+        merged: list[ConnectionProfile] = []
+        merged_keys: set[str] = set()
+        for profile in profiles:
+            key = profile_key(profile)
+            if key in tombstones:
+                continue
+            if known_keys is not None and key in known_keys and key not in disk_keys:
+                # Present in memory, was on disk, now gone: deleted externally.
+                tombstones.add(key)
+                continue
+            merged.append(profile)
+            merged_keys.add(key)
+        for profile in disk_profiles:
+            key = profile_key(profile)
+            if key not in merged_keys and key not in tombstones:
+                merged.append(profile)
+                merged_keys.add(key)
+
+        _write_state(
+            settings=settings,
+            profiles=merged,
+            deleted=list(tombstones)[-_MAX_TOMBSTONES:],
+        )
+        return merged
+
+
 def restore_profiles() -> list[ConnectionProfile]:
-    profiles: list[ConnectionProfile] = []
-    for item in load_state().get("profiles", []):
-        try:
-            profiles.append(_from_jsonable(item))
-        except (KeyError, TypeError, ValueError):
-            continue
-    return profiles
+    return _profiles_from_state(load_state())
+
+
+def restore_snapshot() -> tuple[list[ConnectionProfile], dict[str, Any]]:
+    """The saved profiles and the settings saved with them.
+
+    The window needs both on start: the profiles to show, and the setting that
+    says which one was selected last time.
+    """
+    state = load_state()
+    return _profiles_from_state(state), dict(state.get("settings") or {})
 
 
 def clear_state() -> None:
-    _STATE_PATH.unlink(missing_ok=True)
+    with _exclusive_lock():
+        _STATE_PATH.unlink(missing_ok=True)
 
 
 def state_path() -> Path:

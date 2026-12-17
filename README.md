@@ -1,20 +1,22 @@
 # <img src="packaging/icons/dev.tunnelconnect.transparent.svg" width="32" height="32" alt="TunnelConnect icon"> TunnelConnect
 
-TunnelConnect is a Linux desktop client for importing tunnel configuration files and connecting through SSH payloads, local SOCKS/HTTP relays, or a V2Ray-family core. It is built with GTK4 and libadwaita.
+TunnelConnect is a desktop client for importing tunnel configuration files and connecting through SSH payloads, local SOCKS/HTTP relays, or a V2Ray-family core. The window is built with Qt (PySide6) and runs on Linux and Windows; the original GTK4/libadwaita window is still in the tree as `tunnelconnect-gtk`.
 
 The project bundles the local [`tunnelcodec`](src/tunnelcodec) library in the application distribution. 
 
 
 ## Requirements
 
-TunnelConnect currently targets Linux and requires:
+TunnelConnect requires:
 
-- Python 3.9 or newer
-- GTK 4
-- libadwaita 1
-- PyGObject 3.46 or newer
-- Paramiko 3.4 or newer
-- `pycryptodome` and `msgpack` (installed automatically with the Python package)
+- Python 3.10 or newer (msgpack 1.2.3, which clears its advisories, requires 3.10)
+- PySide6 6.5 or newer (installed with the package)
+- Paramiko 5.0 or newer. Paramiko 5 dropped DSA keys, the SHA-1 key exchanges and `ssh-rsa` signatures, so an
+  SSH endpoint that offers only those cannot be reached; the connector says so instead of failing obscurely.
+- `cryptography` 50 or newer. It arrives through Paramiko and is pinned here as well, so a resolver cannot fall
+  back to a build with a known advisory.
+- `pycryptodome` and `msgpack` 1.2.3 or newer (installed automatically with the Python package)
+- GTK 4, libadwaita 1 and PyGObject 3.46 or newer only for the old GTK window (`pip install ".[gtk]"`)
 
 The following are optional, depending on the connection type:
 
@@ -27,13 +29,20 @@ The following are optional, depending on the connection type:
 
 ### From a wheel or source checkout
 
-Install the system GTK dependencies with your distribution's package manager, then install the application in a virtual environment:
+Install into a virtual environment (the GTK dependencies are only needed for the old GTK window):
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install .
 .venv/bin/tunnelconnect
+```
+
+With [uv](https://docs.astral.sh/uv/), `uv.lock` pins the exact set the audit cleared:
+
+```bash
+uv sync          # installs the locked, audited versions
+uv audit         # re-checks them for known advisories
 ```
 
 To enable EHI support:
@@ -75,6 +84,41 @@ privileges, and is currently Linux-only. The application also creates a local
 SOCKS5 endpoint for health checks and diagnostics; desktop proxy settings are
 not used as a substitute for TUN routing.
 
+### What full-device mode does
+
+Connecting installs an nftables kill switch **before** the interface exists, then
+starts `sing-box` and only reports "Connected" once the TUN device and the
+default route through it are both verified.
+
+- **Kill switch.** `table inet tunnelconnect` denies all outbound traffic except
+  loopback, the tunnel device, the connector's own server, DHCP, the system's
+  own resolvers and the private LAN ranges. It is fail-closed: if it cannot be
+  installed, the connection is refused instead of running unprotected.
+- **LAN.** `10/8`, `172.16/12` and `192.168/16` are routed directly, so printers,
+  NAS boxes and the router keep working while connected.
+- **DNS.** Every port-53 packet that reaches the tunnel is answered by
+  `sing-box`, which queries `https://1.1.1.1/dns-query` **through the tunnel**.
+  No query leaves over the physical link.
+- **IPv6.** The tunnel carries IPv4 only; IPv6 that is not tunnelled is dropped
+  rather than allowed to leak, and IPv6 addresses are never handed out.
+- **UDP.** UDP is tunnelled when the connector can carry it (V2Ray-family and
+  relay profiles). SSH profiles carry UDP only when their config supplies a
+  remote UDP helper command; otherwise UDP is rejected so applications fall back
+  to TCP immediately instead of waiting on a dead association.
+
+Disconnecting stops the TUN first, confirms the device is gone, and only then
+removes the kill switch and stops the connector. If the device cannot be
+confirmed gone the rules stay in place on purpose.
+
+If the application is killed with `SIGKILL`, `sing-box` still dies with it, but
+the nftables table can outlive it and block networking until the next start
+(which takes it over). To clear it by hand:
+
+```bash
+sudo nft delete table inet tunnelconnect
+sudo rm -f /run/tunnelconnect/killswitch
+```
+
 ## Usage
 
 Launch the graphical application with:
@@ -87,14 +131,14 @@ Use **Import file** to select a supported configuration, or paste a configuratio
 
 TunnelConnect recognizes these codec formats:
 
-| Format | Typical inputs |
-| --- | --- |
-| HTTP Custom | `.hc` and compatible binary profiles |
-| EHI / HTTP Injector | `.ehi` profiles when EHI support is installed |
-| NPVT | NPV Tunnel profiles such as `.npvt` |
-| SSC | SSC binary or hexadecimal profiles |
-| Dark Tunnel | Dark Tunnel files and supported `darktunnel://` links |
-| Text imports | V2Ray JSON exports and VMess/VLESS/Trojan links |
+| Format              | Typical inputs                                        |
+| ------------------- | ----------------------------------------------------- |
+| HTTP Custom         | `.hc` and compatible binary profiles                  |
+| EHI / HTTP Injector | `.ehi` profiles when EHI support is installed         |
+| NPVT                | NPV Tunnel profiles such as `.npvt`                   |
+| SSC                 | SSC binary or hexadecimal profiles                    |
+| Dark Tunnel         | Dark Tunnel files and supported `darktunnel://` links |
+| Text imports        | V2Ray JSON exports and VMess/VLESS/Trojan links       |
 
 Decoded profiles are normalized into connection profiles. A decoded configuration may contain more than one usable profile; review the selected host, port, protocol, and transport before connecting.
 
@@ -106,6 +150,48 @@ Decoded profiles are normalized into connection profiles. A decoded configuratio
 
 The AppImage bundles `xray`, `v2ray`, and `sing-box`. Source and wheel installs
 must provide the required runtime binaries on `PATH`.
+
+### When a connection fails
+
+The generated core config is checked before the core is started: every routing
+rule must have a matcher, every rule must name an outbound that exists, and the
+core is asked to load the config (`xray run -test`) before the real run. A
+config the core refuses is reported once, with the core's own words, instead of
+being retried four times.
+
+The exact config and the core's output are written to the session directory, and
+the log names the path. On Linux that is
+`$TMPDIR/tunnelconnect/session-<pid>/`; on Windows it is
+`%ProgramData%\TunnelConnect\session-<pid>\`. A failure there leaves
+`xray-config.json`, `xray-config-<time>.json` and `xray-output-<time>.log`.
+
+### DNS while connected
+
+The kill switch denies everything that is not the tunnel, so a resolver left on
+the LAN cannot work: those queries are addressed to a private range, sing-box
+routes private ranges out of the physical link, and the kill switch drops them.
+While the tunnel is up the system resolver therefore points at public resolvers
+(1.1.1.1, 9.9.9.9) that travel through the tunnel, and sing-box answers port 53
+from its own DNS module over DoH through the connector. The core is also told to
+dial its server by address, so it never needs DNS of its own.
+
+The switch is made once, after the route is up and before the tunnel is called
+ready, and it is undone on disconnect and after a crash:
+
+* systemd-resolved: DNS and the default DNS route are set on the tunnel link with
+  `resolvectl`, and `resolvectl revert` hands it back. Nothing on disk is touched.
+* plain `/etc/resolv.conf`: the file (or the symlink to it) is backed up under
+  `/var/lib/tunnelconnect` and restored byte for byte. A crash leaves a state
+  file there, and the next start restores before doing anything else.
+
+If the resolver cannot be moved, the connect fails with that reason instead of
+reporting a tunnel whose names do not resolve.
+
+To check a profile offline, without connecting:
+
+```bash
+python3 scripts/xray_config_check.py "my profile.hc"          # add --write to keep the config
+```
 
 ## Development
 
@@ -119,7 +205,6 @@ python3 -m venv .venv
 Run the available checks:
 
 ```bash
-.venv/bin/python -m pytest
 .venv/bin/ruff check src
 .venv/bin/python -m build --wheel
 ```

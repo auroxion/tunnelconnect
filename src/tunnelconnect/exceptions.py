@@ -15,7 +15,15 @@ class ConnectorError(TunnelConnectError):
     """Raised when a connection attempt fails."""
 
 
-class MissingRuntimeError(ConnectorError):
+class PermanentConnectorError(ConnectorError):
+    """A failure that will happen again on every retry, so retrying is pointless.
+
+    A config the core refuses is the example: the same bytes are handed to the
+    same core, so four attempts only make the user wait four times as long.
+    """
+
+
+class MissingRuntimeError(PermanentConnectorError):
     """Raised when a connector needs an external binary that isn't installed.
 
     Attributes:

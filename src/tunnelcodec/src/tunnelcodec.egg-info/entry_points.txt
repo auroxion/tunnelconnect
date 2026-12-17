@@ -1,2 +1,0 @@
-[console_scripts]
-tunnelcodec = tunnelcodec.cli:main

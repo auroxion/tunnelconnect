@@ -19,37 +19,51 @@ proxy port. If neither binary is on ``PATH``, it raises
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
+import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
 from tunnelconnect.connectors.base import BaseConnector, ConnectorStatus
-from tunnelconnect.exceptions import MissingRuntimeError
+from tunnelconnect.core_config import (
+    outbound_tags,
+    sanitize_rules,
+    validate_config,
+)
+from tunnelconnect.exceptions import ConnectorError, MissingRuntimeError, PermanentConnectorError
+from tunnelconnect import bundled
 from tunnelconnect.profile import ConnectionKind, ConnectionProfile
 
 _STARTUP_GRACE_SECONDS = 1.5
+_PREFLIGHT_TIMEOUT_SECONDS = 30.0
 _PROCESS_STOP_TIMEOUT_SECONDS = 5.0
 
 
-def _find_binary() -> tuple[str, list[str]]:
-    """Return (binary_path, base_args) for whichever V2Ray-family core is installed."""
+def _find_binary() -> tuple[str, list[str], list[str]]:
+    """Return (binary_path, run_args, test_args) for whichever core is installed."""
     xray = shutil.which("xray")
     if xray:
-        return xray, ["run", "-c"]
+        return xray, ["run", "-c"], ["run", "-test", "-c"]
     v2ray = shutil.which("v2ray")
     if v2ray:
-        return v2ray, ["-config"]
+        return v2ray, ["-config"], ["-test", "-config"]
     raise MissingRuntimeError(
         "No V2Ray-family core (xray or v2ray) was found on PATH; VMess/VLESS/Trojan "
         "profiles need one of these installed to actually speak the protocol.",
         binary_names=("xray", "v2ray"),
-        install_hint="Install xray-core (https://github.com/XTLS/Xray-core/releases) and ensure "
-        "the 'xray' binary is on your PATH, then try connecting again.",
+        install_hint=bundled.missing_core_detail(
+            "xray",
+            "Install xray-core (https://github.com/XTLS/Xray-core/releases) and ensure the 'xray' "
+            "binary is on your PATH, then try connecting again.",
+        ),
     )
 
 
@@ -150,10 +164,16 @@ def _build_stream_settings(profile: ConnectionProfile) -> dict[str, Any]:
     if network == "ws":
         ws = dict(stream.get("wsSettings", {}))
         ws.setdefault("path", profile.path or "/")
-        headers = dict(ws.get("headers", {}))
-        if profile.host_header:
-            headers.setdefault("Host", profile.host_header)
-        stream["wsSettings"] = ws | {"headers": headers}
+        if profile.host_header and not ws.get("host"):
+            # xray's new spelling: host lives at the top level of wsSettings,
+            # not inside headers (deprecated there, removal pending).
+            ws["host"] = profile.host_header
+        headers = {k: v for k, v in dict(ws.get("headers", {})).items() if str(k).lower() != "host"}
+        if headers:
+            ws["headers"] = headers
+        else:
+            ws.pop("headers", None)
+        stream["wsSettings"] = ws
     elif network == "grpc":
         grpc = dict(stream.get("grpcSettings", {}))
         grpc.setdefault("serviceName", profile.path or "")
@@ -169,12 +189,123 @@ def _build_stream_settings(profile: ConnectionProfile) -> dict[str, Any]:
     return stream
 
 
-def build_core_config(profile: ConnectionProfile, *, local_port: int) -> dict[str, Any]:
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
+def _migrate_ws_host_headers(config: dict[str, Any]) -> None:
+    """Move ws ``headers.Host`` to wsSettings' top-level ``host`` everywhere.
+
+    xray-core deprecated ``wsSettings.headers.Host`` (its startup logs warn
+    it "will be removed soon") in favor of the top-level ``host`` field,
+    which every xray-core 1.x and v2ray-core >= 4.28 (2020+) release already
+    supports, so a one-way move is safe for both new and old cores. Runs
+    over the fully assembled config so preserved/embedded outbounds are
+    migrated too, and never clobbers an explicit top-level host.
+    """
+    for outbound in config.get("outbounds", []):
+        if not isinstance(outbound, dict):
+            continue
+        stream = outbound.get("streamSettings")
+        if not isinstance(stream, dict):
+            continue
+        ws = stream.get("wsSettings")
+        if not isinstance(ws, dict):
+            continue
+        headers = ws.get("headers")
+        if not isinstance(headers, dict):
+            continue
+        host_value = ""
+        for key in [k for k in headers if str(k).lower() == "host"]:
+            host_value = host_value or str(headers.pop(key))
+        if not host_value:
+            continue
+        if not ws.get("host"):
+            ws["host"] = host_value
+        if headers:
+            ws["headers"] = headers
+        else:
+            ws.pop("headers", None)
+
+
+def _normalize_mux_settings_for_core(config: dict[str, Any]) -> None:
+    """Coerce non-bool ``mux.enabled`` values (Dark Tunnel-style template
+    placeholders like "$MUX_ENABLED") to a safe default; xray-core rejects
+    the config outright otherwise."""
+    for outbound in config.get("outbounds", []):
+        if isinstance(outbound, dict):
+            mux = outbound.get("mux")
+            if isinstance(mux, dict) and not isinstance(mux.get("enabled"), bool):
+                mux["enabled"] = False
+
+
+def _normalize_vless_users_for_core(config: dict[str, Any]) -> None:
+    """Give every VLESS user an explicit ``encryption``.
+
+    xray 26 refuses the whole config with "please add/set encryption:none for
+    every user" when the field is missing, which a profile's own config can
+    easily be. VLESS has no other encryption value in practice.
+    """
+    for outbound in config.get("outbounds", []):
+        if not isinstance(outbound, dict) or outbound.get("protocol") != "vless":
+            continue
+        settings = outbound.get("settings")
+        if not isinstance(settings, dict):
+            continue
+        for server in settings.get("vnext") or []:
+            if not isinstance(server, dict):
+                continue
+            for user in server.get("users") or []:
+                if isinstance(user, dict) and not str(user.get("encryption") or "").strip():
+                    user["encryption"] = "none"
+
+
+def _normalize_tls_settings_for_core(config: dict[str, Any]) -> None:
+    """Make preserved tlsSettings acceptable to current xray-core builds.
+
+    Recent xray releases removed ``allowInsecure`` outright -- its presence
+    now fails config load instead of just skipping verification -- so the
+    key is stripped wherever it appears. When the pinned serverName is a
+    bare IP but the WebSocket transport carries a real Host domain, the
+    domain is used as serverName instead so certificate verification can
+    actually succeed (the official clients dialed with verification
+    disabled, which is no longer an option).
+    """
+    for outbound in config.get("outbounds", []):
+        if not isinstance(outbound, dict):
+            continue
+        stream = outbound.get("streamSettings")
+        if not isinstance(stream, dict):
+            continue
+        tls = stream.get("tlsSettings")
+        if not isinstance(tls, dict):
+            continue
+        tls.pop("allowInsecure", None)
+        server_name = str(tls.get("serverName", ""))
+        if server_name and _is_ip_literal(server_name):
+            host_domain = ""
+            ws = stream.get("wsSettings")
+            if isinstance(ws, dict):
+                host_domain = str(ws.get("host") or "")
+                if not host_domain and isinstance(ws.get("headers"), dict):
+                    host_domain = str(ws["headers"].get("Host", ""))
+            if host_domain and not _is_ip_literal(host_domain):
+                tls["serverName"] = host_domain
+
+
+def build_core_config(profile: ConnectionProfile, *, local_port: int,
+                      notes: list[str] | None = None) -> dict[str, Any]:
     """Build a minimal xray/v2ray-core JSON config for ``profile``.
 
     Exposed as a standalone function so it can be unit-tested without
-    spawning a real subprocess.
+    spawning a real subprocess. ``notes`` collects what had to be changed or
+    dropped, so the connector can put it in the log instead of swallowing it.
     """
+    notes = notes if notes is not None else []
     config = json.loads(json.dumps(profile.core_config)) if profile.core_config else {}
     config.setdefault("log", {"loglevel": "warning"})
     config["inbounds"] = [
@@ -207,13 +338,67 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int) -> dict[st
                 route = {}
                 config["routing"] = route
             route.setdefault("domainStrategy", "AsIs")
-            route["rules"] = [
-                rule for rule in route.get("rules", []) if isinstance(rule, dict) and rule.get("outboundTag") != selected_tag
-            ] if isinstance(route.get("rules"), list) else []
-            route["domainStrategy"] = route.get("domainStrategy", "AsIs")
             config["outbounds"][0]["tag"] = selected_tag
-            route["rules"] = [{"type": "field", "outboundTag": selected_tag}, *route["rules"]]
+            # The selected outbound is first in the list, and the core's default
+            # route is the first outbound, so everything the profile's own rules
+            # do not match already goes through the tunnel. An extra catch-all
+            # rule was emitted here before, with an outboundTag and no matcher,
+            # which made the core reject the whole config. Rules inherited from
+            # the profile are kept only when they can actually be loaded.
+            inherited = route.get("rules")
+            kept, dropped = sanitize_rules(
+                [rule for rule in inherited if not (isinstance(rule, dict) and rule.get("outboundTag") == selected_tag)]
+                if isinstance(inherited, list)
+                else [],
+                tags=outbound_tags(config),
+            )
+            notes.extend(dropped)
+            if kept:
+                route["rules"] = kept
+            else:
+                route.pop("rules", None)
             config["routing"] = route
+        elif selected_index is None and profile.outbound:
+            notes.append("the profile's own outbound list does not contain its selected outbound; "
+                         "using the profile's routing unchanged")
+    _migrate_ws_host_headers(config)
+    _normalize_mux_settings_for_core(config)
+    _normalize_tls_settings_for_core(config)
+    _normalize_vless_users_for_core(config)
+    return config
+
+
+def pin_server_address(config: dict[str, Any], host: str, address: str) -> list[str]:
+    """Dial the tunnel server by address, so the core never resolves it itself.
+
+    Once DNS goes through the tunnel, a core that resolves its own server
+    address would ask the tunnel to resolve the host it needs in order to reach
+    the tunnel. Pinning the address breaks that loop; the TLS server name and the
+    WebSocket Host header still carry the real hostname.
+    """
+    notes: list[str] = []
+    if not host or not address:
+        return notes
+    lowered = host.strip().lower()
+    for outbound in config.get("outbounds") or []:
+        settings = outbound.get("settings") if isinstance(outbound, dict) else None
+        if not isinstance(settings, dict):
+            continue
+        for key in ("vnext", "servers"):
+            for server in settings.get(key) or []:
+                if isinstance(server, dict) and str(server.get("address", "")).strip().lower() == lowered:
+                    server["address"] = address
+                    notes.append(f"dialling {host} by its resolved address, so the core needs no DNS of its own")
+    return notes
+
+
+def prepare_core_config(profile: ConnectionProfile, *, local_port: int,
+                        notes: list[str] | None = None) -> dict[str, Any]:
+    """Build the config and refuse to hand the core one it cannot load."""
+    config = build_core_config(profile, local_port=local_port, notes=notes)
+    problems = validate_config(config)
+    if problems:
+        raise PermanentConnectorError("the generated config would be rejected: " + "; ".join(problems))
     return config
 
 
@@ -224,20 +409,105 @@ class V2RayCoreConnector(BaseConnector):
         super().__init__(*args, **kwargs)
         self._process: subprocess.Popen[str] | None = None
         self._config_path: Path | None = None
+        self._output: deque[str] = deque(maxlen=400)
+
+    # -- config and diagnostics ---------------------------------------------
+
+    def _config_target(self) -> Path:
+        """Where the generated config goes: the session directory when there is one."""
+        if self.artifact_dir is not None:
+            self.artifact_dir.mkdir(parents=True, exist_ok=True)
+            return self.artifact_dir / "xray-config.json"
+        fd, path_str = tempfile.mkstemp(prefix="tunnelconnect-", suffix=".json")
+        os.close(fd)
+        return Path(path_str)
+
+    def _write_config(self, config: dict[str, Any]) -> Path:
+        path = self._config_target()
+        path.write_text(json.dumps(config, indent=2), encoding="utf-8")
+        self._config_path = path
+        return path
+
+    def _write_diagnostics(self, *, reason: str, output: str) -> list[Path]:
+        """Put the exact config and the core's output next to the log."""
+        directory = self.artifact_dir or Path(tempfile.gettempdir())
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return []
+        stamp = time.strftime("%H%M%S")
+        written: list[Path] = []
+        config_path = directory / f"xray-config-{stamp}.json"
+        output_path = directory / f"xray-output-{stamp}.log"
+        try:
+            if self._config_path is not None and self._config_path.exists():
+                shutil.copyfile(self._config_path, config_path)
+                written.append(config_path)
+            output_path.write_text(f"{reason}\n\n{output}", encoding="utf-8")
+            written.append(output_path)
+        except OSError as exc:
+            self.log(f"could not write diagnostics: {exc}")
+            return written
+        for path in written:
+            self.log(f"wrote {path}")
+        return written
+
+    @staticmethod
+    def _first_reason(output: str) -> str:
+        """The line of core output that explains the failure, if there is one."""
+        interesting = ("Failed to start", "failed to", "error", "Error", "invalid", "unknown")
+        for line in output.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if any(token in stripped for token in interesting):
+                return stripped
+        lines = [line.strip() for line in output.splitlines() if line.strip()]
+        return lines[-1] if lines else ""
+
+    def _preflight(self, binary: str, test_args: list[str], config_path: Path) -> None:
+        """Ask the core to load the config before anything is started."""
+        name = os.path.basename(binary)
+        try:
+            result = subprocess.run(
+                [binary, *test_args, str(config_path)],
+                capture_output=True, text=True, timeout=_PREFLIGHT_TIMEOUT_SECONDS, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.log(f"could not run {name} to check the config ({exc}); starting it anyway")
+            return
+        output = f"{result.stdout or ''}{result.stderr or ''}".strip()
+        if result.returncode == 0:
+            return
+        reason = self._first_reason(output)
+        paths = self._write_diagnostics(
+            reason=f"{name} refused the generated config (exit {result.returncode})", output=output,
+        )
+        where = f"; config and output saved to {paths[0].parent}" if paths else ""
+        raise PermanentConnectorError(
+            f"{name} refused the generated config: {reason or f'exit {result.returncode}'}{where}"
+        )
+
+    # -- lifecycle -----------------------------------------------------------
 
     def _connect_and_serve(self, stop_event: threading.Event) -> None:
-        binary, base_args = _find_binary()
+        binary, base_args, test_args = _find_binary()
+        name = os.path.basename(binary)
 
         listen_port = self.local_port or self._pick_free_port()
-        config = build_core_config(self.profile, local_port=listen_port)
+        notes: list[str] = []
+        config = prepare_core_config(self.profile, local_port=listen_port, notes=notes)
+        address = self._resolved_server_address()
+        if address:
+            notes.extend(pin_server_address(config, self.profile.connect_host, address))
+        for note in notes:
+            self.log(note)
 
-        fd, path_str = tempfile.mkstemp(prefix="tunnelconnect-", suffix=".json")
-        config_path = Path(path_str)
-        self._config_path = config_path
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(config, fh)
+        config_path = self._write_config(config)
+        self.log(f"starting {name} with generated config {config_path}")
+        self._preflight(binary, test_args, config_path)
 
-        self.log(f"starting {os.path.basename(binary)} with generated config ...")
+        self._output.clear()
         process = subprocess.Popen(
             [binary, *base_args, str(config_path)],
             stdout=subprocess.PIPE,
@@ -252,20 +522,48 @@ class V2RayCoreConnector(BaseConnector):
 
         stop_event.wait(_STARTUP_GRACE_SECONDS)
         if process.poll() is not None:
-            raise RuntimeError(f"{os.path.basename(binary)} exited immediately with code {process.returncode}")
+            raise ConnectorError(
+                self._exited_message(name, process.returncode, phase="immediately")
+            )
 
         self._set_status(ConnectorStatus.CONNECTED, f"127.0.0.1:{listen_port}")
 
         while not stop_event.is_set():
             if process.poll() is not None:
-                raise RuntimeError(f"{os.path.basename(binary)} exited unexpectedly with code {process.returncode}")
+                raise ConnectorError(
+                    self._exited_message(name, process.returncode, phase="unexpectedly")
+                )
             stop_event.wait(1.0)
+
+    def _exited_message(self, name: str, code: int | None, *, phase: str) -> str:
+        tail = "\n".join(list(self._output)[-40:])
+        reason = self._first_reason(tail)
+        paths = self._write_diagnostics(reason=f"{name} exited {phase} with code {code}", output=tail)
+        where = f"; config and output saved to {paths[0].parent}" if paths else ""
+        detail = f": {reason}" if reason else ""
+        return f"{name} exited {phase} with code {code}{detail}{where}"
 
     def _pump_process_output(self, process: subprocess.Popen[str]) -> None:
         if process.stdout is None:
             return
         for line in process.stdout:
-            self.log(line.rstrip())
+            text = line.rstrip()
+            self._output.append(text)
+            self.log(text)
+
+    def _resolved_server_address(self) -> str:
+        """The server's IPv4 address, resolved once before the tunnel owns DNS."""
+        host = (self.profile.connect_host or "").strip()
+        if not host:
+            return ""
+        try:
+            infos = socket.getaddrinfo(host, self.profile.connect_port or 443, type=socket.SOCK_STREAM)
+        except OSError:
+            return ""
+        for family, _type, _proto, _canonical, sockaddr in infos:
+            if family == socket.AF_INET:
+                return str(sockaddr[0])
+        return ""
 
     @staticmethod
     def _pick_free_port() -> int:
@@ -282,5 +580,5 @@ class V2RayCoreConnector(BaseConnector):
                 self._process.wait(timeout=_PROCESS_STOP_TIMEOUT_SECONDS)
             except subprocess.TimeoutExpired:
                 self._process.kill()
-        if self._config_path is not None:
+        if self._config_path is not None and self.artifact_dir is None:
             self._config_path.unlink(missing_ok=True)

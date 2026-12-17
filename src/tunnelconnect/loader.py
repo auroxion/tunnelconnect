@@ -16,9 +16,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-import tunnelcodec
 from tunnelcodec.exceptions import TunnelCodecError
 
+import tunnelcodec
 from tunnelconnect.exceptions import ProfileError
 from tunnelconnect.profile import ConnectionProfile, build_profiles, build_profiles_from_text
 

@@ -30,7 +30,7 @@ class TrayController:
             # case the app still provides background support through its
             # application lifecycle and this adapter remains disabled.
             gi.require_version("Gtk", "3.0")
-            from gi.repository import AyatanaAppIndicator3, Gtk  # type: ignore
+            from gi.repository import AyatanaAppIndicator3, Gtk
         except (ImportError, ValueError, AttributeError):
             return
 
@@ -57,7 +57,7 @@ class TrayController:
     def dispose(self) -> None:
         if self._indicator is not None:
             try:
-                from gi.repository import AyatanaAppIndicator3  # type: ignore
+                from gi.repository import AyatanaAppIndicator3
 
                 self._indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.PASSIVE)
             except (ImportError, AttributeError, TypeError):
