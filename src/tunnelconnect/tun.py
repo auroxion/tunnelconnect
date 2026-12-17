@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -42,6 +43,12 @@ _DIRECT_CIDRS = (
 # helper, so a UDP-based resolver would break every SSH profile.
 _DNS_SERVER_HOST = "1.1.1.1"
 _DNS_SERVER_DOH = "https://1.1.1.1/dns-query"
+
+#: The address the route check asks about, so "which interface would this go
+#: out of" is the same question on both platforms.
+_ROUTE_PROBE_ADDRESS = "1.1.1.1"
+#: PowerShell is a cold start, not a syscall: give it room before giving up.
+_WINDOWS_ROUTE_TIMEOUT_SECONDS = 20.0
 
 _STARTUP_TIMEOUT_SECONDS = 10.0
 _INTERFACE_GONE_TIMEOUT_SECONDS = 5.0
@@ -223,8 +230,31 @@ def _run_ip(*args: str) -> tuple[int, str]:
 
 
 def interface_present(interface: str = TUN_INTERFACE) -> bool:
-    """True when the kernel currently has the TUN device."""
+    """True when the operating system currently has the tunnel interface.
+
+    Linux answers from ``/sys``. Windows has no such tree, and asking there used
+    to return False for a working tunnel, which the health probe then reported
+    as "tunnel_down": a connect that worked and was torn down as broken.
+    """
+    if sys.platform == "win32":
+        return windows_interface_present(interface)
     return Path(f"/sys/class/net/{interface}").exists()
+
+
+def windows_interface_present(name: str = TUN_INTERFACE) -> bool:
+    """Ask netsh, which is present on every Windows install.
+
+    The name has to appear in the table and netsh has to exit 0: an adapter that
+    netsh does not know about is not there, whatever a stale route says.
+    """
+    try:
+        result = subprocess.run(
+            ["netsh", "interface", "show", "interface", f"name={name}"],
+            capture_output=True, text=True, timeout=_IP_COMMAND_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and name.lower() in (result.stdout or "").lower()
 
 
 def _route_table_for_interface(interface: str = TUN_INTERFACE) -> str | None:
@@ -248,7 +278,9 @@ def _route_table_for_interface(interface: str = TUN_INTERFACE) -> str | None:
 
 
 def route_present(interface: str = TUN_INTERFACE) -> tuple[bool, str]:
-    """Verify that the default route really goes through the tunnel device."""
+    """Verify that traffic really goes through the tunnel interface."""
+    if sys.platform == "win32":
+        return _windows_route_present(interface)
     table = _route_table_for_interface(interface)
     if table is None:
         return False, f"no default route through {interface}"
@@ -260,6 +292,51 @@ def route_present(interface: str = TUN_INTERFACE) -> tuple[bool, str]:
     if f"lookup {table}" not in output:
         return False, f"route table {table} is not selected by any ip rule"
     return True, f"default route via {interface} (table {table}, selected by an ip rule)"
+
+
+def _windows_route_present(interface: str) -> tuple[bool, str]:
+    """Ask Windows which adapter it would send the probe address out of.
+
+    Deliberately not "is there a 0.0.0.0/0 route on the adapter": a tunnel that
+    routes with the split-default trick (0.0.0.0/1 plus 128.0.0.0/1) has no
+    such entry and would read as unrouted while working perfectly. The best
+    route for one address is the same question the health probe then asks by
+    connecting to it.
+    """
+    alias, detail = _windows_best_route_alias(_ROUTE_PROBE_ADDRESS)
+    if alias is None:
+        # Not knowing is not the same as knowing it is wrong. The traffic probe
+        # that follows still has to pass, so a machine where this cannot be
+        # asked is not refused a connect over it.
+        return True, (
+            f"which adapter Windows would use for {_ROUTE_PROBE_ADDRESS} could not be read "
+            f"({detail}); the traffic probe decides"
+        )
+    if alias.strip().lower() == interface.strip().lower():
+        return True, f"traffic to {_ROUTE_PROBE_ADDRESS} goes out {interface}"
+    return False, f"traffic to {_ROUTE_PROBE_ADDRESS} goes out {alias}, not {interface}"
+
+
+def _windows_best_route_alias(destination: str) -> tuple[str | None, str]:
+    """The adapter Windows would use for one address, or None when it cannot say."""
+    command = [
+        "powershell", "-NoProfile", "-NonInteractive", "-Command",
+        f"(Find-NetRoute -RemoteIPAddress {destination} | Select-Object -First 1).InterfaceAlias",
+    ]
+    try:
+        result = subprocess.run(
+            command, capture_output=True, text=True,
+            timeout=_WINDOWS_ROUTE_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"PowerShell could not be asked: {exc}"
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
+        return None, detail.splitlines()[0][:200] if detail else f"exit {result.returncode}"
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    if not lines:
+        return None, "Windows named no adapter for that address"
+    return lines[0], "asked Windows for the best route"
 
 
 def wait_interface_gone(interface: str = TUN_INTERFACE, timeout: float = _INTERFACE_GONE_TIMEOUT_SECONDS) -> bool:
@@ -276,6 +353,14 @@ def remove_stale_interface(interface: str = TUN_INTERFACE) -> tuple[bool, str]:
     """Delete a TUN device left behind by a crash. Returns (removed, detail)."""
     if not interface_present(interface):
         return False, ""
+    if sys.platform == "win32":
+        # There is no `ip link delete` here, and the adapter belongs to the core
+        # that created it: killing sing-box removes it. Say so instead of
+        # running a command that does not exist.
+        return False, (
+            f"the {interface} adapter is still present; on Windows it goes away with the core that "
+            "owns it, so restart TunnelConnect if it stays"
+        )
     code, output = _run_ip("link", "delete", interface)
     if code != 0:
         return False, f"could not remove the leftover {interface} device: {output.strip()}"
@@ -293,14 +378,21 @@ except OSError:  # pragma: no cover
     _LIBC = None
 
 
-def _child_preexec(expected_parent: int) -> Callable[[], None]:
+def _child_preexec(expected_parent: int) -> Callable[[], None] | None:
     """Build the pre-exec hook that ties the child's life to this process.
 
     ``PR_SET_PDEATHSIG`` is delivered when the *thread* that forked the child
     exits, so the child is forked from :class:`_ChildSpawner`'s long-lived
     thread. The ``getppid`` check closes the window where this process dies
     between ``fork`` and ``prctl``.
+
+    None off POSIX: Windows has neither ``prctl`` nor ``fork``, and
+    ``subprocess`` refuses a ``preexec_fn`` there outright. A caller that gets
+    None has to make the child die with this process another way, which the
+    Windows path does with a job object.
     """
+    if os.name != "posix":
+        return None
 
     def _preexec() -> None:
         if _LIBC is not None:
@@ -331,7 +423,10 @@ class _ChildSpawner:
         if not done.wait(timeout=30.0):
             raise TunError("timed out while starting sing-box")
         error = outcome.get("error")
-        if isinstance(error, OSError):
+        if error is not None:
+            # Any failure to spawn is reported with its own words: a platform
+            # that refuses something (Windows refuses preexec_fn outright) has
+            # to say so instead of looking like a core that would not start.
             raise TunError(f"could not start sing-box: {error}")
         process = outcome.get("process")
         if not isinstance(process, subprocess.Popen):
@@ -350,7 +445,10 @@ class _ChildSpawner:
                     bufsize=1,
                     preexec_fn=_child_preexec(expected_parent),
                 )
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
+                # ValueError is what Windows raises for a preexec_fn, so a
+                # platform mismatch surfaces as a start failure rather than a
+                # dead spawner thread and a 30 s timeout.
                 outcome["error"] = exc
             finally:
                 done.set()

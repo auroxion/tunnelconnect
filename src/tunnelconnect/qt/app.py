@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import signal
 import sys
 
 from pathlib import Path
@@ -13,7 +12,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from tunnelconnect import __version__, bundled
+from tunnelconnect import __version__, bundled, lifetime
 from tunnelconnect.qt.icons import (  # noqa: F401 - re-exported for callers and tests
     TRAY_SIZES,
     TRAY_STATE_COLOURS,
@@ -252,14 +251,12 @@ def run(argv: list[str] | None = None) -> int:
     window.show()
     install_tray(app, window, controller, bring_to_front)
 
-    # A terminal Ctrl+C, a service stop or a closed terminal must tear the tunnel
-    # down, not orphan it. The helper watches this process as well, so even a
-    # signal that kills the window outright takes the tunnel with it.
-    for signum in (signal.SIGINT, signal.SIGTERM, getattr(signal, "SIGHUP", None)):
-        try:
-            signal.signal(signum, lambda *_args: app.quit())
-        except (ValueError, OSError):  # pragma: no cover - non-main thread
-            pass
+    # A terminal Ctrl+C, a service stop, a closed terminal or a Windows console
+    # break must tear the tunnel down, not orphan it. The helper watches this
+    # process as well, so even a signal that kills the window outright takes the
+    # tunnel with it. Which signals exist differs by platform, so they are
+    # resolved by name in one place instead of being listed here.
+    lifetime.install_handlers(lambda _name: app.quit())
     heartbeat = QTimer()
     heartbeat.start(200)
     heartbeat.timeout.connect(lambda: None)  # let Python signal handlers run

@@ -70,18 +70,6 @@ class _Abandoned(RuntimeError):
     """Startup was told to stop part-way through; the caller tears down."""
 
 
-def _windows_interface_present(name: str) -> bool:
-    """Windows has no /sys/class/net; ask netsh, which is present everywhere."""
-    try:
-        result = subprocess.run(
-            ["netsh", "interface", "show", "interface", f"name={name}"],
-            capture_output=True, text=True, timeout=10, check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 0 and name.lower() in (result.stdout or "").lower()
-
-
 class _Status:
     """Append-only status channel back to the window."""
 
@@ -253,7 +241,7 @@ class _WindowsTun:
             if self._process.poll() is not None:
                 tail = (self._process.stdout.read() or "")[-400:] if self._process.stdout else ""
                 raise TunError(f"sing-box exited during startup (code {self._process.returncode}): {tail}")
-            if _windows_interface_present(self.interface):
+            if interface_present(self.interface):
                 self.status.log(f"windows adapter {self.interface} is up; no kill switch on Windows yet, "
                                 "so a dropped tunnel can fall back to the physical link")
                 return
@@ -274,7 +262,7 @@ class _WindowsTun:
             self._config_path = None
 
     def interface_gone(self) -> tuple[bool, str]:
-        if _windows_interface_present(self.interface):
+        if interface_present(self.interface):
             return False, f"{self.interface} is still present"
         return True, f"{self.interface} is gone"
 
@@ -376,8 +364,7 @@ class _Helper:
         if lifetime.set_parent_death_signal():
             self.status.log("a parent-death signal is armed on the helper")
         self._reclaim()
-        self._handlers = lifetime.install_stop_handlers(
-            self._closing, on_signal=self._on_signal, signals=_catchable_signals())
+        self._handlers = lifetime.install_stop_handlers(self._closing, on_signal=self._on_signal)
         self._start_janitor()
         self._start_watchdog()
         try:
@@ -608,14 +595,6 @@ class _Helper:
         self._running = False
         self._torn_down = True
         self.status.emit("stopped", detail=detail or "nothing was running")
-
-
-def _catchable_signals() -> tuple[int, ...]:
-    import signal
-
-    return tuple(
-        getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, name)
-    )
 
 
 def main(argv: list[str] | None = None) -> int:

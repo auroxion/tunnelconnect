@@ -141,7 +141,12 @@ def _write_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile],
     }
     fd, temporary = tempfile.mkstemp(prefix="state-", suffix=".json", dir=_APP_DIR)
     try:
-        os.fchmod(fd, 0o600)
+        if hasattr(os, "fchmod"):
+            # Unix: the state file carries profile credentials, so it is 0600
+            # from the moment it exists rather than after a rename. Windows has
+            # no fchmod at all, and an unguarded call here raised on every save,
+            # which lost the whole profile list on every launch there.
+            os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)
             handle.write("\n")

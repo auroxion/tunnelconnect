@@ -42,6 +42,15 @@ from typing import Callable
 
 _PR_SET_PDEATHSIG = 1
 _POLL_SECONDS = 0.25
+
+#: Signals that mean "whoever is running this wants it to stop", by name.
+#:
+#: Names, not numbers, because not every interpreter has every one of them:
+#: Windows has no SIGHUP and POSIX has no SIGBREAK, and reading a missing name
+#: with a ``getattr(..., None)`` default puts a None where a signal number has to
+#: be. That exact mistake crashed the Windows build at launch, before the first
+#: window existed.
+QUIT_SIGNALS: tuple[str, ...] = ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK", "SIGQUIT")
 _STILL_ACTIVE = 259
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _SYNCHRONIZE = 0x00100000
@@ -173,11 +182,57 @@ def _windows_alive(pid: int) -> bool:  # pragma: no cover - needs Windows
 # -- signals ----------------------------------------------------------------
 
 
+def available_signals(names: tuple[str, ...] = QUIT_SIGNALS) -> tuple[int, ...]:
+    """The signals this interpreter actually has, in the order given.
+
+    Everything is looked up by name and kept only when it resolves to a real
+    signal number, so a caller can never end up handing ``None`` to
+    :func:`signal.signal`. Windows and POSIX differ in both directions: no
+    SIGHUP and no SIGQUIT on Windows, no SIGBREAK anywhere else.
+    """
+    found: list[int] = []
+    for name in names:
+        value = getattr(signal, name, None)
+        if isinstance(value, int) and value not in found:
+            found.append(value)
+    return tuple(found)
+
+
+def install_handlers(
+    handler: Callable[[str], None],
+    names: tuple[str, ...] = QUIT_SIGNALS,
+) -> list[tuple[int, object]]:
+    """Install ``handler(signal name)`` for every signal this platform has.
+
+    Returns what was replaced, so a caller can put it back. A signal the
+    interpreter will not let us catch (not the main thread, an uncatchable
+    number, a name the platform does not have) is skipped instead of raising:
+    the handler is a safety net, not a precondition for the app starting.
+    """
+    previous: list[tuple[int, object]] = []
+    for name in names:
+        signum = getattr(signal, name, None)
+        if not isinstance(signum, int):
+            continue
+
+        def one(_signum, _frame, _name: str = name) -> None:
+            handler(_name)
+
+        try:
+            previous.append((signum, signal.signal(signum, one)))
+        except (ValueError, OSError, TypeError, RuntimeError):
+            # ValueError: not the main thread. OSError: not catchable here.
+            # TypeError/RuntimeError: a platform that refuses this number; the
+            # old code let that escape and killed the app before its window.
+            continue
+    return previous
+
+
 def install_stop_handlers(
     stop: threading.Event,
     *,
     on_signal: Callable[[str], None] | None = None,
-    signals: tuple[int, ...] = (),
+    names: tuple[str, ...] = QUIT_SIGNALS,
 ) -> list[tuple[int, object]]:
     """Turn the catchable signals into "stop", and hand back what was replaced.
 
@@ -185,29 +240,13 @@ def install_stop_handlers(
     the order the helper already uses, so a signal that arrives in the middle of
     a step cannot tear anything down underneath it.
     """
-    wanted = signals or tuple(
-        getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT") if hasattr(signal, name)
-    )
-    previous: list[tuple[int, object]] = []
 
-    def make_handler(name: str):
-        def handler(_signum, _frame) -> None:
-            if on_signal is not None:
-                on_signal(name)
-            stop.set()
+    def handler(name: str) -> None:
+        if on_signal is not None:
+            on_signal(name)
+        stop.set()
 
-        return handler
-
-    for signum in wanted:
-        try:
-            name = signal.Signals(signum).name
-        except ValueError:  # pragma: no cover - a signal Python does not name
-            name = str(signum)
-        try:
-            previous.append((signum, signal.signal(signum, make_handler(name))))
-        except (ValueError, OSError):  # not the main thread, or not catchable here
-            continue
-    return previous
+    return install_handlers(handler, names)
 
 
 def restore_handlers(previous: list[tuple[int, object]]) -> None:
