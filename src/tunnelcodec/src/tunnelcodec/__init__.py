@@ -34,6 +34,7 @@ from tunnelcodec.formats import BY_ID, EXTENSION_MAP, REGISTRY, DecodedConfig, F
 __version__ = "1.1.0"
 
 __all__ = [
+    "EXTENSION_MAP",
     "DecodedConfig",
     "DecodingError",
     "FormatDecoder",
@@ -52,6 +53,37 @@ _log = logging.getLogger("tunnelcodec")
 def supported_formats() -> tuple[FormatDecoder, ...]:
     """Return the decoders for every currently supported config format."""
     return REGISTRY
+
+
+def _claimants_by_extension(filename: str | None) -> list[FormatDecoder]:
+    """Decoders whose declared extensions match ``filename``'s suffix."""
+    if not filename:
+        return []
+    suffix = Path(filename).suffix.lower()
+    return [fmt for fmt in REGISTRY if suffix in fmt.extensions]
+
+
+def _claimants_by_sniff(data: bytes) -> list[FormatDecoder]:
+    """Decoders whose ``sniff()`` says this data is theirs."""
+    claimed = []
+    for fmt in REGISTRY:
+        try:
+            if fmt.sniff(data):
+                claimed.append(fmt)
+        except Exception:
+            _log.debug("sniff() raised for format %r; ignoring", fmt.format_id, exc_info=True)
+    return claimed
+
+
+def _try_formats(formats: list[FormatDecoder], data: bytes) -> tuple[DecodedConfig | None, list[Exception]]:
+    """Decode with the first of ``formats`` that accepts the data."""
+    errors: list[Exception] = []
+    for fmt in formats:
+        try:
+            return fmt.decode(data), errors
+        except (DecodingError, MissingDependencyError) as exc:
+            errors.append(exc)
+    return None, errors
 
 
 def detect_format(data: bytes, *, filename: str | None = None) -> FormatDecoder:
@@ -74,18 +106,13 @@ def detect_format(data: bytes, *, filename: str | None = None) -> FormatDecoder:
     Raises:
         UnsupportedFormatError: No format could be identified.
     """
-    if filename:
-        suffix = Path(filename).suffix.lower()
-        fmt = EXTENSION_MAP.get(suffix)
-        if fmt is not None:
-            return fmt
+    named = _claimants_by_extension(filename)
+    if named:
+        return named[0]
 
-    for fmt in REGISTRY:
-        try:
-            if fmt.sniff(data):
-                return fmt
-        except Exception:
-            _log.debug("sniff() raised for format %r; ignoring", fmt.format_id, exc_info=True)
+    sniffed = _claimants_by_sniff(data)
+    if sniffed:
+        return sniffed[0]
 
     raise UnsupportedFormatError(
         "Could not identify the config format from its filename or content.",
@@ -102,6 +129,15 @@ def decode(
 ) -> DecodedConfig:
     """Decode raw tunnel-config bytes into a :class:`DecodedConfig`.
 
+    A file is read as the format it names: its extension, or a ``sniff()`` that
+    only that format can satisfy. If that format cannot read it, its own error
+    is what comes back, and no other decoder is asked - a corrupt ``.hat`` must
+    not be reported as a Dark Tunnel file because some unrelated decoder would
+    have accepted the bytes.
+
+    Trying every decoder in turn is the last resort, for input that names no
+    format at all.
+
     Args:
         data: Raw file bytes (or, for text-based share strings such as
             Dark Tunnel's ``darktunnel://...``, the UTF-8 encoded string).
@@ -109,22 +145,16 @@ def decode(
             detection. Ignored if ``format_id`` is given.
         format_id: Force a specific format (see :func:`supported_formats`
             for valid IDs), skipping detection entirely.
-        try_all_on_failure: If the detected format fails to decode (or no
-            format could be detected at all), fall back to trying every
-            other registered decoder in turn and return the first success.
-            This makes the function robust to missing/incorrect extensions,
-            at the cost of extra work on failure. Set to False for strict
-            single-format behavior.
+        try_all_on_failure: When nothing identifies the input, try every
+            registered decoder in turn. Set to False to fail immediately.
 
     Returns:
         The decoded configuration.
 
     Raises:
         UnsupportedFormatError: No decoder could handle the input.
-        DecodingError: A format was identified but decoding failed, and
-            ``try_all_on_failure`` (or a forced ``format_id``) left no
-            further options.
-        MissingDependencyError: The matching format requires an optional
+        DecodingError: The format the input names could not read it.
+        MissingDependencyError: The matching format needs an optional
             dependency that is not installed.
     """
     if not data:
@@ -137,42 +167,43 @@ def decode(
             raise UnsupportedFormatError(f"Unknown format_id {format_id!r}. Valid options: {valid}")
         return fmt.decode(data)
 
-    tried: set[str] = set()
-    last_error: Exception | None = None
-    # The failure of the format the file says it is, kept apart: when a .tls
-    # will not open, the reason a .tls will not open is the useful one, not
-    # whatever the last decoder tried happened to complain about.
-    claimed_error: Exception | None = None
+    named = _claimants_by_extension(filename)
+    decoded, errors = _try_formats(named, data)
+    if decoded is not None:
+        return decoded
 
-    try:
-        fmt = detect_format(data, filename=filename)
-        tried.add(fmt.format_id)
-        return fmt.decode(data)
-    except UnsupportedFormatError as exc:
-        last_error = exc
-    except (DecodingError, MissingDependencyError) as exc:
-        last_error = claimed_error = exc
-        if not try_all_on_failure:
-            raise
+    # An exact sniff outranks a filename: a file saved under a generic suffix is
+    # still whatever its bytes prove it to be. Only formats that were not
+    # already asked are tried here.
+    sniffed = [fmt for fmt in _claimants_by_sniff(data) if fmt not in named]
+    decoded, sniff_errors = _try_formats(sniffed, data)
+    if decoded is not None:
+        return decoded
+    errors.extend(sniff_errors)
+
+    if errors:
+        # A format identified this file and could not read it. Say so, with its
+        # own words, rather than whatever the last decoder happened to hit.
+        missing = [exc for exc in errors if isinstance(exc, MissingDependencyError)]
+        raise missing[0] if missing else errors[0]
 
     if not try_all_on_failure:
-        assert last_error is not None
-        raise last_error
+        raise UnsupportedFormatError(
+            "Could not identify the config format from its filename or content.",
+            filename=filename,
+        )
 
-    for fmt in REGISTRY:
-        if fmt.format_id in tried:
-            continue
+    last_error: Exception | None = None
+    for candidate in REGISTRY:
         try:
-            return fmt.decode(data)
+            return candidate.decode(data)
         except MissingDependencyError as exc:
             last_error = exc
         except DecodingError as exc:
             last_error = exc
             continue
 
-    if claimed_error is not None:
-        raise claimed_error
-    if isinstance(last_error, (DecodingError, MissingDependencyError)):
+    if last_error is not None:
         raise last_error
     raise UnsupportedFormatError(
         "No registered decoder could parse this file, even after trying every supported format.",
