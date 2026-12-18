@@ -4,7 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tunnelconnect"
-version = "1.0.0"
+# The version lives in src/tunnelconnect/__init__.py and nowhere else, so a
+# release bump is one line. The installer, the AppImage name and the About
+# dialog all read it from there.
+dynamic = ["version"]
 description = "Minimal Qt desktop VPN connector that decrypts HTTP Custom / EHI / NPVT / SSC / Dark Tunnel configs with tunnelcodec and connects using them."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -64,6 +67,9 @@ tunnelconnect-gtk = "tunnelconnect.app:run"
 # PyInstaller freezes the interpreter, Qt and the Python packages into the
 # artefact; the core binaries come from packaging/cores.json.
 build = ["pyinstaller>=6.11,<7"]
+
+[tool.setuptools.dynamic]
+version = {attr = "tunnelconnect.__version__"}
 
 [tool.setuptools]
 package-dir = {"" = "src", "tunnelcodec" = "src/tunnelcodec/src/tunnelcodec"}

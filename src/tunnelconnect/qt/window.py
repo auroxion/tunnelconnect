@@ -522,7 +522,7 @@ class MainWindow(QWidget):
         self._message("Details", "\n".join(lines))
 
     def _show_legal(self) -> None:
-        self._message("Legal", "TunnelConnect 1.0.0\nApache-2.0 licence.\n\n"
+        self._message("Legal", f"TunnelConnect {app_version}\nApache-2.0 licence.\n\n"
                                "tunnelcodec is bundled and licensed GPL-3.0-or-later.")
 
     def _message(self, title: str, body: str) -> None:

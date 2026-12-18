@@ -68,7 +68,8 @@ if ($LASTEXITCODE -ne 0) { Fail "the build is missing something it must carry (s
 .\dist\TunnelConnect\TunnelConnect.exe --smoke
 if ($LASTEXITCODE -ne 0) { Fail "the built app could not build its window (see the lines above)." "Delete dist and build, then run this script again" }
 
-$version = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+# The version lives in one place: the package itself.
+$version = (Select-String -Path src\tunnelconnect\__init__.py -Pattern '^__version__ = "(.+)"').Matches[0].Groups[1].Value
 
 Write-Host "`n[5/5] Building the Windows installer..."
 # The installer is the deliverable, so a missing compiler fails the build now

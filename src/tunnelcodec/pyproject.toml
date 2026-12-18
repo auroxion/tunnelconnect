@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tunnelcodec"
-version = "1.0.0"
+version = "1.1.0"
 description = "Cross-platform decoder library and CLI for proprietary VPN/SSH-tunnel client configuration formats (HTTP Custom, EHI/HTTP Injector, NPV Tunnel, SSC, Dark Tunnel)."
 readme = "README.md"
 requires-python = ">=3.10"

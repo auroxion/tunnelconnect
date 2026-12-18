@@ -7,4 +7,4 @@ directly, and connects using them.
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"   # the only copy: pyproject.toml reads it (see [tool.setuptools.dynamic])

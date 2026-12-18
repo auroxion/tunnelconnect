@@ -1,7 +1,7 @@
 # Maintainer: AUROXION <auroxion@users.noreply.github.com>
 # Contributor: AUROXION
 pkgname=tunnelconnect
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
 pkgdesc='Qt desktop tunnel client with SSH payload, SOCKS/HTTP proxy, VMess, VLESS, and Trojan support'
 arch=('any')
