@@ -11,6 +11,8 @@ import logging
 import os
 import sys
 
+from collections.abc import Sequence
+
 from PySide6.QtCore import QUrl, QPoint, QRectF, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QAction, QGuiApplication, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
@@ -28,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from tunnelconnect import __version__ as app_version
-from tunnelconnect import retry
+from tunnelconnect import opening, retry
 from tunnelconnect.qt import paint, theme
 from tunnelconnect.qt.icons import app_icon_pixmap
 from tunnelconnect.qt.session import (
@@ -240,6 +242,7 @@ class MainWindow(QWidget):
         self.controller.failed.connect(self._on_failed)
         self.controller.reconnecting.connect(self._on_reconnecting)
         self.controller.profiles_changed.connect(self._sync_profiles)
+        self.controller.load_failed.connect(self._on_load_failed)
         self.controller.log.connect(self._on_log)
 
         shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
@@ -422,10 +425,39 @@ class MainWindow(QWidget):
         QGuiApplication.clipboard().setText("\n".join(self.controller.log_history))
 
     def _import_config(self) -> None:
-        paths, _filter = QFileDialog.getOpenFileNames(self, "Import config", "",
-                                                      "Tunnel configs (*.hc *.ehi *.npvt *.ssc *.dark *.nm *.json *.txt);;All files (*)")
+        paths, _filter = QFileDialog.getOpenFileNames(self, "Import config", "", opening.FILE_DIALOG_FILTER)
         if paths:
             self.controller.load_files(paths)
+
+    def open_configs(self, paths: Sequence[str]) -> None:
+        """Import configs the app was handed instead of having them dragged in.
+
+        A ``.tls`` double-clicked in Explorer, picked from "Open with", or given
+        to a second launch that handed it over: the window comes forward and the
+        files are imported. A path that cannot be imported says so on screen,
+        because from the outside a double-click that does nothing looks like the
+        app is broken.
+        """
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        accepted: list[str] = []
+        problems: list[str] = []
+        for path in paths:
+            ok, reason = opening.openable(path)
+            if ok:
+                accepted.append(path)
+            else:
+                problems.append(reason)
+        if accepted:
+            self.controller.load_files(accepted)
+        if problems:
+            self._message("Cannot open that file" if len(problems) == 1 else "Cannot open those files",
+                          "\n\n".join(problems))
+
+    def _on_load_failed(self, reason: str) -> None:
+        """Nothing usable came out of the file that was opened: say so, don't just log."""
+        self._message("Cannot open that file", reason)
 
     def _paste_config(self) -> None:
         text = QGuiApplication.clipboard().text()

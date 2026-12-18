@@ -13,6 +13,7 @@ apps, maybe" is the failure this app exists to avoid.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import socket
@@ -209,6 +210,7 @@ class SessionController(QObject):
     profiles_changed = Signal()
     busy_changed = Signal(bool)
     reconnecting = Signal(int, str)      # attempt number, why the last one failed
+    load_failed = Signal(str)            # nothing usable came out of the file that was opened
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -377,25 +379,35 @@ class SessionController(QObject):
 
         def worker() -> None:
             loaded: list[ConnectionProfile] = []
+            # The last thing that went wrong, so a file that produced nothing can
+            # say why on screen instead of only in the log window.
+            problem = ""
             for path in paths:
+                # basename, not a "/" split: a path that arrived from Explorer on
+                # Windows is separated by backslashes.
+                name = os.path.basename(path)
                 try:
                     with open(path, "rb") as handle:
                         data = handle.read()
                 except OSError as exc:
+                    problem = f"{name}: {exc}"
                     self.log_line(f"could not read {path}: {exc}")
                     continue
                 try:
-                    result = load_from_bytes(data, filename=path.rsplit("/", 1)[-1])
+                    result = load_from_bytes(data, filename=name)
                 except Exception as exc:
-                    self.log_line(f"{path.rsplit('/', 1)[-1]}: {exc}")
+                    problem = f"{name}: {exc}"
+                    self.log_line(f"{name}: {exc}")
                     continue
                 loaded.extend(result.profiles)
-                self.log_line(f"decoded {path.rsplit('/', 1)[-1]} as {result.source_label}: "
+                self.log_line(f"decoded {name} as {result.source_label}: "
                               f"{len(result.profiles)} profile(s)")
                 for warning in result.warnings:
                     self.log_line(f"warning: {warning}")
             if not loaded:
-                self.log_line("no usable profile in that drop")
+                reason = problem or "nothing in that file that TunnelConnect can use"
+                self.log_line(reason)
+                self.load_failed.emit(reason)
                 return
             added = self.add_profiles(loaded)
             self.log_line(f"{added} new profile(s) added, {len(self.profiles)} loaded")
