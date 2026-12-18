@@ -138,6 +138,10 @@ def decode(
 
     tried: set[str] = set()
     last_error: Exception | None = None
+    # The failure of the format the file says it is, kept apart: when a .tls
+    # will not open, the reason a .tls will not open is the useful one, not
+    # whatever the last decoder tried happened to complain about.
+    claimed_error: Exception | None = None
 
     try:
         fmt = detect_format(data, filename=filename)
@@ -146,7 +150,7 @@ def decode(
     except UnsupportedFormatError as exc:
         last_error = exc
     except (DecodingError, MissingDependencyError) as exc:
-        last_error = exc
+        last_error = claimed_error = exc
         if not try_all_on_failure:
             raise
 
@@ -165,6 +169,8 @@ def decode(
             last_error = exc
             continue
 
+    if claimed_error is not None:
+        raise claimed_error
     if isinstance(last_error, (DecodingError, MissingDependencyError)):
         raise last_error
     raise UnsupportedFormatError(
