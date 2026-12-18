@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from tunnelconnect import __version__ as app_version
-from tunnelconnect import opening, retry
+from tunnelconnect import opening, retry, update
 from tunnelconnect.qt import paint, theme
 from tunnelconnect.qt.icons import app_icon_pixmap
 from tunnelconnect.qt.session import (
@@ -410,10 +410,21 @@ class MainWindow(QWidget):
         about_action = QAction("About", menu)
         about_action.triggered.connect(self._show_about)
         menu.addAction(about_action)
+        # The off switch for the update check. On by default; when it is off,
+        # nothing is asked and nothing is downloaded.
+        updates_action = QAction("Check for updates", menu)
+        updates_action.setCheckable(True)
+        updates_action.setChecked(bool(self.controller.setting(update.SETTING_ENABLED, True)))
+        updates_action.toggled.connect(self._set_update_checking)
+        menu.addAction(updates_action)
         quit_action = QAction("Quit", menu)
         quit_action.triggered.connect(self.quit_app)
         menu.addAction(quit_action)
         return menu
+
+    def _set_update_checking(self, enabled: bool) -> None:
+        self.controller.set_setting(update.SETTING_ENABLED, enabled)
+        self.controller.log_line(f"update check {'on' if enabled else 'off'}")
 
     def _on_menu(self) -> None:
         if self.stack.currentIndex() == 1:

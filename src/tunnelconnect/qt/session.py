@@ -243,6 +243,17 @@ class SessionController(QObject):
         # device needs (Windows, UAC declined). Connect refuses while it is set.
         self.blocked_reason = ""
 
+    # -- settings ------------------------------------------------------------
+
+    def setting(self, name: str, default: object = None) -> object:
+        """A saved setting, or ``default`` when it was never written."""
+        return self._settings.get(name, default)
+
+    def set_setting(self, name: str, value: object) -> None:
+        """Remember a setting for the next launch; never fatal."""
+        self._settings[name] = value
+        self._persist()
+
     # -- profiles ------------------------------------------------------------
 
     def restore(self) -> None:

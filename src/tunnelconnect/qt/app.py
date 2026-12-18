@@ -26,6 +26,7 @@ from tunnelconnect.qt.icons import (  # noqa: F401 - re-exported for callers and
 )
 from tunnelconnect.qt.privilege import StartupPrivileges
 from tunnelconnect.qt.session import SessionController
+from tunnelconnect.qt.update import UpdatePrompt
 from tunnelconnect.qt.window import MainWindow
 
 
@@ -297,6 +298,12 @@ def run(argv: list[str] | None = None) -> int:
     instance.on_open = window.open_configs
     window.show()
     install_tray(app, window, controller, bring_to_front)
+
+    # One quiet check per launch, after the window is up and never on the way
+    # to a connect. It fails silent and it asks before it downloads anything.
+    updates = UpdatePrompt(controller, window)
+    window._update_prompt = updates          # keep it alive for as long as the window
+    QTimer.singleShot(1500, updates.start)
     if paths:
         # After the window is up, so a file it cannot use has somewhere to say so.
         QTimer.singleShot(0, lambda: window.open_configs(paths))
