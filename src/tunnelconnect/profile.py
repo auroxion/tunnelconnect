@@ -402,6 +402,59 @@ def _find_embedded_v2ray(
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
+# HA Tunnel Plus (.hat / .ha)
+# ---------------------------------------------------------------------------
+
+
+def _from_hat(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    text = data.get("text")
+    if isinstance(text, str) and text.strip():
+        # A .hat that decrypted to text is either a share link or a raw
+        # V2Ray config; the plain-text importer already understands both.
+        return build_profiles_from_text(text)
+
+    config = data.get("config") if isinstance(data.get("config"), dict) else {}
+    profiles: list[ConnectionProfile] = []
+
+    outbounds = config.get("outbounds")
+    if isinstance(outbounds, list):
+        for outbound in outbounds:
+            if not isinstance(outbound, dict):
+                continue
+            protocol = str(outbound.get("protocol", "")).lower()
+            if protocol not in {"vmess", "vless", "trojan"}:
+                continue
+            profile = _profile_from_core_outbound(outbound)
+            if profile is None:
+                continue
+            profile.source_format = decoded.format_id
+            profile.raw = config
+            name = str(config.get("remarks") or outbound.get("tag") or "").strip()
+            if name:
+                profile.name = name
+            profiles.append(profile)
+
+    if not profiles:
+        embedded = _find_embedded_v2ray(config, source_format=decoded.format_id, raw=config)
+        if embedded is not None:
+            profiles.append(embedded)
+
+    if not profiles:
+        ssh_like = any(key in config for key in ("sshHost", "host", "server", "payload", "sshUser", "username"))
+        if ssh_like:
+            raise ProfileError(
+                "This HA Tunnel Plus file decrypted, but it carries the app's own SSH and payload "
+                "fields, which TunnelConnect cannot map without guessing at what each one means. "
+                "Only .hat files that hold an Xray or V2Ray configuration can be used so far."
+            )
+        raise ProfileError(
+            "This HA Tunnel Plus file decrypted, but it holds no server settings TunnelConnect can use."
+        )
+    return profiles
+
+
+# ---------------------------------------------------------------------------
 # NPV Tunnel (.npvs / .npv4)
 # ---------------------------------------------------------------------------
 
@@ -1232,6 +1285,7 @@ def _from_tls(decoded: DecodedConfig) -> list[ConnectionProfile]:
 
 _BUILDERS = {
     "http_custom": _from_http_custom,
+    "hat": _from_hat,
     "npvs": _from_npvs,
     "ssc": _from_ssc,
     "dark_tunnel": _from_dark_tunnel,

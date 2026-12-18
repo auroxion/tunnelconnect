@@ -16,6 +16,8 @@
     <glob pattern="*.npvt" weight="50"/>
     <glob pattern="*.npvs" weight="50"/>
     <glob pattern="*.npv4" weight="40"/>
+    <glob pattern="*.hat" weight="50"/>
+    <glob pattern="*.ha" weight="40"/>
     <glob pattern="*.ssc" weight="50"/>
     <glob pattern="*.dark" weight="50"/>
     <glob pattern="*.darkcloud" weight="50"/>
