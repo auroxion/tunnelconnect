@@ -2,8 +2,8 @@
 
 Supported formats: HTTP Custom (.hc), HTTP Injector / EHI (.ehi),
 NPV Tunnel (.npvt, plus the .npvs / .npv4 export containers), SSC (.ssc),
-Dark Tunnel (.dark / darktunnel:// links), TLS Tunnel (.tls), and
-HA Tunnel Plus (.hat / .ha).
+Dark Tunnel (.dark / darktunnel:// links), TLS Tunnel (.tls),
+HA Tunnel Plus (.hat / .ha) and SlipNet (.slip / slipnet:// links).
 
 Typical usage::
 

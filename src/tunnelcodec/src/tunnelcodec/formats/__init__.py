@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
-from tunnelcodec.formats import dark_tunnel, ehi, hat, http_custom, netmod, npvt, npvs, ssc, tls
+from tunnelcodec.formats import (
+    dark_tunnel,
+    ehi,
+    hat,
+    http_custom,
+    netmod,
+    npvs,
+    npvt,
+    slipnet,
+    ssc,
+    tls,
+)
 from tunnelcodec.formats.base import DecodedConfig, FormatDecoder
 
 #: Ordered so that formats with reliable content-based ``sniff()`` checks
@@ -21,6 +32,7 @@ REGISTRY: tuple[FormatDecoder, ...] = (
     # so a file that decodes today is tried the same way tomorrow.
     npvs.FORMAT,
     hat.FORMAT,
+    slipnet.FORMAT,
 )
 
 BY_ID: dict[str, FormatDecoder] = {fmt.format_id: fmt for fmt in REGISTRY}

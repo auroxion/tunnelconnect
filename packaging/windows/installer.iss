@@ -67,6 +67,8 @@ Root: HKA; Subkey: "Software\Classes\.hat"; ValueType: string; ValueName: ""; Va
 Root: HKA; Subkey: "Software\Classes\.hat\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.ha"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.ha\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.slip"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.slip\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
 
 ; The app itself, so it is listed under "Open with" for those types before it
 ; has ever been chosen for one.
@@ -79,6 +81,7 @@ Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".npv4"; ValueData: ""; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".hat"; ValueData: ""; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".ha"; ValueData: ""; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".slip"; ValueData: ""; Flags: uninsdeletekey
 
 [Code]
 function InitializeSetup(): Boolean;

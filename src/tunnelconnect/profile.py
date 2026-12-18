@@ -402,6 +402,146 @@ def _find_embedded_v2ray(
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
+# SlipNet (.slip)
+# ---------------------------------------------------------------------------
+
+#: SlipNet modes whose SSH hop travels through the app's own DNS tunnel.
+_SLIPNET_TUNNELLED_SSH = {
+    "slipstream_ssh",
+    "dnstt_ssh",
+    "sayedns_ssh",
+    "vaydns_ssh",
+    "soar_ssh",
+}
+
+
+def _slipnet_vless_profile(entry: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    vless = entry.get("vless") if isinstance(entry.get("vless"), dict) else {}
+    uuid = str(vless.get("uuid") or "")
+    host = str(vless.get("cdnIp") or entry.get("domain") or "")
+    port = _to_int(vless.get("cdnPort"), 0) or 443
+    if not uuid or not host:
+        return None
+
+    transport = str(vless.get("transport") or "ws").lower()
+    security = str(vless.get("security") or "tls").lower()
+    stream: dict[str, Any] = {"network": transport, "security": security}
+    if transport == "ws":
+        stream["wsSettings"] = {
+            "path": str(vless.get("wsPath") or "/"),
+            "headers": {"Host": str(entry.get("domain") or host)},
+        }
+    elif transport == "grpc":
+        stream["grpcSettings"] = {"serviceName": str(vless.get("wsPath") or "")}
+    sni = str(vless.get("sni") or entry.get("domain") or "")
+    if security == "tls" and sni:
+        stream["tlsSettings"] = {"serverName": sni}
+
+    outbound = {
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": host, "port": port, "users": [{"id": uuid, "encryption": "none"}]}]},
+        "streamSettings": stream,
+    }
+    profile = _profile_from_core_outbound(outbound)
+    if profile is None:
+        return None
+    profile.name = name
+    profile.source_format = decoded.format_id
+    profile.sni = sni
+    profile.raw = entry
+    return profile
+
+
+def _slipnet_ssh_profile(entry: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    ssh = entry.get("ssh") if isinstance(entry.get("ssh"), dict) else {}
+    host = str(ssh.get("host") or entry.get("domain") or "")
+    port = _to_int(ssh.get("port"), 22)
+    if not host:
+        return None
+    mode = str(entry.get("mode") or "")
+    extra: dict[str, Any] = {"source_entry": entry, "slipnet_mode": mode}
+    if mode in _SLIPNET_TUNNELLED_SSH:
+        extra["note"] = (
+            "SlipNet carries this SSH hop through its own DNS tunnel; connecting directly will not work."
+        )
+    payload = _substitute_payload(str(ssh.get("payload") or ""), target_host=host, target_port=port)
+    return ConnectionProfile(
+        name=name,
+        kind=ConnectionKind.SSH_PAYLOAD,
+        source_format=decoded.format_id,
+        connect_host=host,
+        connect_port=port,
+        payload=payload,
+        username=str(ssh.get("username") or ""),
+        password=str(ssh.get("password") or "") or None,
+        ssh_host=host,
+        ssh_port=port,
+        sni=str(ssh.get("tlsSni") or ""),
+        extra=extra,
+        raw=entry,
+    )
+
+
+def _slipnet_socks_profile(entry: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    socks = entry.get("socks") if isinstance(entry.get("socks"), dict) else {}
+    raw = entry.get("raw") if isinstance(entry.get("raw"), dict) else {}
+    host = str(entry.get("domain") or "")
+    port = _to_int(socks.get("port"), 0) or _to_int(raw.get("tcpListenPort"), 0)
+    if not host or not port:
+        return None
+    return ConnectionProfile(
+        name=name,
+        kind=ConnectionKind.SOCKS_PROXY,
+        source_format=decoded.format_id,
+        connect_host=host,
+        connect_port=port,
+        proxy_username=str(socks.get("username") or ""),
+        proxy_password=str(socks.get("password") or ""),
+        extra={"source_entry": entry, "slipnet_mode": entry.get("mode")},
+        raw=entry,
+    )
+
+
+def _from_slipnet(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    entries = data.get("profiles")
+    if not isinstance(entries, list) or not entries:
+        raise ProfileError("This SlipNet file holds no profiles.")
+
+    profiles: list[ConnectionProfile] = []
+    unsupported: list[str] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        mode = str(entry.get("mode") or "")
+        label = str(entry.get("mode_label") or mode or "unknown")
+        name = str(entry.get("name") or entry.get("domain") or f"SlipNet profile {index + 1}")
+
+        profile: ConnectionProfile | None = None
+        if mode == "vless":
+            profile = _slipnet_vless_profile(entry, decoded, name)
+        elif mode == "socks5":
+            profile = _slipnet_socks_profile(entry, decoded, name)
+        elif mode == "ssh" or mode == "naive_ssh" or mode in _SLIPNET_TUNNELLED_SSH:
+            profile = _slipnet_ssh_profile(entry, decoded, name)
+
+        if profile is None:
+            unsupported.append(label)
+            continue
+        profiles.append(profile)
+
+    if not profiles:
+        if unsupported:
+            raise ProfileError(
+                "This SlipNet profile uses "
+                + ", ".join(sorted(set(unsupported)))
+                + ", which TunnelConnect has no way to run. It imports VLESS, SOCKS5 and SSH profiles."
+            )
+        raise ProfileError("This SlipNet profile has no server fields TunnelConnect can use.")
+    return profiles
+
+
+# ---------------------------------------------------------------------------
 # HA Tunnel Plus (.hat / .ha)
 # ---------------------------------------------------------------------------
 
@@ -1287,6 +1427,7 @@ _BUILDERS = {
     "http_custom": _from_http_custom,
     "hat": _from_hat,
     "npvs": _from_npvs,
+    "slipnet": _from_slipnet,
     "ssc": _from_ssc,
     "dark_tunnel": _from_dark_tunnel,
     "tls": _from_tls,
