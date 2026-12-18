@@ -16,9 +16,10 @@ TunnelConnect requires:
 - `cryptography` 50 or newer. It arrives through Paramiko and is pinned here as well, so a resolver cannot fall
   back to a build with a known advisory.
 - `pycryptodome` and `msgpack` 1.2.3 or newer (installed automatically with the Python package)
-- `xray` or `v2ray` on `PATH` for VMess, VLESS, and Trojan profiles when running outside the AppImage
-- `sing-box` and `/dev/net/tun` for full-device Linux VPN routing when running outside the AppImage
-- `ayatana-appindicator` for tray support on desktop environments that provide it
+- `xray` or `v2ray` on `PATH` for VMess, VLESS, and Trojan profiles when running from a source checkout
+- `sing-box` on `PATH` for full-device TUN routing when running from a source checkout
+- Linux full-device routing: `/dev/net/tun`, `nftables`, and the privileges the helper asks for at connect
+- Windows full-device routing: Wintun, which ships beside the bundled `sing-box`
 - `argon2-cffi` for EHI profiles
 
 ## Installation
@@ -59,6 +60,12 @@ makepkg -si -D packaging/aur
 
 Install `xray` or `v2ray` separately when using VMess, VLESS, or Trojan profiles.
 
+### Windows
+
+Download `TunnelConnect-<version>-windows-x64-setup.exe` from the releases page
+and run it. It installs the app, its cores and Wintun; nothing else is needed.
+Windows asks for administrator rights once, at launch, for the elevated helper.
+
 ### AppImage
 
 Build an AppImage from a checkout with:
@@ -67,18 +74,27 @@ Build an AppImage from a checkout with:
 ./scripts/build-appimage.sh
 ```
 
-TunnelConnect uses full-device TUN routing by default. The bundled `sing-box`
-runtime creates a Linux TUN interface and routes system traffic through the
-active tunnel. This requires `/dev/net/tun` and the appropriate network
-privileges, and is currently Linux-only. The application also creates a local
-SOCKS5 endpoint for health checks and diagnostics; desktop proxy settings are
-not used as a substitute for TUN routing.
+TunnelConnect uses full-device TUN routing by default, on Linux and on Windows.
+The bundled `sing-box` runtime creates the tunnel device and routes system
+traffic through the active tunnel:
+
+- **Linux** needs `/dev/net/tun` and the network privileges the helper asks for
+  at connect, and `nftables` for the kill switch.
+- **Windows** uses Wintun, and the app asks for elevation at launch for the
+  elevated helper. There is no nftables table there: while the tunnel is up the
+  core's strict routing keeps traffic inside it and DNS is set on the tunnel
+  adapter, and when the tunnel goes down the adapter goes with the core, so the
+  machine returns to its normal connection instead of holding a route to a dead
+  device. The app then reconnects by itself.
+
+The application also creates a local SOCKS5 endpoint for health checks and
+diagnostics; desktop proxy settings are not used as a substitute for TUN routing.
 
 ### What full-device mode does
 
-Connecting installs an nftables kill switch **before** the interface exists, then
-starts `sing-box` and only reports "Connected" once the TUN device and the
-default route through it are both verified.
+On Linux, connecting installs an nftables kill switch **before** the interface
+exists, then starts `sing-box` and only reports "Connected" once the TUN device
+and the default route through it are both verified.
 
 - **Kill switch.** `table inet tunnelconnect` denies all outbound traffic except
   loopback, the tunnel device, the connector's own server, DHCP, the system's
@@ -96,9 +112,18 @@ default route through it are both verified.
   remote UDP helper command; otherwise UDP is rejected so applications fall back
   to TCP immediately instead of waiting on a dead association.
 
-Disconnecting stops the TUN first, confirms the device is gone, and only then
-removes the kill switch and stops the connector. If the device cannot be
-confirmed gone the rules stay in place on purpose.
+On Windows the same order applies - the adapter is up and the route through it
+is verified before the tunnel is called ready - but the protection is different,
+because Windows has no nftables. While the tunnel runs, the core's strict routing
+keeps traffic inside it and refuses what it cannot route; DNS is set on the
+tunnel adapter; and the adapter is created by the core and destroyed with it, so
+a drop or a kill leaves no route pointing at a device that is gone. The machine
+goes back to its normal connection and the app reconnects by itself, with the
+same backoff, rather than staying offline.
+
+On Linux, disconnecting stops the TUN first, confirms the device is gone, and
+only then removes the kill switch and stops the connector. If the device cannot
+be confirmed gone the rules stay in place on purpose.
 
 The elevated helper is started through `pkexec` (polkit). If you get
 "authorisation was not granted", install the bundled polkit rule:
@@ -110,9 +135,9 @@ sudo systemctl restart polkit
 
 See `packaging/README.md` for details.
 
-If the application is killed with `SIGKILL`, `sing-box` still dies with it, but
-the nftables table can outlive it and block networking until the next start
-(which takes it over). To clear it by hand:
+If the application is killed with `SIGKILL` on Linux, `sing-box` still dies with
+it, but the nftables table can outlive it and block networking until the next
+start (which takes it over). To clear it by hand:
 
 ```bash
 sudo nft delete table inet tunnelconnect
@@ -127,7 +152,7 @@ Launch the graphical application with:
 tunnelconnect
 ```
 
-Use **Import file** to select a supported configuration, or paste a configuration or share link into the application. Select a discovered profile, choose the desired local proxy mode, and connect.
+Use **Import file** to select a supported configuration, or paste a configuration or share link into the application. Select a discovered profile and connect.
 
 TunnelConnect recognizes these codec formats:
 
@@ -148,27 +173,33 @@ Decoded profiles are normalized into connection profiles. A decoded configuratio
 - **SOCKS/HTTP relay:** connects to an existing local or remote proxy endpoint.
 - **VMess/VLESS/Trojan:** generates a temporary core configuration and starts `xray` when available, falling back to `v2ray`.
 
-The AppImage bundles `xray`, `v2ray`, and `sing-box`. Source and wheel installs
-must provide the required runtime binaries on `PATH`.
+The AppImage and the Windows installer bundle `xray`, `v2ray`, `sing-box` and
+Wintun, so a packaged install needs nothing on `PATH`. Source and wheel installs
+must provide the required runtime binaries themselves.
 
 ### DNS while connected
 
-The kill switch denies everything that is not the tunnel, so a resolver left on
-the LAN cannot work: those queries are addressed to a private range, sing-box
-routes private ranges out of the physical link, and the kill switch drops them.
-While the tunnel is up the system resolver therefore points at public resolvers
-(1.1.1.1, 9.9.9.9) that travel through the tunnel, and sing-box answers port 53
-from its own DNS module over DoH through the connector. The core is also told to
-dial its server by address, so it never needs DNS of its own.
+A resolver left on the LAN cannot work while the tunnel is up: those queries are
+addressed to a private range, sing-box routes private ranges out of the physical
+link, and they are dropped there - by the kill switch on Linux, by the core's
+strict routing on Windows. While the tunnel is up the system resolver therefore
+points at public resolvers (1.1.1.1, 9.9.9.9) that travel through the tunnel, and
+sing-box answers port 53 from its own DNS module over DoH through the connector.
+The core is also told to dial its server by address, so it never needs DNS of its
+own.
 
 The switch is made once, after the route is up and before the tunnel is called
-ready, and it is undone on disconnect and after a crash:
+ready. On Linux it is undone on disconnect and after a crash:
 
 * systemd-resolved: DNS and the default DNS route are set on the tunnel link with
   `resolvectl`, and `resolvectl revert` hands it back. Nothing on disk is touched.
 * plain `/etc/resolv.conf`: the file (or the symlink to it) is backed up under
   `/var/lib/tunnelconnect` and restored byte for byte. A crash leaves a state
   file there, and the next start restores before doing anything else.
+
+On Windows the servers are set on the tunnel adapter itself with
+`SetInterfaceDnsSettings`, and there is nothing to undo: the adapter is destroyed
+with the core that created it.
 
 If the resolver cannot be moved, the connect fails with that reason instead of
 reporting a tunnel whose names do not resolve.
@@ -212,5 +243,5 @@ TunnelConnect is released under the [Apache License 2.0](LICENSE), while [Tunnel
 ## Contributing
 
 Bug reports and focused pull requests are welcome.
-Include the Linux distribution, desktop environment, Python version, connection type, relevant application logs, and a minimal reproducible configuration with secrets removed. 
+Include the platform (Linux distribution and desktop environment, or Windows version), Python version, connection type, relevant application logs, and a minimal reproducible configuration with secrets removed. 
 > Never submit private keys, passwords, tokens, or complete live tunnel profiles.
