@@ -420,9 +420,12 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
         profiles.append(v2ray_profile)
 
     # One config per profile in the file: a newer .hc can carry several, and
-    # dropping all but the first would lose servers the file asks for.
-    for config in [main, *extra]:
-        profile = _http_custom_connection(config, decoded)
+    # dropping all but the first would lose servers the file asks for. The
+    # first one keeps the older rule exactly - a config with a proxy but no SSH
+    # fields only becomes a proxy profile when nothing else was found - so a
+    # file that produced a profile before produces the same one now.
+    for index, config in enumerate([main, *extra]):
+        profile = _http_custom_connection(config, decoded, proxy_only=index > 0 or not profiles)
         if profile is not None:
             profiles.append(profile)
 
@@ -431,7 +434,9 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
     return profiles
 
 
-def _http_custom_connection(config: dict[str, Any], decoded: DecodedConfig) -> ConnectionProfile | None:
+def _http_custom_connection(
+    config: dict[str, Any], decoded: DecodedConfig, *, proxy_only: bool = True
+) -> ConnectionProfile | None:
     """The SSH-through-payload profile a single HTTP Custom config describes."""
     name = str(config.get("name") or "HTTP Custom profile")
     ssh_field = config.get("sshField", "")
@@ -469,7 +474,7 @@ def _http_custom_connection(config: dict[str, Any], decoded: DecodedConfig) -> C
             raw=decoded.data,
         )
 
-    if proxy_host:
+    if proxy_host and proxy_only:
         return ConnectionProfile(
             name=name,
             kind=ConnectionKind.SOCKS_PROXY,
