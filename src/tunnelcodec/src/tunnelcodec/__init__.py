@@ -1,7 +1,8 @@
 """tunnelcodec — decode proprietary VPN/SSH-tunnel client config formats.
 
 Supported formats: HTTP Custom (.hc), HTTP Injector / EHI (.ehi),
-NPV Tunnel (.npvt), SSC (.ssc), and Dark Tunnel (.dark / darktunnel:// links).
+NPV Tunnel (.npvt), SSC (.ssc), Dark Tunnel (.dark / darktunnel:// links),
+and TLS Tunnel (.tls).
 
 Typical usage::
 

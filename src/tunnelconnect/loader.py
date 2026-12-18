@@ -56,7 +56,16 @@ def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
         decode_error = exc
     else:
         profiles = build_profiles(decoded)
-        return LoadResult(profiles=profiles, source_label=decoded.format_label, warnings=decoded.warnings)
+        notes = list(decoded.warnings)
+        for profile in profiles:
+            unmapped = (profile.extra or {}).get("unmapped_fields") or {}
+            if unmapped:
+                # Say what the file asked for that the connector cannot act on,
+                # so nothing in a decoded config is quietly lost.
+                notes.append("Kept but not used by the connector: " + ", ".join(sorted(unmapped)) + ".")
+        return LoadResult(
+            profiles=profiles, source_label=decoded.format_label, warnings=tuple(notes)
+        )
 
     try:
         text = data.decode("utf-8")

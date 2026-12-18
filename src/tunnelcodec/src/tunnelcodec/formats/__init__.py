@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from tunnelcodec.formats import dark_tunnel, ehi, http_custom, netmod, npvt, ssc
+from tunnelcodec.formats import dark_tunnel, ehi, http_custom, netmod, npvt, ssc, tls
 from tunnelcodec.formats.base import DecodedConfig, FormatDecoder
 
 #: Ordered so that formats with reliable content-based ``sniff()`` checks
@@ -13,6 +13,7 @@ REGISTRY: tuple[FormatDecoder, ...] = (
     npvt.FORMAT,
     ssc.FORMAT,
     dark_tunnel.FORMAT,
+    tls.FORMAT,
     netmod.FORMAT,
     http_custom.FORMAT,
     ehi.FORMAT,

@@ -849,10 +849,97 @@ def _from_generic_scan(decoded: DecodedConfig) -> list[ConnectionProfile]:
     ]
 
 
+def _from_tls(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    """A TLS Tunnel record: an SSH server with a payload, optionally via a proxy.
+
+    The record names a "private server" (the SSH endpoint the payload reaches)
+    and, when the proxy switch is on, a front host to connect to instead. The
+    fields this mapping does not use are kept in ``extra["unmapped_fields"]``
+    rather than dropped, so the details view shows what the file asked for even
+    when the connector cannot act on it yet.
+    """
+    values = decoded.data.get("values")
+    if not isinstance(values, dict):
+        raise ProfileError("TLS Tunnel config has no fields this app can read.")
+
+    def text(name: str) -> str:
+        return str(values.get(name) or "").strip()
+
+    def flag(name: str) -> bool:
+        return values.get(name) is True
+
+    ssh_host = text("sshHost")
+    ssh_port = _to_int(text("sshPort"), 22)
+    proxy_host = text("proxyHost")
+    proxy_port = _to_int(text("proxyPort"), 0)
+    payload = text("payload") if flag("usePayload") else ""
+
+    used = {
+        "tag", "server", "port", "sshServer", "sshUser", "sshPassword", "sshHost",
+        "portSpec", "customPort", "sshPort", "usePayload", "payload", "useSni",
+        "sniHost", "useProxy", "proxyHost", "proxyPort",
+    }
+    unmapped = {name: value for name, value in values.items() if name not in used}
+
+    if ssh_host:
+        behind_proxy = flag("useProxy") and bool(proxy_host)
+        connect_host = proxy_host if behind_proxy else ssh_host
+        connect_port = proxy_port if behind_proxy else ssh_port
+        return [
+            ConnectionProfile(
+                name=f"TLS · {connect_host}:{connect_port}",
+                kind=ConnectionKind.SSH_PAYLOAD,
+                source_format=decoded.format_id,
+                connect_host=connect_host,
+                connect_port=connect_port,
+                payload=_substitute_payload(payload, target_host=ssh_host, target_port=ssh_port),
+                username=text("sshUser"),
+                password=text("sshPassword") or None,
+                ssh_host=ssh_host,
+                ssh_port=ssh_port,
+                sni=text("sniHost") if flag("useSni") else "",
+                extra={
+                    "source_config": values,
+                    "unmapped_fields": unmapped,
+                    "tls_tag": decoded.data.get("tag"),
+                    "tls_tag_label": decoded.data.get("tag_label"),
+                    "extra_fields": decoded.data.get("extra_fields") or {},
+                    "key_index": decoded.data.get("key_index"),
+                    "behind_proxy": behind_proxy,
+                },
+                raw=decoded.data,
+            )
+        ]
+
+    if proxy_host and proxy_port:
+        return [
+            ConnectionProfile(
+                name=f"TLS · proxy {proxy_host}:{proxy_port}",
+                kind=ConnectionKind.SOCKS_PROXY,
+                source_format=decoded.format_id,
+                connect_host=proxy_host,
+                connect_port=proxy_port,
+                extra={
+                    "source_config": values,
+                    "unmapped_fields": unmapped,
+                    "tls_tag": decoded.data.get("tag"),
+                    "key_index": decoded.data.get("key_index"),
+                },
+                raw=decoded.data,
+            )
+        ]
+
+    raise ProfileError(
+        "TLS Tunnel config has no SSH host or proxy to connect through; "
+        "the decoded fields are shown in the log."
+    )
+
+
 _BUILDERS = {
     "http_custom": _from_http_custom,
     "ssc": _from_ssc,
     "dark_tunnel": _from_dark_tunnel,
+    "tls": _from_tls,
 }
 
 
