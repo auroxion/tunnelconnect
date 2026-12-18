@@ -44,4 +44,9 @@ package() {
     "${pkgdir}/usr/share/applications/tunnelconnect.desktop"
   install -Dm644 packaging/aur/dev.tunnelconnect.App.metainfo.xml \
     "${pkgdir}/usr/share/metainfo/dev.tunnelconnect.App.metainfo.xml"
+  # Describes the config file type so the desktop can offer TunnelConnect in
+  # "Open with". It never sets a default handler; pacman's hooks rebuild the
+  # MIME cache.
+  install -Dm644 packaging/mime/dev.tunnelconnect.config.xml \
+    "${pkgdir}/usr/share/mime/packages/dev.tunnelconnect.config.xml"
 }

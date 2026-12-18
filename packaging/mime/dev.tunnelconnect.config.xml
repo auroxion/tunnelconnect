@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  What a TunnelConnect config file is, for desktops that ask the shared MIME
+  database. Shipping this does not make TunnelConnect the default handler for
+  anything: it only lets a file manager offer it in "Open with" once the file
+  type is known on that machine.
+-->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-tunnelconnect-config">
+    <comment>TunnelConnect configuration</comment>
+    <icon name="dev.tunnelconnect.App"/>
+    <!-- The suffixes the bundled codec reads from a client export. -->
+    <glob pattern="*.tls" weight="50"/>
+    <glob pattern="*.hc" weight="50"/>
+    <glob pattern="*.ehi" weight="50"/>
+    <glob pattern="*.npvt" weight="50"/>
+    <glob pattern="*.ssc" weight="50"/>
+    <glob pattern="*.dark" weight="50"/>
+    <glob pattern="*.darkcloud" weight="50"/>
+    <glob pattern="*.darktunnel" weight="50"/>
+    <glob pattern="*.nm" weight="50"/>
+  </mime-type>
+</mime-info>

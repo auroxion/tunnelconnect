@@ -11,7 +11,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 DIST_DIR="${1:-${ROOT_DIR}/dist/TunnelConnect}"
-VERSION="${VERSION:-$(sed -n 's/^version = "\([^"]*\)"/\1/p' "${ROOT_DIR}/pyproject.toml" | head -1)}"
+# The version lives in one place: the package itself.
+VERSION="${VERSION:-$(sed -n 's/^__version__ = "\([^"]*\)".*/\1/p' "${ROOT_DIR}/src/tunnelconnect/__init__.py" | head -1)}"
 ARCH="${ARCH:-x86_64}"
 OUTPUT="${2:-${ROOT_DIR}/TunnelConnect-${VERSION}-${ARCH}.AppImage}"
 WORK_DIR="${ROOT_DIR}/.appimage-build"
@@ -37,6 +38,17 @@ ln -s ../lib/tunnelconnect/TunnelConnect "${APP_DIR}/usr/bin/tunnelconnect"
 cp "${ROOT_DIR}/packaging/appimage/AppRun" "${APP_DIR}/AppRun"
 chmod +x "${APP_DIR}/AppRun"
 cp "${ROOT_DIR}/packaging/aur/tunnelconnect.desktop" "${APP_DIR}/usr/share/applications/"
+# What a config file is, so a file manager that knows the image offers
+# TunnelConnect in "Open with" for one. This only describes the type: nothing
+# here makes TunnelConnect the default handler for anything.
+mkdir -p "${APP_DIR}/usr/share/mime/packages"
+cp "${ROOT_DIR}/packaging/mime/dev.tunnelconnect.config.xml" "${APP_DIR}/usr/share/mime/packages/"
+if command -v update-mime-database >/dev/null 2>&1; then
+  update-mime-database "${APP_DIR}/usr/share/mime"
+else
+  echo "warning: update-mime-database is not on this host, so the image ships the" \
+       "MIME definition without a compiled cache" >&2
+fi
 cp "${ROOT_DIR}/packaging/aur/dev.tunnelconnect.App.metainfo.xml" "${APP_DIR}/usr/share/metainfo/"
 cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" \
   "${APP_DIR}/usr/share/icons/hicolor/512x512/apps/dev.tunnelconnect.App.png"
