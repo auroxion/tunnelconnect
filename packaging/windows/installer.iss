@@ -59,6 +59,10 @@ Root: HKA; Subkey: "Software\Classes\.hc"; ValueType: string; ValueName: ""; Val
 Root: HKA; Subkey: "Software\Classes\.hc\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.npvt"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.npvt\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.npvs"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.npvs\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.npv4"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.npv4\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
 
 ; The app itself, so it is listed under "Open with" for those types before it
 ; has ever been chosen for one.
@@ -67,6 +71,8 @@ Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\com
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".tls"; ValueData: ""; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".hc"; ValueData: ""; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".npvt"; ValueData: ""; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".npvs"; ValueData: ""; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes"; ValueType: string; ValueName: ".npv4"; ValueData: ""; Flags: uninsdeletekey
 
 [Code]
 function InitializeSetup(): Boolean;

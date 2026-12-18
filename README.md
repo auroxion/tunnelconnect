@@ -154,7 +154,7 @@ tunnelconnect
 
 Use **Import file** to select a supported configuration, or paste a configuration or share link into the application. Select a discovered profile and connect.
 
-A config can also be opened from outside the app: `tunnelconnect profile.tls` imports it. On Windows the installer registers `.tls`, `.hc` and `.npvt` with the shell, so a double-click or **Open with** -> TunnelConnect imports the file, and opening one while the window is hidden brings the window back instead of starting a second copy. Windows keeps whichever application already owns a file type; if another one does, pick TunnelConnect once with **Open with** -> **Choose another app** -> **Always**.
+A config can also be opened from outside the app: `tunnelconnect profile.tls` imports it. On Windows the installer registers `.tls`, `.hc`, `.npvt`, `.npvs` and `.npv4` with the shell, so a double-click or **Open with** -> TunnelConnect imports the file, and opening one while the window is hidden brings the window back instead of starting a second copy. Windows keeps whichever application already owns a file type; if another one does, pick TunnelConnect once with **Open with** -> **Choose another app** -> **Always**.
 
 The AppImage ships a desktop entry and a shared-mime-info definition for the same types, and it never claims them: nothing calls `xdg-mime default`, and TunnelConnect is not made the default handler for anything. The desktop offers it in **Open with** only once the image is integrated (for example with AppImageLauncher), or after extracting the image and running `update-mime-database` over its `usr/share/mime`. Where neither has happened, `tunnelconnect profile.tls` opens the file the same way.
 
@@ -165,10 +165,13 @@ TunnelConnect recognizes these codec formats:
 | HTTP Custom         | `.hc` and compatible binary profiles                  |
 | EHI / HTTP Injector | `.ehi` profiles when EHI support is installed         |
 | NPVT                | NPV Tunnel profiles such as `.npvt`                   |
+| NPVS                | NPV Tunnel export containers (`.npvs`, `.npv4`)       |
 | SSC                 | SSC binary or hexadecimal profiles                    |
 | Dark Tunnel         | Dark Tunnel files and supported `darktunnel://` links |
 | TLS Tunnel          | TLS Tunnel exports such as `.tls`                     |
 | Text imports        | V2Ray JSON exports and VMess/VLESS/Trojan links       |
+
+An NPVS container can be locked. One protected with a passphrase needs that passphrase, and the app does not ask for one yet, so such a file is reported as locked rather than guessed at. Some older exports also carry a V2Ray profile without the protocol number that says which protocol it is; those decode but produce no profile, and the log says why.
 
 Decoded profiles are normalized into connection profiles. A decoded configuration may contain more than one usable profile; review the selected host, port, protocol, and transport before connecting.
 

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import dataclasses
 import enum
 import json
@@ -399,6 +400,284 @@ def _find_embedded_v2ray(
 # ---------------------------------------------------------------------------
 # Format-specific builders
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# NPV Tunnel (.npvs / .npv4)
+# ---------------------------------------------------------------------------
+
+#: NPV Tunnel's own protocol numbering inside ``v2rayProfile.configType``.
+_NPV_CONFIG_TYPES = {1: "vmess", 5: "vless", 6: "trojan", 3: "shadowsocks"}
+
+
+def _npv_stream_settings(profile: dict[str, Any]) -> dict[str, Any]:
+    """Translate an NPV ``v2rayProfile`` transport block into xray streamSettings."""
+    network = str(profile.get("network") or "tcp").strip().lower()
+    security = str(profile.get("security") or "none").strip().lower()
+    stream: dict[str, Any] = {"network": network, "security": security}
+
+    sni = str(profile.get("sni") or "")
+    fingerprint = str(profile.get("fingerPrint") or "")
+    allow_insecure = _to_bool(profile.get("tlsAllowInsecure")) or _to_bool(profile.get("insecure"))
+
+    if security == "tls":
+        tls_settings: dict[str, Any] = {}
+        if sni:
+            tls_settings["serverName"] = sni
+        if fingerprint:
+            tls_settings["fingerprint"] = fingerprint
+        alpn = profile.get("alpn")
+        if isinstance(alpn, str) and alpn:
+            tls_settings["alpn"] = [item.strip() for item in alpn.split(",") if item.strip()]
+        if allow_insecure:
+            tls_settings["allowInsecure"] = True
+        if tls_settings:
+            stream["tlsSettings"] = tls_settings
+    elif security == "reality":
+        reality: dict[str, Any] = {}
+        for source, target in (
+            ("sni", "serverName"),
+            ("publicKey", "publicKey"),
+            ("shortId", "shortId"),
+            ("spiderX", "spiderX"),
+            ("fingerPrint", "fingerprint"),
+        ):
+            value = str(profile.get(source) or "")
+            if value:
+                reality[target] = value
+        if reality:
+            stream["realitySettings"] = reality
+
+    path = str(profile.get("path") or "")
+    host = str(profile.get("host") or "")
+    if network == "ws":
+        ws_settings: dict[str, Any] = {}
+        if path:
+            ws_settings["path"] = path
+        if host:
+            ws_settings["headers"] = {"Host": host}
+        stream["wsSettings"] = ws_settings
+    elif network == "grpc":
+        service = str(profile.get("serviceName") or path or "")
+        grpc_settings: dict[str, Any] = {}
+        if service:
+            grpc_settings["serviceName"] = service
+        mode = str(profile.get("mode") or "")
+        if mode in {"multi", "gun", "guna"}:
+            grpc_settings["multiMode"] = mode == "multi"
+        stream["grpcSettings"] = grpc_settings
+    elif network in {"xhttp", "httpupgrade"}:
+        xhttp: dict[str, Any] = {}
+        if path:
+            xhttp["path"] = path
+        if host:
+            xhttp["host"] = host
+        mode = str(profile.get("xhttpMode") or profile.get("mode") or "")
+        if mode:
+            xhttp["mode"] = mode
+        extra = profile.get("xhttpExtra")
+        if isinstance(extra, str) and extra.strip():
+            with contextlib.suppress(json.JSONDecodeError):
+                xhttp["extra"] = json.loads(extra)
+        stream["xhttpSettings" if network == "xhttp" else "httpupgradeSettings"] = xhttp
+    elif network == "kcp":
+        kcp: dict[str, Any] = {}
+        header_type = str(profile.get("headerType") or "")
+        if header_type and header_type != "none":
+            kcp["header"] = {"type": header_type}
+        seed = str(profile.get("seed") or "")
+        if seed:
+            kcp["seed"] = seed
+        if kcp:
+            stream["kcpSettings"] = kcp
+    elif network in {"tcp", "raw"}:
+        header_type = str(profile.get("headerType") or "")
+        if header_type and header_type != "none":
+            header: dict[str, Any] = {"type": header_type}
+            request: dict[str, Any] = {}
+            if path:
+                request["path"] = [path]
+            if host:
+                request["headers"] = {"Host": [host]}
+            if request:
+                header["request"] = request
+            stream["tcpSettings"] = {"header": header}
+
+    return stream
+
+
+def _npv_outbound(config: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    """Turn one NPV config entry into an xray outbound, plus its protocol name."""
+    profile = config.get("v2rayProfile")
+    if not isinstance(profile, dict):
+        return None, ""
+
+    protocol = _NPV_CONFIG_TYPES.get(_to_int(profile.get("configType"), 0), "")
+    address = str(profile.get("server") or config.get("address") or "")
+    port = _to_int(profile.get("serverPort") or profile.get("port"), 0)
+    if ":" in address and not port:
+        address, port = _split_host_port(address)
+    if not address or not port:
+        return None, protocol
+
+    stream = _npv_stream_settings(profile)
+    password = str(profile.get("password") or "")
+
+    if protocol == "vmess":
+        user = {"id": password, "alterId": _to_int(profile.get("alterId"), 0)}
+        security = str(profile.get("method") or "")
+        if security and security != "none":
+            user["security"] = security
+        outbound = {
+            "protocol": "vmess",
+            "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]},
+            "streamSettings": stream,
+        }
+        return outbound, protocol
+    if protocol == "vless":
+        user = {"id": password, "encryption": str(profile.get("method") or "none")}
+        flow = str(profile.get("flow") or "")
+        if flow:
+            user["flow"] = flow
+        outbound = {
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]},
+            "streamSettings": stream,
+        }
+        return outbound, protocol
+    if protocol == "trojan":
+        outbound = {
+            "protocol": "trojan",
+            "settings": {"servers": [{"address": address, "port": port, "password": password}]},
+            "streamSettings": stream,
+        }
+        return outbound, protocol
+    return None, protocol
+
+
+def _npv_ssh_profile(config: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    """The SSH-through-payload profile an NPV ``sshConfig`` entry describes."""
+    ssh = config.get("sshConfig")
+    if not isinstance(ssh, dict):
+        return None
+    ssh_host = str(ssh.get("sshHost") or "")
+    ssh_port = _to_int(ssh.get("sshPort"), 0)
+    if not ssh_host:
+        return None
+
+    proxy_host, proxy_port = _split_host_port(str(ssh.get("httpProxy") or ""))
+    connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (ssh_host, ssh_port)
+    payload = _substitute_payload(str(ssh.get("payload") or ""), target_host=ssh_host, target_port=ssh_port)
+    password = str(ssh.get("sshPassword") or "")
+    return ConnectionProfile(
+        name=name,
+        kind=ConnectionKind.SSH_PAYLOAD,
+        source_format=decoded.format_id,
+        connect_host=connect_host,
+        connect_port=connect_port,
+        payload=payload,
+        username=str(ssh.get("sshUsername") or ""),
+        password=password or None,
+        ssh_host=ssh_host,
+        ssh_port=ssh_port,
+        sni=str(ssh.get("sni") or ""),
+        extra={
+            "source_entry": config,
+            "sshConfigType": ssh.get("sshConfigType"),
+            "httpProxy": ssh.get("httpProxy"),
+        },
+        raw=config,
+    )
+
+
+def _npv_proxy_profile(config: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    """The plain SOCKS/HTTP proxy entry an NPV config can carry instead."""
+    for key, kind in (("socksConfig", ConnectionKind.SOCKS_PROXY), ("httpConfig", ConnectionKind.HTTP_PROXY)):
+        proxy = config.get(key)
+        if not isinstance(proxy, dict):
+            continue
+        host = str(proxy.get("server") or proxy.get("host") or config.get("address") or "")
+        port = _to_int(proxy.get("serverPort") or proxy.get("port"), 0)
+        if ":" in host and not port:
+            host, port = _split_host_port(host)
+        if not host or not port:
+            return None
+        return ConnectionProfile(
+            name=name,
+            kind=kind,
+            source_format=decoded.format_id,
+            connect_host=host,
+            connect_port=port,
+            proxy_username=str(proxy.get("username") or ""),
+            proxy_password=str(proxy.get("password") or ""),
+            extra={"source_entry": config},
+            raw=config,
+        )
+    return None
+
+
+def _from_npvs(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    configs = data.get("configs")
+    profiles: list[ConnectionProfile] = []
+    unsupported: list[str] = []
+    untyped = 0
+
+    if isinstance(configs, list):
+        for index, config in enumerate(configs):
+            if not isinstance(config, dict):
+                continue
+            name = str(config.get("name") or config.get("address") or f"NPV Tunnel profile {index + 1}")
+
+            ssh_profile = _npv_ssh_profile(config, decoded, name)
+            if ssh_profile is not None:
+                profiles.append(ssh_profile)
+                continue
+
+            proxy_profile = _npv_proxy_profile(config, decoded, name)
+            if proxy_profile is not None:
+                profiles.append(proxy_profile)
+                continue
+
+            outbound, protocol = _npv_outbound(config)
+            if outbound is None:
+                if protocol:
+                    unsupported.append(protocol)
+                elif isinstance(config.get("v2rayProfile"), dict):
+                    untyped += 1
+                continue
+            profile = _profile_from_core_outbound(outbound)
+            if profile is None:
+                unsupported.append(protocol or "unknown")
+                continue
+            profile.name = name
+            profile.source_format = decoded.format_id
+            profile.raw = config
+            # REALITY keeps its server name outside tlsSettings, where the
+            # reverse-mapper does not look, so the source entry's SNI wins.
+            source_sni = str(config.get("v2rayProfile", {}).get("sni") or "")
+            if source_sni:
+                profile.sni = source_sni
+            profiles.append(profile)
+
+    if not profiles and isinstance(data.get("links"), list):
+        profiles = build_profiles_from_text("\n".join(str(link) for link in data["links"]))
+
+    if not profiles:
+        if unsupported:
+            raise ProfileError(
+                "This NPV Tunnel config only carries "
+                + ", ".join(sorted(set(unsupported)))
+                + " entries, which TunnelConnect cannot run yet."
+            )
+        if untyped:
+            raise ProfileError(
+                "This NPV Tunnel config carries a V2Ray profile without the protocol number "
+                "(configType) that says whether it is VMess, VLESS, Trojan or Shadowsocks, so it "
+                "cannot be mapped without guessing."
+            )
+        raise ProfileError("This NPV Tunnel config has no server fields TunnelConnect can use.")
+    return profiles
+
 
 
 def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
@@ -953,6 +1232,7 @@ def _from_tls(decoded: DecodedConfig) -> list[ConnectionProfile]:
 
 _BUILDERS = {
     "http_custom": _from_http_custom,
+    "npvs": _from_npvs,
     "ssc": _from_ssc,
     "dark_tunnel": _from_dark_tunnel,
     "tls": _from_tls,
