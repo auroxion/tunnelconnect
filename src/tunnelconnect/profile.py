@@ -402,14 +402,16 @@ def _find_embedded_v2ray(
 
 
 def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
-    config = decoded.data.get("config", {}) if isinstance(decoded.data, dict) else {}
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    main = data.get("config") if isinstance(data.get("config"), dict) else {}
+    extra = [item for item in (data.get("extra_profiles") or []) if isinstance(item, dict)]
     profiles: list[ConnectionProfile] = []
-    name = str(config.get("name") or "HTTP Custom profile")
+    name = str(main.get("name") or "HTTP Custom profile")
 
     v2ray_profile = None
-    if _to_bool(config.get("v2rayEnabled")):
+    if _to_bool(main.get("v2rayEnabled")):
         v2ray_profile = _try_parse_embedded_v2ray(
-            config.get("v2rayConfig"), source_format=decoded.format_id, raw=decoded.data
+            main.get("v2rayConfig"), source_format=decoded.format_id, raw=decoded.data
         )
     if v2ray_profile is None:
         v2ray_profile = _find_embedded_v2ray(decoded.data, source_format=decoded.format_id, raw=decoded.data)
@@ -417,6 +419,21 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
         v2ray_profile.name = name if name != "HTTP Custom profile" else v2ray_profile.name
         profiles.append(v2ray_profile)
 
+    # One config per profile in the file: a newer .hc can carry several, and
+    # dropping all but the first would lose servers the file asks for.
+    for config in [main, *extra]:
+        profile = _http_custom_connection(config, decoded)
+        if profile is not None:
+            profiles.append(profile)
+
+    if not profiles:
+        raise ProfileError("HTTP Custom config has no usable SSH, proxy, or V2Ray fields.")
+    return profiles
+
+
+def _http_custom_connection(config: dict[str, Any], decoded: DecodedConfig) -> ConnectionProfile | None:
+    """The SSH-through-payload profile a single HTTP Custom config describes."""
+    name = str(config.get("name") or "HTTP Custom profile")
     ssh_field = config.get("sshField", "")
     parsed_ssh = _parse_ssh_field(str(ssh_field)) if ssh_field else None
     proxy_field = str(config.get("proxy", ""))
@@ -426,49 +443,43 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
         ssh_host, ssh_port, username, password = parsed_ssh
         connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (ssh_host, ssh_port)
         payload = _substitute_payload(str(config.get("payload", "")), target_host=ssh_host, target_port=ssh_port)
-        profiles.append(
-            ConnectionProfile(
-                name=name,
-                kind=ConnectionKind.SSH_PAYLOAD,
-                source_format=decoded.format_id,
-                connect_host=connect_host,
-                connect_port=connect_port,
-                payload=payload,
-                username=username,
-                password=password,
-                **_ssh_auth_fields(config),
-                **_ssh_forward_fields(config),
-                ssh_host=ssh_host,
-                ssh_port=ssh_port,
-                sni=str(config.get("sni", "")),
-                extra={
-                    "source_config": config,
-                    "dnsResolver": config.get("dnsResolver"),
-                    "slowDnsEnabled": config.get("slowDnsEnabled"),
-                    "slowDnsServer": config.get("slowDnsServer"),
-                    "slowDnsPublicKey": config.get("slowDnsPublicKey"),
-                    "connectionMode": config.get("connectionMode"),
-                    "udp_helper_command": config.get("udp_helper_command") or config.get("udpHelperCommand"),
-                },
-                raw=decoded.data,
-            )
-        )
-    elif proxy_host and not profiles:
-        profiles.append(
-            ConnectionProfile(
-                name=name,
-                kind=ConnectionKind.SOCKS_PROXY,
-                source_format=decoded.format_id,
-                connect_host=proxy_host,
-                connect_port=proxy_port,
-                extra={"source_config": config, "connectionMode": config.get("connectionMode")},
-                raw=decoded.data,
-            )
+        return ConnectionProfile(
+            name=name,
+            kind=ConnectionKind.SSH_PAYLOAD,
+            source_format=decoded.format_id,
+            connect_host=connect_host,
+            connect_port=connect_port,
+            payload=payload,
+            username=username,
+            password=password,
+            **_ssh_auth_fields(config),
+            **_ssh_forward_fields(config),
+            ssh_host=ssh_host,
+            ssh_port=ssh_port,
+            sni=str(config.get("sni", "")),
+            extra={
+                "source_config": config,
+                "dnsResolver": config.get("dnsResolver"),
+                "slowDnsEnabled": config.get("slowDnsEnabled"),
+                "slowDnsServer": config.get("slowDnsServer"),
+                "slowDnsPublicKey": config.get("slowDnsPublicKey"),
+                "connectionMode": config.get("connectionMode"),
+                "udp_helper_command": config.get("udp_helper_command") or config.get("udpHelperCommand"),
+            },
+            raw=decoded.data,
         )
 
-    if not profiles:
-        raise ProfileError("HTTP Custom config has no usable SSH, proxy, or V2Ray fields.")
-    return profiles
+    if proxy_host:
+        return ConnectionProfile(
+            name=name,
+            kind=ConnectionKind.SOCKS_PROXY,
+            source_format=decoded.format_id,
+            connect_host=proxy_host,
+            connect_port=proxy_port,
+            extra={"source_config": config, "connectionMode": config.get("connectionMode")},
+            raw=decoded.data,
+        )
+    return None
 
 
 def _ssc_item_to_outbound(item: dict[str, Any], kind: ConnectionKind) -> dict[str, Any]:

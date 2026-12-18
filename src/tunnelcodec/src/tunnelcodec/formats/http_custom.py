@@ -25,6 +25,7 @@ from Crypto.Cipher import AES, ChaCha20
 from Crypto.Util.Padding import unpad
 
 from tunnelcodec.exceptions import DecodingError
+from tunnelcodec.formats import http_custom_hcx4
 from tunnelcodec.formats.base import DecodedConfig, FormatDecoder
 
 _CHACHA_KEYS: list[bytes] = [
@@ -276,7 +277,7 @@ def _unwrap_outer_hex(data: bytes) -> str | None:
     latin = _latin_bytes(data)
     key = bytes.fromhex(_ENTRY_XOR_KEY_HEX)
     key_len = len(key)
-    for cut in range(0, 9):
+    for cut in range(9):
         body = latin[: len(latin) - cut] if cut else latin
         if not body:
             continue
@@ -499,7 +500,7 @@ def _hccfg_manifest(data: bytes) -> dict[str, Any] | None:
     for candidate in (data, latin):
         if len(candidate) < _HCCFG_NONCE_BYTES + _HCCFG_TAG_BYTES + 2:
             continue
-        for cut in range(0, 9):
+        for cut in range(9):
             body = candidate[: len(candidate) - cut] if cut else candidate
             if len(body) <= _HCCFG_NONCE_BYTES + _HCCFG_TAG_BYTES:
                 continue
@@ -708,6 +709,13 @@ class HttpCustomFormat(FormatDecoder):
         modern = _decode_hccfg(data, self.format_id, self.format_label)
         if modern is not None:
             return modern
+
+        # The newest generation (builds 899, 934 and 942) is a different
+        # container again, and says so with its own error when it opens but
+        # cannot be read - a password-protected file, say.
+        newest = http_custom_hcx4.decode(data)
+        if newest is not None:
+            return newest
 
         raise DecodingError("Could not recover the outer payload envelope.", format_name=self.format_id)
 
