@@ -225,6 +225,10 @@ class SessionController(QObject):
         self._privileged = PrivilegedSession(self.log_line)
         self._busy = False
         self._endpoint: tuple[str, int] | None = None
+        # The interface the helper reported for the tunnel that is up. Windows
+        # can give the adapter a name other than the one asked for, and the
+        # health probe has to look for the one that exists.
+        self._interface = TUN_INTERFACE
         self._endpoint_event = threading.Event()
         self._connector_error = ""
         self._monitor_stop = threading.Event()
@@ -659,10 +663,11 @@ class SessionController(QObject):
             if session != self._session:
                 self._privileged.stop_tunnel(generation=session)
                 return None
+            self._interface = self._privileged.tunnel_interface or TUN_INTERFACE
             self.log_line(f"tunnel is up: {detail}")
 
             self._emit(self.stage, "health")
-            health = check_through_tun()
+            health = check_through_tun(interface=self._interface)
             if session != self._session:
                 self._privileged.stop_tunnel(generation=session)
                 return None
@@ -673,7 +678,7 @@ class SessionController(QObject):
                 if session != self._session:
                     self._privileged.stop_tunnel(generation=session)
                     return None
-                health = check_through_tun()
+                health = check_through_tun(interface=self._interface)
                 if session != self._session:
                     self._privileged.stop_tunnel(generation=session)
                     return None
@@ -787,6 +792,7 @@ class SessionController(QObject):
     def _teardown(self) -> None:
         """Tunnel and rules down first, then the connector under them."""
         self._stop_monitor()
+        self._interface = TUN_INTERFACE
         detail = self._privileged.stop_tunnel()
         if detail:
             self.log_line(f"tunnel down: {detail}")
@@ -841,7 +847,7 @@ class SessionController(QObject):
                             name="tunnelconnect-retry",
                         ).start()
                     return
-                health = check_through_tun()
+                health = check_through_tun(interface=self._interface)
                 if session != self._session:
                     return
                 if health.ok:

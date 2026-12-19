@@ -181,6 +181,7 @@ class PrivilegedSession:
         self._process: subprocess.Popen[str] | None = None
         self._offset = 0
         self._ever_started = False
+        self._last_event: dict = {}
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -282,6 +283,7 @@ class PrivilegedSession:
                 if event.get("event") == "error":
                     raise PrivilegeError("privileged step failed", str(event.get("reason", "")))
                 if event.get("event") == expect:
+                    self._last_event = dict(event)
                     return str(event.get("detail", ""))
             if not self.running():
                 raise PrivilegeError(
@@ -310,6 +312,15 @@ class PrivilegedSession:
             # take down the tunnel its successor is running.
             job["generation"] = generation
         return self.send(job, expect="ready")
+
+    @property
+    def tunnel_interface(self) -> str:
+        """The interface the helper reported for the tunnel it just brought up.
+
+        Empty when the helper did not name one, which is every platform whose
+        tunnel keeps the name it was asked for.
+        """
+        return str(self._last_event.get("interface", "") or "")
 
     def stop_tunnel(self, timeout: float = _STOP_TIMEOUT, *, generation: int | None = None) -> str:
         if not self.running():

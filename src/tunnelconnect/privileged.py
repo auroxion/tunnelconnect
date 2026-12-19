@@ -655,7 +655,10 @@ class _Helper:
                     "the tunnel is up but DNS could not be moved into it: " + dns_message
                 )
             self.status.emit("dns", detail=dns_message)
-            self.status.emit("ready", detail=ready_detail)
+            # The name goes in the event, not only in the detail: Windows may
+            # give the adapter a different name from the one asked for, and the
+            # health probe has to look for the adapter that exists.
+            self.status.emit("ready", detail=ready_detail, interface=interface)
         except _Abandoned as exc:
             self.status.log(f"start abandoned: {exc}")
             self._stop()
