@@ -222,6 +222,7 @@ class SessionController(QObject):
         self._settings: dict[str, object] = {}
         self._session = 0
         self._connector: BaseConnector | None = None
+        self._load_threads: list[threading.Thread] = []
         self._privileged = PrivilegedSession(self.log_line)
         self._busy = False
         self._endpoint: tuple[str, int] | None = None
@@ -295,22 +296,44 @@ class SessionController(QObject):
         profile = self.current()
         self._settings["selected"] = storage.profile_key(profile) if profile is not None else None
 
+    def _start_load_thread(self, worker, name: str) -> None:
+        """Run an import off the UI thread, but keep it joinable.
+
+        The import is what puts profiles on disk. A daemon thread that is still
+        decoding when the window closes takes the whole import with it, and the
+        next launch comes up with nothing, so the thread is remembered and
+        joined at shutdown.
+        """
+        thread = threading.Thread(target=worker, daemon=True, name=name)
+        self._load_threads.append(thread)
+        thread.start()
+
+    def _wait_for_imports(self, timeout: float = 3.0) -> None:
+        """Let an import that is already running finish and save."""
+        for thread in list(self._load_threads):
+            if thread.is_alive():
+                thread.join(timeout=timeout)
+        self._load_threads = [thread for thread in self._load_threads if thread.is_alive()]
+
     def _persist(self) -> None:
-        """Save the profile list off the UI thread; never fatal."""
+        """Save the profile list before returning; never fatal.
+
+        This used to run on a daemon thread. A daemon thread is killed with the
+        process, so a save that had not run yet was lost when the window closed,
+        and the next launch found nothing: the import had happened in memory and
+        never reached the disk. The write is a few milliseconds, so it happens
+        here, where nothing can exit in the middle of it.
+        """
         profiles = list(self.profiles)
         settings = dict(self._settings)
         deleted = tuple(self._deletions)
-
-        def worker() -> None:
-            try:
-                storage.save_state_merged(settings=settings, profiles=profiles, deleted_keys=deleted)
-            except Exception as exc:
-                self.log_line(f"could not save the profile list: {exc}")
-                return
-            for key in deleted:
-                self._deletions.discard(key)
-
-        threading.Thread(target=worker, daemon=True, name="tunnelconnect-save").start()
+        try:
+            storage.save_state_merged(settings=settings, profiles=profiles, deleted_keys=deleted)
+        except Exception as exc:
+            self.log_line(f"could not save the profile list: {exc}")
+            return
+        for key in deleted:
+            self._deletions.discard(key)
 
     def set_profiles(self, profiles: list[ConnectionProfile], selected: int = 0) -> None:
         self.profiles = list(profiles)
@@ -319,6 +342,10 @@ class SessionController(QObject):
         self._emit(self.profiles_changed)
         if not self.is_active():
             self._emit(self.ready, facts_line(self.current()))
+        # Replacing the list is a change like any other. Without this, a caller
+        # that set the list wholesale left nothing on disk and the next launch
+        # came up empty.
+        self._persist()
 
     def current(self) -> ConnectionProfile | None:
         if 0 <= self.selected < len(self.profiles):
@@ -484,7 +511,7 @@ class SessionController(QObject):
             added = self.add_profiles(loaded)
             self.log_line(f"{added} new profile(s) added, {len(self.profiles)} loaded")
 
-        threading.Thread(target=worker, daemon=True, name="tunnelconnect-load").start()
+        self._start_load_thread(worker, "tunnelconnect-load")
 
     def load_text(self, text: str) -> None:
         from tunnelconnect.loader import load_from_text
@@ -498,7 +525,7 @@ class SessionController(QObject):
             added = self.add_profiles(result.profiles)
             self.log_line(f"decoded pasted text as {result.source_label}: {added} new profile(s)")
 
-        threading.Thread(target=worker, daemon=True, name="tunnelconnect-load-text").start()
+        self._start_load_thread(worker, "tunnelconnect-load-text")
 
     # -- state ---------------------------------------------------------------
 
@@ -919,6 +946,9 @@ class SessionController(QObject):
 
     def shutdown(self) -> None:
         """Blocking teardown for app exit: leave no rules and no interface behind."""
+        # An import still decoding would be lost with the process, and with it
+        # every profile it had not saved yet.
+        self._wait_for_imports()
         self._retry_cancel.set()
         self._retrying = False
         self._session += 1
