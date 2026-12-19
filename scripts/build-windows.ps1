@@ -68,6 +68,17 @@ if ($LASTEXITCODE -ne 0) { Fail "the build is missing something it must carry (s
 .\dist\TunnelConnect\TunnelConnect.exe --smoke
 if ($LASTEXITCODE -ne 0) { Fail "the built app could not build its window (see the lines above)." "Delete dist and build, then run this script again" }
 
+# The codec's command line travels with the same executable, so a terminal can
+# ask a release what a config holds. Start-Process is used because PowerShell
+# does not wait for a windowless executable on its own, and the wait is bounded
+# so a router that fell through to the window could never hang the build.
+$codecCheck = Start-Process -FilePath ".\dist\TunnelConnect\TunnelConnect.exe" -ArgumentList "formats" -NoNewWindow -PassThru
+if (-not $codecCheck.WaitForExit(120000)) {
+    $codecCheck.Kill()
+    Fail "the built app did not return from its codec command line, so it probably opened a window for it." "Run: .\dist\TunnelConnect\TunnelConnect.exe formats"
+}
+if ($codecCheck.ExitCode -ne 0) { Fail "the built app's codec command line failed with exit $($codecCheck.ExitCode)." "Run: .\dist\TunnelConnect\TunnelConnect.exe formats" }
+
 # The version lives in one place: the package itself.
 $version = (Select-String -Path src\tunnelconnect\__init__.py -Pattern '^__version__ = "(.+)"').Matches[0].Groups[1].Value
 

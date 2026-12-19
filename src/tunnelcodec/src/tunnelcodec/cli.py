@@ -198,9 +198,9 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     return _EXIT_OK if failed == 0 else _EXIT_PARTIAL_FAILURE
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(prog: str = "tunnelcodec") -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="tunnelcodec",
+        prog=prog,
         description=(
             "Decode proprietary VPN/SSH-tunnel client configuration files "
             "(HTTP Custom, EHI/HTTP Injector, NPV Tunnel, SSC, Dark Tunnel) "
@@ -236,7 +236,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     decode_parser.add_argument(
         "--no-fallback", action="store_true",
-        help="disable trying every other format if the detected/forced one fails to decode.",
+        help="do not try every decoder when the file names no format of its own.",
     )
     decode_parser.set_defaults(func=_cmd_decode)
 
@@ -264,16 +264,21 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     batch_parser.add_argument(
         "--no-fallback", action="store_true",
-        help="disable trying every other format if the detected/forced one fails to decode.",
+        help="do not try every decoder when the file names no format of its own.",
     )
     batch_parser.set_defaults(func=_cmd_batch)
 
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, prog: str = "tunnelcodec") -> int:
+    """Run the codec command line.
+
+    ``prog`` only changes the name in ``--help`` and usage errors, so the same
+    commands read correctly when the app's own executable carries them.
+    """
     _configure_stdout_utf8()
-    parser = _build_parser()
+    parser = _build_parser(prog)
     args = parser.parse_args(argv)
     _configure_logging(args.verbose)
 

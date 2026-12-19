@@ -158,6 +158,19 @@ A config can also be opened from outside the app: `tunnelconnect profile.tls` im
 
 The AppImage ships a desktop entry and a shared-mime-info definition for the same types, and it never claims them: nothing calls `xdg-mime default`, and TunnelConnect is not made the default handler for anything. The desktop offers it in **Open with** only once the image is integrated (for example with AppImageLauncher), or after extracting the image and running `update-mime-database` over its `usr/share/mime`. Where neither has happened, `tunnelconnect profile.tls` opens the file the same way.
 
+### From a terminal
+
+The same executable that opens the window also carries the codec's own command line, so a build can be asked what a config file holds without a Python install:
+
+```bash
+tunnelconnect decode profile.hc            # print the decoded config as JSON
+tunnelconnect decode profile.hc --compact  # one line, for scripts
+tunnelconnect formats                      # list what this build can read
+tunnelconnect batch ./configs -r           # decode every config in a directory
+```
+
+`TunnelConnect.exe` on Windows and the AppImage on Linux work the same way: `TunnelConnect.exe decode profile.hc`, `./TunnelConnect-1.1.0-x86_64.AppImage formats`. A bare `tunnelconnect`, a config path, or any app option still opens the window, so double-clicking a file and `tunnelconnect profile.tls` behave exactly as before. On Windows the release executable is built without a console of its own: started from cmd or PowerShell it attaches to that window to print, and the shell does not wait for it, so use `start /wait` when a script needs the exit code.
+
 TunnelConnect recognizes these codec formats:
 
 | Format              | Typical inputs                                        |

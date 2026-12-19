@@ -18,4 +18,10 @@ uv sync --frozen --group build --no-editable --python "${PYTHON_VERSION}" --rein
 .venv/bin/python -m PyInstaller --noconfirm --distpath dist --workpath build \
   packaging/pyinstaller/tunnelconnect.spec
 ./dist/TunnelConnect/TunnelConnect --selftest
+# The codec's command line travels with the same executable: this proves the
+# frozen build still answers to it, and that a command never opens a window.
+./dist/TunnelConnect/TunnelConnect formats | grep -q slipnet || {
+  echo "the built app did not answer its codec command line (formats)" >&2
+  exit 1
+}
 bash packaging/appimage/build-appimage.sh

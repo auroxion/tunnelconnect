@@ -13,7 +13,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from tunnelconnect import __version__, bundled, lifetime, opening
+from tunnelconnect import __version__, bundled, codec_cli, lifetime, opening
 from tunnelconnect.qt.icons import (  # noqa: F401 - re-exported for callers and tests
     TRAY_SIZES,
     TRAY_STATE_COLOURS,
@@ -248,6 +248,13 @@ def run(argv: list[str] | None = None) -> int:
         from tunnelconnect.privileged import main as helper_main
 
         return helper_main(rest)
+    # The codec's command line travels with the executable: a terminal can ask
+    # this build what a config file holds. Everything that is not a codec
+    # subcommand - no arguments, an app option, a file path - still opens the
+    # window exactly as before.
+    codec_exit = codec_cli.maybe_run(arguments)
+    if codec_exit is not None:
+        return codec_exit
     # ``--smoke`` builds everything a launch builds and leaves immediately. It
     # exists because ``--selftest`` only inspects the bundle: it never
     # constructs the window, so a build that crashed on the first line of
