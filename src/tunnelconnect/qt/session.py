@@ -229,6 +229,11 @@ class SessionController(QObject):
         # can give the adapter a name other than the one asked for, and the
         # health probe has to look for the one that exists.
         self._interface = TUN_INTERFACE
+        # True only between a helper reporting the tunnel up and the teardown
+        # that takes it down. Without it a teardown that ran before the helper
+        # ever started still logged "tunnel down", above the connector failure
+        # that was the actual news.
+        self._tunnel_up = False
         self._endpoint_event = threading.Event()
         self._connector_error = ""
         self._monitor_stop = threading.Event()
@@ -670,6 +675,7 @@ class SessionController(QObject):
                 self._privileged.stop_tunnel(generation=session)
                 return None
             self._interface = self._privileged.tunnel_interface or TUN_INTERFACE
+            self._tunnel_up = True
             self.log_line(f"tunnel is up: {detail}")
 
             self._emit(self.stage, "health")
@@ -799,9 +805,14 @@ class SessionController(QObject):
         """Tunnel and rules down first, then the connector under them."""
         self._stop_monitor()
         self._interface = TUN_INTERFACE
+        was_up, self._tunnel_up = self._tunnel_up, False
         detail = self._privileged.stop_tunnel()
-        if detail:
-            self.log_line(f"tunnel down: {detail}")
+        if was_up:
+            self.log_line(f"tunnel down: {detail or 'the tunnel is down'}")
+        elif detail:
+            # Nothing was up, so nothing came down. Saying "tunnel down" here
+            # read as a teardown of a tunnel the log had just reported starting.
+            self.log_line(f"nothing to tear down: {detail}")
         self._stop_connector_process()
 
     def _stop_connector(self) -> None:

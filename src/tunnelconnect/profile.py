@@ -906,6 +906,32 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
     return profiles
 
 
+def _transport_tls(config: dict[str, Any]) -> tuple[bool, str, bool]:
+    """Whether this config asks for TLS, and the name to ask for it with.
+
+    HTTP Custom keeps this in ``connection_settings``: ``methods`` lists what the
+    client may use, and ``SSL`` in that list means the payload and the SSH
+    handshake both travel inside a TLS session. The app ignored it and wrote the
+    payload in the clear, which a TLS endpoint answers with "the plain HTTP
+    request was sent to HTTPS port".
+    """
+    settings = config.get("connection_settings")
+    settings = settings if isinstance(settings, dict) else {}
+    modern = config.get("modern")
+    modern = modern if isinstance(modern, dict) else {}
+    methods = [str(method).strip().lower() for method in (settings.get("methods") or [])]
+    tls = (
+        "ssl" in methods
+        or "tls" in methods
+        or bool(settings.get("tls"))
+        or bool(modern.get("tls"))
+        or str(settings.get("sshTransport", "")).lower() in {"ssl", "tls"}
+    )
+    sni = str(config.get("sni") or settings.get("sni") or modern.get("sni") or "")
+    bypass = bool(settings.get("sslBypass") or config.get("sslBypass"))
+    return tls, sni, bypass
+
+
 def _http_custom_connection(
     config: dict[str, Any], decoded: DecodedConfig, *, proxy_only: bool = True
 ) -> ConnectionProfile | None:
@@ -920,6 +946,7 @@ def _http_custom_connection(
         ssh_host, ssh_port, username, password = parsed_ssh
         connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (ssh_host, ssh_port)
         payload = _substitute_payload(str(config.get("payload", "")), target_host=ssh_host, target_port=ssh_port)
+        tls, sni, ssl_bypass = _transport_tls(config)
         return ConnectionProfile(
             name=name,
             kind=ConnectionKind.SSH_PAYLOAD,
@@ -933,9 +960,11 @@ def _http_custom_connection(
             **_ssh_forward_fields(config),
             ssh_host=ssh_host,
             ssh_port=ssh_port,
-            sni=str(config.get("sni", "")),
+            tls=tls,
+            sni=sni,
             extra={
                 "source_config": config,
+                "ssl_bypass": ssl_bypass,
                 "dnsResolver": config.get("dnsResolver"),
                 "slowDnsEnabled": config.get("slowDnsEnabled"),
                 "slowDnsServer": config.get("slowDnsServer"),

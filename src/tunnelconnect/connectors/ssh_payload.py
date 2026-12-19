@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -27,6 +29,10 @@ from tunnelconnect.profile import ConnectionKind, ConnectionProfile, _sanitize_d
 
 _CHAIN_STARTUP_GRACE_SECONDS = 1.5
 _TCP_CONNECT_TIMEOUT_SECONDS = 15.0
+#: Ports that mean TLS when the config says nothing about it. A payload
+#: written in the clear to one of these is refused by any real TLS endpoint.
+_TLS_PORTS = frozenset({443, 8443, 2053, 2083, 2087, 2096})
+
 _PAYLOAD_RESPONSE_READ_TIMEOUT_SECONDS = 3.0
 _PAYLOAD_RESPONSE_MAX_BYTES = 4096
 _GATEWAY_BODY_PREVIEW_BYTES = 512
@@ -208,6 +214,14 @@ class SshPayloadConnector(BaseConnector):
             (dial_host, profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
         )
         self._raw_socket = sock
+
+        # Before anything is written: a payload sent in the clear to a TLS port
+        # is answered with "the plain HTTP request was sent to HTTPS port", and
+        # the SSH handshake after it would be refused the same way.
+        if self._wants_tls():
+            sock = self._start_tls(sock, lambda: socket.create_connection(
+                (dial_host, profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS))
+            self._raw_socket = sock
 
         if profile.payload:
             self._send_payload_and_drain_response(sock)
@@ -421,6 +435,61 @@ class SshPayloadConnector(BaseConnector):
                 threading.Thread(target=_relay_socket_like, args=(channel, remote), daemon=True).start()
             except (OSError, ChannelOpenError):
                 channel.close()
+
+    def _wants_tls(self) -> bool:
+        """Whether this profile's payload and SSH handshake travel inside TLS.
+
+        The config says so when it lists SSL among its methods; that is read into
+        ``profile.tls``. When it says nothing, a TLS port decides: writing a
+        plain payload to port 443 is what produced a Cloudflare 400 four times
+        over, and a config that really wanted plain HTTP on that port would be
+        the odd one out.
+        """
+        if self.profile.tls:
+            return True
+        return int(self.profile.connect_port or 0) in _TLS_PORTS
+
+    def _start_tls(self, sock: socket.socket, connect) -> ssl.SSLSocket:
+        """Wrap the socket, asking for the configured name first and the host second.
+
+        A config's SNI is often stale: one of these asks for a name its front
+        host does not serve and the handshake is refused, while the same host
+        answers happily for its own name. Trying the host after the configured
+        name turns that from a dead config into a working one, and the log says
+        which name was used.
+        """
+        host = self.profile.connect_host
+        names = [self.profile.sni] if self.profile.sni else []
+        if host and host not in names:
+            names.append(host)
+        names = names or [host]
+        why = "the config asks for SSL" if self.profile.tls else f"port {self.profile.connect_port} is a TLS port"
+        bypass = bool(self.profile.extra.get("ssl_bypass")) if isinstance(self.profile.extra, dict) else False
+        context = ssl.create_default_context()
+        if bypass:
+            # The config asks for the certificate to be ignored; the session is
+            # there to reach the front host, not to authenticate it.
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            self.log("stage=tls: certificate verification is off, because this config asks for that")
+        last_error: Exception | None = None
+        for index, name in enumerate(names):
+            self.log(f"stage=tls: starting TLS with {name} ({why}); payload and SSH travel inside it")
+            try:
+                return context.wrap_socket(sock, server_hostname=name)
+            except (ssl.SSLError, OSError) as exc:
+                last_error = exc
+                with contextlib.suppress(Exception):
+                    sock.close()
+                if index + 1 < len(names):
+                    self.log(f"stage=tls: {name} was refused ({exc}); trying {names[index + 1]}")
+                    sock = connect()
+                    continue
+                break
+        raise ConnectorError(
+            f"stage=tls: no TLS session with {', '.join(names)} ({last_error}); nothing was sent, so the "
+            "payload and the SSH handshake were not attempted"
+        ) from last_error
 
     def _send_payload_and_drain_response(self, sock: socket.socket) -> None:
         self.log("stage=gateway_payload: sending injector payload ...")
