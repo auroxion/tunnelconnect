@@ -25,6 +25,12 @@ from tunnelcodec.formats.base import DecodedConfig, FormatDecoder
 _BLOCK_PERMUTATION = (0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11)
 _ROUNDS = 2
 
+#: The app also exports a single profile as a link rather than a file. The
+#: scheme names the variant and the rest is standard base64 over the same JSON
+#: object the file would hold: an SSH endpoint, its payload, and the optional
+#: proxy and DNS settings. These carry no white-box layer at all.
+_LINK_SCHEMES = ("npvt-ssh://", "npvt://")
+
 
 @functools.lru_cache(maxsize=1)
 def _load_tables() -> tuple[Any, Any, Any, Any]:
@@ -107,10 +113,37 @@ class NpvTunnelFormat(FormatDecoder):
     extensions = (".npvt",)
 
     def sniff(self, data: bytes) -> bool:
-        return data.startswith((b"NPVTSUB1", b"NPVT1"))
+        head = data.lstrip()
+        return head.startswith((b"NPVTSUB1", b"NPVT1", b"npvt-ssh://", b"npvt://"))
+
+    def _decode_link(self, text: str, scheme: str) -> DecodedConfig:
+        encoded = text[len(scheme) :].strip()
+        if remainder := len(encoded) % 4:
+            encoded += "=" * (4 - remainder)
+        try:
+            payload = base64.b64decode(encoded)
+            parsed = json.loads(payload.decode("utf-8"))
+        except Exception as exc:
+            raise DecodingError(
+                f"This is an {scheme} link, but its base64 payload is not the JSON object one carries.",
+                format_name=self.format_id,
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise DecodingError(
+                f"This is an {scheme} link, but its payload is not a JSON object.",
+                format_name=self.format_id,
+            )
+        return DecodedConfig(
+            format_id=self.format_id,
+            format_label=self.format_label,
+            data={**parsed, "link_scheme": scheme.rstrip(":/")},
+        )
 
     def decode(self, data: bytes) -> DecodedConfig:
         text = data.decode("utf-8", errors="ignore").strip()
+        for scheme in _LINK_SCHEMES:
+            if text.lower().startswith(scheme):
+                return self._decode_link(text, scheme)
         if text.startswith("NPVTSUB1"):
             text = text[len("NPVTSUB1") :].strip()
         elif text.startswith("NPVT1"):

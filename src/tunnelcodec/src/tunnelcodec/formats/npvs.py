@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import hashlib
 import hmac
 import json
@@ -54,6 +55,15 @@ from tunnelcodec.formats.base import DecodedConfig, FormatDecoder
 _OPEN_MARKER = b"NPVO1"
 _LEGACY_MARKERS = (b"NPVT1", b"NPVTSUB1")
 _MAGIC = b"NPVS"
+
+#: The older .npv4 export is not a container at all: it is one line of five
+#: fields separated by ``]``, each base64. The first field is a small JSON
+#: header (an id, the root/store flags, and whether a password was set), the
+#: second and fourth are 16-character salts, and the third and fifth are the
+#: payload. Every public sample found so far was exported with a password, so
+#: the payload cannot be opened without it.
+_LEGACY_SEPARATOR = b"]"
+_LEGACY_PART_COUNT = 5
 
 _GEN1_VERSIONS = (0, 1)
 _GEN2_VERSION = 5
@@ -613,6 +623,35 @@ def _field_text(raw: bytes) -> Any:
     return text
 
 
+def _legacy_container_message(data: bytes) -> str | None:
+    """Say what the ``]``-delimited legacy .npv4 export is, or None if it is not one.
+
+    Reading the header is enough to say whether the payload needs a password,
+    which is the difference between a file this decoder could open later and
+    one it never can without the exporter's password. The payload itself is
+    not decrypted here: the samples that exist are all password-protected.
+    """
+    parts = data.strip().split(_LEGACY_SEPARATOR)
+    if len(parts) != _LEGACY_PART_COUNT:
+        return None
+    header_text = parts[0].strip()
+    if len(header_text) % 4:
+        header_text += b"=" * (4 - len(header_text) % 4)
+    with contextlib.suppress(Exception):
+        header = json.loads(base64.b64decode(header_text).decode("utf-8"))
+        if isinstance(header, dict) and {"id", "usePassword"} <= set(header):
+            if header.get("usePassword"):
+                return (
+                    "This is a legacy NPV Tunnel .npv4 export, and it was saved with a password: "
+                    "the payload is encrypted with that password, which the file does not carry."
+                )
+            return (
+                "This is a legacy NPV Tunnel .npv4 export without a password. Its payload "
+                "encryption is not implemented here, so the container is recognised but not opened."
+            )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Public decoder
 # ---------------------------------------------------------------------------
@@ -653,6 +692,9 @@ class NpvsFormat(FormatDecoder):
             )
 
         if not head.startswith(_MAGIC):
+            legacy = _legacy_container_message(data)
+            if legacy is not None:
+                raise DecodingError(legacy, format_name=self.format_id)
             raise DecodingError(
                 "Not an NPV Tunnel container: the file starts with neither NPVS nor NPVO1.",
                 format_name=self.format_id,

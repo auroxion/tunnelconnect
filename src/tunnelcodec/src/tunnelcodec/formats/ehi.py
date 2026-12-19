@@ -147,6 +147,23 @@ def _xxtea_decrypt(data: bytes, key: bytes) -> bytes:
     return decrypted[:length] if 0 < length <= n * 4 else decrypted.rstrip(b"\x00")
 
 
+def _container_version(data: bytes) -> str:
+    """The app version the container names, for saying which one this is.
+
+    The header carries it as a length-prefixed UTF field; a file that is not
+    an .ehi has nothing there, and an empty string is the answer then.
+    """
+    with contextlib.suppress(struct.error, IndexError, UnicodeDecodeError):
+        stream = io.BytesIO(data)
+        for _ in range(2):
+            length = struct.unpack(">H", stream.read(2))[0]
+            value = stream.read(length).decode("utf-8")
+            if _ == 1:
+                return value
+            stream.read(8)
+    return ""
+
+
 def _parse_container(data: bytes) -> bytes | None:
     try:
         stream = io.BytesIO(data)
@@ -227,8 +244,13 @@ class EhiFormat(FormatDecoder):
                     break
 
         if not config:
+            version = _container_version(data)
+            named = f" from HTTP Injector {version}" if version else ""
             raise DecodingError(
-                "Failed to decrypt the outer envelope with any known IV.", format_name=self.format_id
+                f"This .ehi comes{named}, but its outer layer does not open with the key set this "
+                "decoder carries: those keys were recovered from a different app version, and the "
+                "key for this one has to come from its APK.",
+                format_name=self.format_id,
             )
 
         target_salt = config.get("configSalt", "EVZJNI")
