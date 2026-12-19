@@ -132,7 +132,11 @@ def check_through_tun(
     """
     started = time.monotonic()
     if not interface_present(interface):
-        return HealthResult(False, None, "tunnel_down", f"the {interface} interface is gone; sing-box is not running")
+        # The interface is the only thing this check looked at, and the core that
+        # owns it is not always the one the user picked: an xray or v2ray profile
+        # still runs sing-box as the tunnel device. Naming sing-box here read as
+        # "the core is down" when the core was running and the device was gone.
+        return HealthResult(False, None, "tunnel_down", f"the {interface} interface is gone; the tunnel device is not running")
     route_ok, route_detail = route_present(interface)
     if not route_ok:
         return HealthResult(False, None, "route_missing", f"traffic is not routed through the tunnel: {route_detail}")
