@@ -12,11 +12,10 @@ Two probes exist because there are two ways this app can be connected:
 from __future__ import annotations
 
 import socket
-import ssl
 import time
 from dataclasses import dataclass
 
-from tunnelconnect import resolver
+from tunnelconnect import probe, resolver
 from tunnelconnect.tun import TUN_INTERFACE, interface_present, route_present
 
 
@@ -103,37 +102,28 @@ def dns_query_by_address(
 
 def _http_round_trip(timeout: float) -> tuple[bool, str]:
     """Send a request and wait for a reply, by address, through the tunnel."""
-    request = (
-        f"HEAD / HTTP/1.1\r\nHost: {PROBE_ADDRESS}\r\nConnection: close\r\n\r\n"
-    ).encode("ascii")
+    where = f"{PROBE_ADDRESS}:{PROBE_HTTP_PORT}"
     try:
         with socket.create_connection((PROBE_ADDRESS, PROBE_HTTP_PORT), timeout=timeout) as sock:
-            sock.settimeout(timeout)
-            sock.sendall(request)
-            reply = sock.recv(32)
+            answered, detail = probe.http_round_trip(sock, where, timeout=timeout)
     except socket.timeout:
-        return False, f"nothing came back from {PROBE_ADDRESS}:{PROBE_HTTP_PORT}"
+        return False, f"nothing came back from {where}"
     except OSError as exc:
-        return False, f"{PROBE_ADDRESS}:{PROBE_HTTP_PORT} could not be reached ({exc})"
-    if not reply.startswith(b"HTTP/"):
-        return False, f"{PROBE_ADDRESS}:{PROBE_HTTP_PORT} answered, but not with an HTTP reply"
-    return True, f"{PROBE_ADDRESS}:{PROBE_HTTP_PORT} answered an HTTP request through the tunnel"
+        return False, f"{where} could not be reached ({exc})"
+    return answered, f"{detail} through the tunnel" if answered else detail
 
 
 def _tls_round_trip(timeout: float) -> tuple[bool, str]:
     """Complete a TLS handshake with the far end, which needs bytes both ways."""
-    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    context.check_hostname = False
-    context.verify_mode = ssl.CERT_NONE
+    where = f"{PROBE_ADDRESS}:{PROBE_PORT}"
     try:
         with socket.create_connection((PROBE_ADDRESS, PROBE_PORT), timeout=timeout) as raw:
-            raw.settimeout(timeout)
-            with context.wrap_socket(raw):
-                return True, f"{PROBE_ADDRESS}:{PROBE_PORT} completed a TLS handshake through the tunnel"
+            answered, detail = probe.tls_round_trip(raw, where, timeout=timeout)
     except socket.timeout:
-        return False, f"nothing came back from {PROBE_ADDRESS}:{PROBE_PORT}"
-    except (OSError, ssl.SSLError) as exc:
-        return False, f"{PROBE_ADDRESS}:{PROBE_PORT} did not complete a handshake ({exc})"
+        return False, f"nothing came back from {where}"
+    except OSError as exc:
+        return False, f"{where} could not be reached ({exc})"
+    return answered, f"{detail} through the tunnel" if answered else detail
 
 
 def tunnel_carries_traffic(timeout: float = 4.0) -> tuple[bool, str]:
