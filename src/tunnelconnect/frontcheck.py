@@ -55,6 +55,30 @@ WS_HEADERS = (
 
 BODY_PREVIEW = 240
 
+#: Cached answer to "does this machine have an IPv6 route at all?". Asked once:
+#: on a host without one every v6 attempt costs a failed connect and tells us
+#: nothing the first one did not.
+_IPV6_AVAILABLE: bool | None = None
+
+
+def ipv6_available() -> bool:
+    """Whether this host can reach an IPv6 address, asked once."""
+    global _IPV6_AVAILABLE
+    if _IPV6_AVAILABLE is None:
+        probe = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        try:
+            probe.connect(("2606:4700:4700::1111", 53))
+            _IPV6_AVAILABLE = True
+        except OSError:
+            _IPV6_AVAILABLE = False
+        finally:
+            probe.close()
+    return _IPV6_AVAILABLE
+
+
+def _is_v6(address: str) -> bool:
+    return ":" in address
+
 
 @dataclass
 class Attempt:
@@ -149,6 +173,8 @@ def _addresses_to_try(profile: ConnectionProfile) -> list[str]:
                     candidates.append(address)
         except OSError:
             pass
+    if not ipv6_available():
+        candidates = [address for address in candidates if not _is_v6(address)]
     return candidates
 
 
@@ -163,12 +189,16 @@ def front_name(profile: ConnectionProfile) -> str:
     return profile.host_header or profile.connect_host
 
 
-def _tls(profile: ConnectionProfile, sock: socket.socket) -> tuple[ssl.SSLSocket | None, str, str]:
+def _tls(profile: ConnectionProfile, sock: socket.socket,
+         timeout: float) -> tuple[ssl.SSLSocket | None, str, str]:
     """Wrap the socket with the name the app would use, and say which that was."""
     name = front_name(profile)
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
+    # A name the edge will not serve can hang instead of failing, and that one
+    # handshake would otherwise eat the whole budget for the run.
+    sock.settimeout(timeout)
     try:
         return context.wrap_socket(sock, server_hostname=name), name, ""
     except Exception as exc:  # noqa: BLE001 - every failure here is a result
@@ -204,7 +234,7 @@ def _read_reply(sock: socket.socket, timeout: float) -> tuple[str, list[str], st
 
 
 def check_address(profile: ConnectionProfile, address: str, request: bytes, sent: str,
-                  timeout: float) -> Attempt:
+                  timeout: float, tls_timeout: float = 4.0) -> Attempt:
     attempt = Attempt(address=address, sent=sent)
     try:
         sock = socket.create_connection((address, profile.connect_port), timeout=timeout)
@@ -216,7 +246,7 @@ def check_address(profile: ConnectionProfile, address: str, request: bytes, sent
     tls_needed = bool(profile.tls) or str(profile.connect_port) in {"443", "8443", "2053", "2083", "2087", "2096"}
     try:
         if tls_needed:
-            wrapped, name, error = _tls(profile, sock)
+            wrapped, name, error = _tls(profile, sock, tls_timeout)
             attempt.sni = name
             if wrapped is None:
                 attempt.tls_error = error
@@ -292,26 +322,34 @@ def _print_attempt(profile: ConnectionProfile, attempt: Attempt, out) -> None:
     print(f"    upgraded: {'yes' if attempt.upgraded else 'no'}", file=out)
 
 
-def check_profile(profile: ConnectionProfile, *, timeout: float = 6.0, out=None) -> bool:
+def check_profile(profile: ConnectionProfile, *, timeout: float = 6.0, tls_timeout: float = 4.0,
+                  quiet: bool = False, out=None) -> bool:
     out = out or sys.stdout
-    print(f"front: {profile.name}", file=out)
-    print(f"  host: {profile.connect_host}:{profile.connect_port}  sni: {profile.sni or '(none)'}", file=out)
     addresses = _addresses_to_try(profile)
-    print(f"  addresses: {', '.join(addresses) if addresses else '(none resolved)'}", file=out)
+    if not quiet:
+        print(f"front: {profile.name}", file=out)
+        print(f"  host: {profile.connect_host}:{profile.connect_port}  sni: {profile.sni or '(none)'}", file=out)
+        print(f"  addresses: {', '.join(addresses) if addresses else '(none resolved)'}", file=out)
+        if not ipv6_available():
+            print("  ipv6: no route on this machine, so v6 addresses are skipped", file=out)
     requests = _profile_requests(profile)
     attempts: list[Attempt] = []
     for address in addresses:
         for request, sent in requests:
-            attempt = check_address(profile, address, request, sent, timeout)
+            attempt = check_address(profile, address, request, sent, timeout, tls_timeout)
             attempts.append(attempt)
-            _print_attempt(profile, attempt, out)
+            if not quiet:
+                _print_attempt(profile, attempt, out)
             if attempt.upgraded:
                 break
         if any(a.upgraded for a in attempts):
             break
     ok, verdict = _verdict(profile, attempts)
-    print(f"  verdict: {'WORKS' if ok else 'DOES NOT CARRY IT'} - {verdict}", file=out)
-    print("", file=out)
+    if quiet:
+        print(f"  {'WORKS' if ok else 'FAILS'}  {profile.name[:40]:42} {verdict[:110]}", file=out)
+    else:
+        print(f"  verdict: {'WORKS' if ok else 'DOES NOT CARRY IT'} - {verdict}", file=out)
+        print("", file=out)
     return ok
 
 
@@ -339,11 +377,17 @@ def load_profiles(*, files: Sequence[str] = (), profile_ids: Sequence[str] = ())
     return profiles
 
 
+USAGE = ("usage: fronts FILE ... | --profile-id KEY ...\n"
+         "       [--timeout SECONDS] [--tls-timeout SECONDS] [--summary]")
+
+
 def main(argv: Sequence[str]) -> int:
     args = list(argv)
     files: list[str] = []
     ids: list[str] = []
     timeout = 6.0
+    tls_timeout = 4.0
+    summary = False
     index = 0
     while index < len(args):
         arg = args[index]
@@ -353,14 +397,19 @@ def main(argv: Sequence[str]) -> int:
         elif arg == "--timeout":
             index += 1
             timeout = float(args[index])
+        elif arg == "--tls-timeout":
+            index += 1
+            tls_timeout = float(args[index])
+        elif arg in {"--summary", "-s"}:
+            summary = True
         elif arg in {"-h", "--help"}:
-            print("usage: fronts FILE ... | --profile-id KEY ... [--timeout SECONDS]", file=sys.stdout)
+            print(USAGE, file=sys.stdout)
             return 0
         else:
             files.append(arg)
         index += 1
     if not files and not ids:
-        print("usage: fronts FILE ... | --profile-id KEY ... [--timeout SECONDS]", file=sys.stderr)
+        print(USAGE, file=sys.stderr)
         return 2
 
     profiles = load_profiles(files=files, profile_ids=ids)
@@ -369,7 +418,8 @@ def main(argv: Sequence[str]) -> int:
         return 1
 
     started = time.time()
-    results = [check_profile(profile, timeout=timeout) for profile in profiles]
+    results = [check_profile(profile, timeout=timeout, tls_timeout=tls_timeout, quiet=summary)
+               for profile in profiles]
     working = sum(1 for result in results if result)
     print(f"{working} of {len(results)} front(s) upgraded ({time.time() - started:.1f}s)")
     return 0 if working else 1
