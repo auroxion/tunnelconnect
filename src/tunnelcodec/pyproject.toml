@@ -41,8 +41,8 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/piratheon/tunnelcodec"
-Issues = "https://github.com/piratheon/tunnelcodec/issues"
+Homepage = "https://github.com/auroxion/tunnelconnect/tree/main/src/tunnelcodec"
+Issues = "https://github.com/auroxion/tunnelconnect/issues"
 
 [project.scripts]
 tunnelcodec = "tunnelcodec.cli:main"
