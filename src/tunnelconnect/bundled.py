@@ -15,6 +15,7 @@ look a core up.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -79,3 +80,50 @@ def install(env: dict[str, str] | None = None) -> list[str]:
     parts = [part for part in current.split(os.pathsep) if part] if current else []
     target["PATH"] = os.pathsep.join(added + [part for part in parts if part not in added])
     return added
+
+
+def _names(name: str) -> tuple[str, ...]:
+    """The file names a core can have here: ``sing-box`` and ``sing-box.exe``."""
+    return (name + ".exe", name) if sys.platform == "win32" else (name,)
+
+
+def bundled_core(name: str) -> Path | None:
+    """The absolute path of a core that shipped with this build, or None."""
+    for directory in bundled_dirs():
+        for candidate in _names(name):
+            path = directory / candidate
+            try:
+                if path.is_file():
+                    return path.resolve()
+            except OSError:  # pragma: no cover - unreadable path
+                continue
+    return None
+
+
+def trusted_path() -> str:
+    """``PATH`` with every entry that is relative, empty or the current directory.
+
+    A relative entry is resolved against the working directory, which is exactly
+    what must not decide which program is started.
+    """
+    kept = [part for part in os.environ.get("PATH", "").split(os.pathsep)
+            if part and part != os.curdir and os.path.isabs(part)]
+    return os.pathsep.join(kept)
+
+
+def core_binary(name: str) -> Path | None:
+    """Where to start a core from: the copy this build carries, else ``PATH``.
+
+    Never the working directory. On Windows ``shutil.which`` searches the
+    current directory first, and the elevated helper is started with a working
+    directory the unprivileged window owns, so a planted ``sing-box.exe`` there
+    would be started as administrator. A frozen build also refuses a core it did
+    not ship: a core found on ``PATH`` cannot stand in for the one in the bundle.
+    """
+    carried = bundled_core(name)
+    if carried is not None:
+        return carried
+    if frozen():
+        return None
+    found = shutil.which(name, path=trusted_path())
+    return Path(found).resolve() if found else None

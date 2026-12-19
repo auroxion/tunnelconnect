@@ -304,7 +304,9 @@ class SshPayloadConnector(BaseConnector):
         if not isinstance(embedded, dict):
             return None
 
-        binary = shutil.which("xray") or shutil.which("v2ray")
+        binary = bundled.core_binary("xray")
+        if binary is None and not bundled.frozen():
+            binary = bundled.core_binary("v2ray")
         if binary is None:
             raise MissingRuntimeError(
                 "This config chains a V2Ray core behind SSH (inject mode), but no xray or v2ray "

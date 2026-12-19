@@ -50,12 +50,12 @@ _PROCESS_STOP_TIMEOUT_SECONDS = 5.0
 
 def _find_binary() -> tuple[str, list[str], list[str]]:
     """Return (binary_path, run_args, test_args) for whichever core is installed."""
-    xray = shutil.which("xray")
+    xray = bundled.core_binary("xray")
     if xray:
-        return xray, ["run", "-c"], ["run", "-test", "-c"]
-    v2ray = shutil.which("v2ray")
+        return str(xray), ["run", "-c"], ["run", "-test", "-c"]
+    v2ray = None if bundled.frozen() else bundled.core_binary("v2ray")
     if v2ray:
-        return v2ray, ["-config"], ["-test", "-config"]
+        return str(v2ray), ["-config"], ["-test", "-config"]
     raise MissingRuntimeError(
         "No V2Ray-family core (xray or v2ray) was found on PATH; VMess/VLESS/Trojan "
         "profiles need one of these installed to actually speak the protocol.",

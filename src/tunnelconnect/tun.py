@@ -21,7 +21,7 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from tunnelconnect import winproc
+from tunnelconnect import bundled, winproc
 
 TUN_INTERFACE = "tunnelconnect0"
 TUN_ADDRESS = "172.19.0.1/30"
@@ -68,7 +68,7 @@ def check_tun_prerequisites() -> tuple[bool, str]:
     """Check prerequisites that can be verified before starting a tunnel."""
     if os.name != "posix":
         return False, "full-device TUN mode is currently supported on Linux only"
-    if shutil.which("sing-box") is None:
+    if bundled.core_binary("sing-box") is None:
         return False, "sing-box is not installed; use the bundled AppImage or install sing-box"
     if not Path("/dev/net/tun").exists():
         return False, "Linux TUN device is unavailable at /dev/net/tun"
@@ -82,7 +82,7 @@ def check_tun_prerequisites() -> tuple[bool, str]:
 
 def _sing_box_version_tuple() -> tuple[int, int, int] | None:
     """Return the installed sing-box version, or None when it cannot be read."""
-    binary = shutil.which("sing-box")
+    binary = bundled.core_binary("sing-box")
     if binary is None:
         return None
     try:
@@ -724,7 +724,7 @@ class TunBridge:
         prerequisites_ok, prerequisite_message = check_tun_prerequisites()
         if not prerequisites_ok:
             raise TunError(prerequisite_message)
-        binary = shutil.which("sing-box")
+        binary = bundled.core_binary("sing-box")
         assert binary is not None
 
         self._prepare_config(binary)

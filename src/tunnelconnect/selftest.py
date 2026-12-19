@@ -79,7 +79,7 @@ def main() -> int:
         print(f"icons: not checked ({exc})")
 
     for name in CORE_NAMES:
-        found = shutil.which(name)
+        found = bundled.core_binary(name)
         if found is None:
             print(f"{name}: NOT FOUND")
             missing.append(name)

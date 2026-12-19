@@ -94,7 +94,7 @@ def prerequisites() -> list[Prerequisite]:
     items: list[Prerequisite] = []
 
     if sys.platform == "win32":
-        binary = shutil.which("sing-box") or shutil.which("sing-box.exe")
+        binary = bundled.core_binary("sing-box")
         items.append(Prerequisite(
             "sing-box", binary is not None,
             binary or bundled.missing_core_detail(
@@ -110,7 +110,7 @@ def prerequisites() -> list[Prerequisite]:
                              "or download it from wintun.net")
         items.append(Prerequisite("wintun", wintun_ok, wintun_detail, "needs wintun"))
     elif sys.platform.startswith("linux"):
-        binary = shutil.which("sing-box")
+        binary = bundled.core_binary("sing-box")
         items.append(Prerequisite(
             "sing-box", binary is not None,
             binary or bundled.missing_core_detail(
