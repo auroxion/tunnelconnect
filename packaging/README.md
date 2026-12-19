@@ -1,6 +1,9 @@
 # Packaging
 
-Two artefacts come out of one tree, both from `.github/workflows/release.yml`:
+Two artefacts come out of one tree, both from `.github/workflows/release.yml`.
+That workflow only builds; a release is made by hand with
+`scripts/release.py`, which runs it, collects both artefacts, writes `SHA256SUMS`
+and drafts the notes. It has no tag trigger and publishes nothing itself:
 
 | Artefact | Shape | Runs on a machine with |
 | --- | --- | --- |
