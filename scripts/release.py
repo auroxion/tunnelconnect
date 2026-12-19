@@ -98,6 +98,27 @@ def call(method: str, url: str, token_value: str, body: dict | None = None) -> t
         return exc.code, exc.read(), dict(exc.headers or {})
 
 
+class _DropAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow an artefact download without the token.
+
+    The artefact zip is answered with a redirect to a signed storage URL. That
+    URL is already authorised by its signature, and it rejects a request that
+    carries GitHub's Authorization header as well, so the header goes on the
+    first hop only.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001 - stdlib signature
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            for store in (new.headers, new.unredirected_hdrs):
+                for key in [k for k in store if k.lower() == "authorization"]:
+                    del store[key]
+        return new
+
+
+_DOWNLOADER = urllib.request.build_opener(_DropAuthOnRedirect)
+
+
 def start_build(slug: str, branch: str, token_value: str) -> int:
     """Dispatch the build workflow and return the id of the run it started."""
     started = time.time()
@@ -155,10 +176,17 @@ def collect(slug: str, run_id: int, token_value: str, out: Path) -> list[Path]:
     out.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for name in ARTEFACTS:
-        status, blob, headers = call("GET", f"{API}/repos/{slug}/actions/artifacts/{artifacts[name]['id']}/zip",
-                                     token_value)
-        if status != 200:
-            raise SystemExit(f"could not download {name} ({status})")
+        request = urllib.request.Request(
+            f"{API}/repos/{slug}/actions/artifacts/{artifacts[name]['id']}/zip",
+            headers={"Authorization": f"Bearer {token_value}",
+                     "Accept": "application/vnd.github+json",
+                     "User-Agent": "tunnelconnect-release"},
+        )
+        try:
+            with _DOWNLOADER.open(request, timeout=300) as response:
+                blob = response.read()
+        except urllib.error.HTTPError as exc:
+            raise SystemExit(f"could not download {name} ({exc.code})") from exc
         archive = out / f"{name}.zip"
         archive.write_bytes(blob)
         with zipfile.ZipFile(archive) as bundle:
@@ -254,6 +282,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out", default=None, help="where the artefacts go (default release/<version>)")
     parser.add_argument("--skip-build", action="store_true",
                         help="do not run the build; use what is already in --out")
+    parser.add_argument("--run-id", type=int, default=None,
+                        help="use a build that is already running or finished, instead of starting one")
     parser.add_argument("--publish", action="store_true", help="create the GitHub release")
     args = parser.parse_args(argv)
 
@@ -267,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"no artefacts in {out}; run without --skip-build, or build them first")
     else:
         token_value = token()
-        run_id = start_build(slug, current_branch(), token_value)
+        run_id = args.run_id or start_build(slug, current_branch(), token_value)
         wait_for_build(slug, run_id, token_value)
         files = collect(slug, run_id, token_value, out)
 
