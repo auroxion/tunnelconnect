@@ -57,20 +57,20 @@ is missing:
 
 ## Polkit / pkexec on Linux
 
-The elevated helper is started through `pkexec` (polkit) so it can install
-the nftables kill switch and TUN device. On most desktops pkexec prompts for
-your password and grants it, but if your account is not authorized you get:
+The elevated helper is started through `pkexec` (polkit), which prompts for the
+password of an administrator account once per session, at the first connect.
 
-    authorisation was not granted (pkexec reported 'not authorized')
+There is no polkit rule to install. An earlier revision of this repository
+shipped one, and it was wrong: a rule sees only the path of the program being
+elevated, and this app starts the helper either from the `.AppImage` file, whose
+path the user controls, or from the system Python with the helper module as an
+argument. A rule that allowed either path would let any local user run a program
+of their own choosing as root, with no password. The rule has been removed
+rather than narrowed, because there is no path it could safely name.
 
-Install the bundled polkit rule as root so your user can run the helper:
-
-    sudo cp packaging/polkit/90-tunnelconnect-helper.rules /etc/polkit-1/rules.d/
-    sudo systemctl restart polkit
-
-This allows any local user to start `TunnelConnect`/`tunnelconnect` through
-`pkexec` without being denied. After installing, reconnect and the helper
-should start without the authorization error.
+If pkexec answers "authorisation was not granted", the account you are using is
+not one polkit will elevate. Use an account in the `wheel` group (or the
+distribution's equivalent).
 
 ## Signing
 

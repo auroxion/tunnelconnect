@@ -131,15 +131,19 @@ On Linux, disconnecting stops the TUN first, confirms the device is gone, and
 only then removes the kill switch and stops the connector. If the device cannot
 be confirmed gone the rules stay in place on purpose.
 
-The elevated helper is started through `pkexec` (polkit). If you get
-"authorisation was not granted", install the bundled polkit rule:
+The elevated helper is started through `pkexec` (polkit), which asks for the
+password of an administrator account once per session, at the first connect.
 
-```bash
-sudo cp packaging/polkit/90-tunnelconnect-helper.rules /etc/polkit-1/rules.d/
-sudo systemctl restart polkit
-```
+TunnelConnect ships no polkit rule, on purpose. A rule can only match the path
+of the program being elevated, and both paths this app uses are ones a rule
+cannot safely name: from an AppImage the helper is the `.AppImage` file itself,
+whose location the user chooses, and from a wheel or source install it is the
+system Python with the helper module as an argument. A rule that allowed either
+would let any local user run a program of their own as root.
 
-See `packaging/README.md` for details.
+If pkexec answers "authorisation was not granted", the account you are using is
+not one polkit will elevate. Connect from an account in the `wheel` group (or
+the distribution's equivalent). See `packaging/README.md` for the details.
 
 If the application is killed with `SIGKILL` on Linux, `sing-box` still dies with
 it, but the nftables table can outlive it and block networking until the next
