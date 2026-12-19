@@ -3,7 +3,8 @@
 Supported formats: HTTP Custom (.hc), HTTP Injector / EHI (.ehi),
 NPV Tunnel (.npvt, plus the .npvs / .npv4 export containers), SSC (.ssc),
 Dark Tunnel (.dark / darktunnel:// links), TLS Tunnel (.tls),
-HA Tunnel Plus (.hat / .ha) and SlipNet (.slip / slipnet:// links).
+HA Tunnel Plus (.hat / .ha), SlipNet (.slip / slipnet:// links) and Soar
+(soar:// links).
 
 Typical usage::
 
@@ -193,20 +194,17 @@ def decode(
             filename=filename,
         )
 
-    last_error: Exception | None = None
     for candidate in REGISTRY:
         try:
             return candidate.decode(data)
-        except MissingDependencyError as exc:
-            last_error = exc
-        except DecodingError as exc:
-            last_error = exc
+        except (DecodingError, MissingDependencyError):
             continue
 
-    if last_error is not None:
-        raise last_error
+    # Naming one decoder's complaint here would be a guess: the file did not say
+    # what it was, and every decoder said something different about it.
     raise UnsupportedFormatError(
-        "No registered decoder could parse this file, even after trying every supported format.",
+        "No decoder could read this file. It does not identify as any supported format, "
+        "and trying every decoder in turn did not help.",
         filename=filename,
     )
 

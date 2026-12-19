@@ -542,6 +542,29 @@ def _from_slipnet(decoded: DecodedConfig) -> list[ConnectionProfile]:
 
 
 # ---------------------------------------------------------------------------
+# Soar (soar://)
+# ---------------------------------------------------------------------------
+
+
+def _from_soar(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    """Refuse a Soar profile, with its own details and the reason.
+
+    Soar is a DNS tunnel of WhiteDNS's own: the app carries no client for it and
+    no core speaks it, so a profile that imported here could only ever fail at
+    connect time with a worse message than this one.
+    """
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    entries = data.get("profiles") if isinstance(data.get("profiles"), list) else []
+    names = [str(entry.get("domain") or entry.get("name") or "unnamed")
+             for entry in entries if isinstance(entry, dict)]
+    where = ", ".join(names) if names else "this profile"
+    raise ProfileError(
+        f"This is a Soar DNS-tunnel profile for {where}. TunnelConnect can read it - the fields are "
+        "all there - but it has no Soar client, so it cannot connect with it. Nothing was imported."
+    )
+
+
+# ---------------------------------------------------------------------------
 # HA Tunnel Plus (.hat / .ha)
 # ---------------------------------------------------------------------------
 
@@ -1428,6 +1451,7 @@ _BUILDERS = {
     "hat": _from_hat,
     "npvs": _from_npvs,
     "slipnet": _from_slipnet,
+    "soar": _from_soar,
     "ssc": _from_ssc,
     "dark_tunnel": _from_dark_tunnel,
     "tls": _from_tls,

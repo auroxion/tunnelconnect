@@ -11,6 +11,7 @@ from tunnelcodec.formats import (
     npvs,
     npvt,
     slipnet,
+    soar,
     ssc,
     tls,
 )
@@ -33,6 +34,7 @@ REGISTRY: tuple[FormatDecoder, ...] = (
     npvs.FORMAT,
     hat.FORMAT,
     slipnet.FORMAT,
+    soar.FORMAT,
 )
 
 BY_ID: dict[str, FormatDecoder] = {fmt.format_id: fmt for fmt in REGISTRY}
