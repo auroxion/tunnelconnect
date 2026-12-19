@@ -92,6 +92,72 @@ def _build_chain_config(embedded: dict[str, Any], *, socks_port: int, core_port:
     return config
 
 
+def authenticate_transport(transport: paramiko.Transport, profile: ConnectionProfile,
+                           values: dict[str, Any] | None = None, *,
+                           username: str | None = None) -> None:
+    """Log in over ``transport`` with ``profile``'s own credentials.
+
+    Module level so the connection probe can test a profile without building a
+    connector: a probe that logged in its own way would be testing itself.
+    """
+    values = values or {}
+    username = username or profile.username or "guest"
+    private_key = str(values.get("private_key") or profile.private_key)
+    passphrase = values.get("private_key_passphrase") or profile.private_key_passphrase
+    use_agent = bool(values.get("use_ssh_agent", profile.use_ssh_agent))
+
+    if private_key:
+        key_path = Path(private_key).expanduser()
+        if not key_path.is_file():
+            raise ConnectorError(f"stage=ssh_auth: private key does not exist: {key_path}")
+        if not hasattr(paramiko, "DSSKey") and _looks_like_dsa_key(key_path):
+            raise ConnectorError(
+                "stage=ssh_auth: this is a DSA key and paramiko 5 no longer supports DSA; "
+                "convert it to Ed25519, ECDSA or RSA"
+            )
+        key_errors: list[str] = []
+        key_types = _loadable_key_types()
+        if not key_types:  # pragma: no cover - every supported paramiko ships at least RSA
+            raise ConnectorError("stage=ssh_auth: this paramiko build exposes no private-key loaders")
+        for key_type in key_types:
+            try:
+                key = key_type.from_private_key_file(str(key_path), password=passphrase)
+                transport.auth_publickey(username, key)
+                return
+            except (paramiko.SSHException, ValueError, OSError) as exc:
+                key_errors.append(f"{key_type.__name__}: {exc}")
+        raise ConnectorError(f"stage=ssh_auth: could not load private key: {'; '.join(key_errors)}")
+
+    if use_agent:
+        agent = paramiko.Agent()
+        try:
+            for key in agent.get_keys():
+                try:
+                    transport.auth_publickey(username, key)
+                    return
+                except paramiko.AuthenticationException:
+                    continue
+        finally:
+            agent.close()
+        raise ConnectorError("stage=ssh_auth: SSH agent had no accepted key")
+
+    password = values.get("password", profile.password)
+    if password:
+        transport.auth_password(username, password, event=None)
+        return
+
+    try:
+        transport.auth_none(username)
+        return
+    except paramiko.BadAuthenticationType as exc:
+        if "password" in exc.allowed_types:
+            transport.auth_password(username, "", event=None)
+            return
+        raise ConnectorError(
+            f"stage=ssh_auth: server requires an unsupported authentication method: {exc.allowed_types}"
+        ) from exc
+
+
 class SshPayloadConnector(BaseConnector):
     """SSH-over-(optionally-injected-front-connection) with a local SOCKS5 proxy."""
 
@@ -417,61 +483,7 @@ class SshPayloadConnector(BaseConnector):
         self._authenticate_transport(transport, username, {})
 
     def _authenticate_transport(self, transport: paramiko.Transport, username: str, values: dict[str, Any]) -> None:
-        profile = self.profile
-        private_key = str(values.get("private_key") or profile.private_key)
-        passphrase = values.get("private_key_passphrase") or profile.private_key_passphrase
-        use_agent = bool(values.get("use_ssh_agent", profile.use_ssh_agent))
-
-        if private_key:
-            key_path = Path(private_key).expanduser()
-            if not key_path.is_file():
-                raise ConnectorError(f"stage=ssh_auth: private key does not exist: {key_path}")
-            if not hasattr(paramiko, "DSSKey") and _looks_like_dsa_key(key_path):
-                raise ConnectorError(
-                    "stage=ssh_auth: this is a DSA key and paramiko 5 no longer supports DSA; "
-                    "convert it to Ed25519, ECDSA or RSA"
-                )
-            key_errors: list[str] = []
-            key_types = _loadable_key_types()
-            if not key_types:  # pragma: no cover - every supported paramiko ships at least RSA
-                raise ConnectorError("stage=ssh_auth: this paramiko build exposes no private-key loaders")
-            for key_type in key_types:
-                try:
-                    key = key_type.from_private_key_file(str(key_path), password=passphrase)
-                    transport.auth_publickey(username, key)
-                    return
-                except (paramiko.SSHException, ValueError, OSError) as exc:
-                    key_errors.append(f"{key_type.__name__}: {exc}")
-            raise ConnectorError(f"stage=ssh_auth: could not load private key: {'; '.join(key_errors)}")
-
-        if use_agent:
-            agent = paramiko.Agent()
-            try:
-                for key in agent.get_keys():
-                    try:
-                        transport.auth_publickey(username, key)
-                        return
-                    except paramiko.AuthenticationException:
-                        continue
-            finally:
-                agent.close()
-            raise ConnectorError("stage=ssh_auth: SSH agent had no accepted key")
-
-        password = values.get("password", profile.password)
-        if password:
-            transport.auth_password(username, password, event=None)
-            return
-
-        try:
-            transport.auth_none(username)
-            return
-        except paramiko.BadAuthenticationType as exc:
-            if "password" in exc.allowed_types:
-                transport.auth_password(username, "", event=None)
-                return
-            raise ConnectorError(
-                f"stage=ssh_auth: server requires an unsupported authentication method: {exc.allowed_types}"
-            ) from exc
+        authenticate_transport(transport, self.profile, values, username=username)
 
     def _open_channel(self, dest_host: str, dest_port: int) -> SocketLike:
         if self._transport is None or not self._transport.is_active():

@@ -33,12 +33,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tunnelconnect import i18n, ping, storage
+from tunnelconnect import i18n, probe, storage
 from tunnelconnect.profile import ConnectionProfile
 from tunnelconnect.qt import theme
 from tunnelconnect.qt.session import SessionController, endpoint_label, kind_label
 
-_COLUMNS = ("Name", "Protocol", "Endpoint", "Ping")
+_COLUMNS = ("Name", "Protocol", "Endpoint", "Test")
 
 
 class ProfileManager(QDialog):
@@ -52,10 +52,11 @@ class ProfileManager(QDialog):
         self.setMinimumSize(640, 460)
         self.setStyleSheet(f"QDialog {{ background: {theme.BODY}; }}")
         self._controller = controller
-        #: Last ping per profile key: None means "asked, no answer", absent means
+        #: Last test per profile key: absent means "not asked yet", a result
+        #: carries whether the profile actually connected and why not.
         #: "not asked yet". Kept here because it is a view of this window's work,
         #: not part of a profile.
-        self._pings: dict[str, float | None] = {}
+        self._pings: dict[str, probe.ProbeResult] = {}
         self._testing = False
 
         layout = QVBoxLayout(self)
@@ -102,7 +103,7 @@ class ProfileManager(QDialog):
         buttons.setSpacing(8)
         self.sort_box = QComboBox(self)
         for label, key in ((i18n.tr("Name"), "name"), (i18n.tr("Protocol"), "protocol"),
-                           (i18n.tr("Ping"), "ping")):
+                           (i18n.tr("Test"), "ping")):
             self.sort_box.addItem(label, key)
         self.sort_box.setStyleSheet(
             f"QComboBox {{ background: {theme.FIELD}; color: {theme.TEXT};"
@@ -149,9 +150,10 @@ class ProfileManager(QDialog):
         return [profile for profile in (self._profile_at(row) for row in rows) if profile is not None]
 
     def dead_profiles(self) -> list[ConnectionProfile]:
-        """Profiles this window asked about that did not answer."""
+        """Profiles this window tested that could not carry a connection."""
         return [profile for profile in self._controller.profiles
-                if self._pings.get(self._key(profile), 0.0) is None]
+                if self._pings.get(self._key(profile)) is not None
+                and not self._pings[self._key(profile)].ok]
 
     # -- the list -------------------------------------------------------------
 
@@ -171,18 +173,24 @@ class ProfileManager(QDialog):
 
     def _fill_row(self, row: int, profile: ConnectionProfile) -> None:
         key = self._key(profile)
-        ping_text = "—"
+        test_text = "—"
+        detail = ""
         if key in self._pings:
-            measured = self._pings[key]
-            ping_text = tr_dead() if measured is None else f"{measured:.0f} ms"
-            if measured is not None and i18n.is_rtl():
+            result = self._pings[key]
+            # The column says what happened, not just "no": a refused login and a
+            # dead port are different problems and different fixes.
+            test_text = tr_dead() if not result.ok else result.label()
+            if result.ok and i18n.is_rtl():
                 # "24 ms" is Latin digits and a Latin unit: keep it that way
                 # instead of letting the Arabic row reorder it into "ms 24".
-                ping_text = f"\u202a{ping_text}\u202c"
-        values = (profile.name or "—", kind_label(profile), endpoint_label(profile), ping_text)
+                test_text = f"\u202a{test_text}\u202c"
+            detail = result.detail or result.reason
+        values = (profile.name or "—", kind_label(profile), endpoint_label(profile), test_text)
         for column, value in enumerate(values):
             item = QTableWidgetItem(value)
             item.setFlags(Qt.ItemFlag.ItemIsSelectable | Qt.ItemFlag.ItemIsEnabled)
+            if column == 3 and detail:
+                item.setToolTip(detail)
             self.table.setItem(row, column, item)
 
     def _update_status(self) -> None:
@@ -244,12 +252,12 @@ class ProfileManager(QDialog):
 
         def worker() -> None:
             for profile in chosen:
-                measured = ping.ping_profile(profile)
-                self._pings[self._key(profile)] = measured
-                self._controller.log_line(
-                    f"ping {profile.name or endpoint_label(profile)}: "
-                    + ("no answer" if measured is None else f"{measured:.0f} ms")
-                )
+                result = probe.probe_profile(profile)
+                self._pings[self._key(profile)] = result
+                line = f"test {profile.name or endpoint_label(profile)}: {result.label()}"
+                if result.detail:
+                    line += f" ({result.detail})"
+                self._controller.log_line(line)
             self._testing = False
             # Back on the UI thread: signals are queued across threads.
             self.pings_changed.emit()
@@ -282,7 +290,11 @@ class ProfileManager(QDialog):
         self.refresh()
 
     def _sort_changed(self, _index: int) -> None:
-        self._controller.sort_profiles(str(self.sort_box.currentData()), pings=self._pings)
+        # Sorting by result keeps what works at the top and what did not below.
+        self._controller.sort_profiles(str(self.sort_box.currentData()), pings={
+            key: (result.milliseconds if result.ok else None)
+            for key, result in self._pings.items()
+        })
         self.refresh()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API
