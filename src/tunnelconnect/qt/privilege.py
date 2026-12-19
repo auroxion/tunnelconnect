@@ -36,6 +36,7 @@ import json
 import os
 import shutil
 import subprocess
+import stat
 import sys
 import tempfile
 import time
@@ -114,11 +115,52 @@ def session_directory() -> Path:
     """
     if sys.platform == "win32":
         base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "TunnelConnect"
+        name = f"session-{os.getpid()}"
     else:
-        base = Path(tempfile.gettempdir()) / "tunnelconnect"
-    directory = base / f"session-{os.getpid()}"
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory
+        # Directly in the temp directory, not in a shared subdirectory of it:
+        # /tmp carries the sticky bit, so another user cannot replace this
+        # entry, while a subdirectory they could create first would let them
+        # put anything inside it.
+        base = Path(tempfile.gettempdir())
+        name = f"tunnelconnect-session-{os.getpid()}"
+    return _private_directory(base / name)
+
+
+def _private_directory(path: Path) -> Path:
+    """Create ``path`` so only this user can write it, or refuse what is there.
+
+    The elevated helper reads the files in here as root. A directory another
+    user created first, or a symlink at the same name, is that user choosing
+    what root reads, so neither is used.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:  # the check below reports anything that matters
+        pass
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise PrivilegeError("session directory unavailable", f"cannot create {path}: {exc}") from exc
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise PrivilegeError("session directory unavailable", f"cannot read {path}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise PrivilegeError(
+            "session directory refused",
+            f"{path} exists and is not a plain directory this app created; remove it and try again",
+        )
+    if hasattr(os, "getuid"):
+        if info.st_uid != os.getuid():
+            raise PrivilegeError(
+                "session directory refused",
+                f"{path} belongs to another user; remove it and try again",
+            )
+        if info.st_mode & 0o077:
+            os.chmod(path, 0o700)
+    return path
 
 
 def _helper_arguments(session_dir: Path) -> tuple[str, ...]:
@@ -128,7 +170,8 @@ def _helper_arguments(session_dir: Path) -> tuple[str, ...]:
     down when it goes, which is what stops a Ctrl+C in a terminal from leaving
     the kill switch in place with the machine offline.
     """
-    return ("--session-dir", str(session_dir), "--parent-pid", str(os.getpid()))
+    return ("--session-dir", str(session_dir), "--parent-pid", str(os.getpid()),
+            "--owner-uid", str(os.getuid() if hasattr(os, "getuid") else 0))
 
 
 def elevation_command(session_dir: Path) -> Elevation:
@@ -266,8 +309,12 @@ class PrivilegedSession:
 
         program, *arguments = elevation.command
         params = subprocess.list2cmdline(list(arguments))
+        # The working directory is the helper's own install directory, never the
+        # session directory: on Windows the current directory is searched first
+        # for a program, and this one is writable by the unprivileged user.
+        working_directory = str(Path(program).resolve().parent)
         result = int(ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", program, params, str(self.directory), 0,  # SW_HIDE
+            None, "runas", program, params, working_directory, 0,  # SW_HIDE
         ))
         if result <= 32:
             raise PrivilegeError(*_windows_refusal(result))
