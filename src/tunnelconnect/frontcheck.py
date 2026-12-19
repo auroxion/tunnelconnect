@@ -15,6 +15,7 @@ never needs the GUI.
 from __future__ import annotations
 
 import base64
+import glob
 import os
 import socket
 import ssl
@@ -353,9 +354,30 @@ def check_profile(profile: ConnectionProfile, *, timeout: float = 6.0, tls_timeo
     return ok
 
 
+def _expand(names: Sequence[str]) -> list[str]:
+    """Every path a name stands for.
+
+    A shell expands ``*.hc`` before the program is started on Linux and macOS.
+    On Windows neither cmd nor PowerShell does that for a native executable, so
+    the program expands it itself: without this, ``fronts *.hc`` there reads one
+    file literally called ``*.hc``, reports it as missing and checks nothing. A
+    name that matches nothing is kept as typed, so the report still names what
+    was asked for.
+    """
+    expanded: list[str] = []
+    for name in names:
+        if glob.has_magic(name):
+            matches = sorted(glob.glob(name, recursive=True))
+            if matches:
+                expanded.extend(matches)
+                continue
+        expanded.append(name)
+    return expanded
+
+
 def load_profiles(*, files: Sequence[str] = (), profile_ids: Sequence[str] = ()) -> list[ConnectionProfile]:
     profiles: list[ConnectionProfile] = []
-    for name in files:
+    for name in _expand(files):
         # A glob brings whatever is in the folder. One file that will not parse
         # is a line in the report, not the end of the run.
         try:
