@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from tunnelconnect import __version__ as app_version
-from tunnelconnect import opening, retry, update
+from tunnelconnect import opening, retry, traffic, update
 from tunnelconnect.qt import paint, theme
 from tunnelconnect.qt.icons import app_icon_pixmap
 from tunnelconnect.qt.session import (
@@ -46,6 +46,7 @@ from tunnelconnect.qt.widgets import (
     ProfileDropdown,
     RowButton,
     StatusBlock,
+    TrafficReadout,
 )
 
 #: The credit line and where it links. No personal name is stored here: the
@@ -86,6 +87,9 @@ class MainPage(QWidget):
 
         self.disc = DiscButton(self)
         self.disc.move(theme.DISC_X - DiscButton.INSET, theme.DISC_Y - theme.HEADER_H - DiscButton.INSET)
+
+        self.traffic = TrafficReadout(self)
+        self.traffic.move(theme.STATUS_X, theme.TRAFFIC_Y - theme.HEADER_H)
 
         self.status = StatusBlock(self)
         self.status.move(theme.STATUS_X, theme.STATUS_Y - theme.HEADER_H)
@@ -210,6 +214,10 @@ class MainWindow(QWidget):
         self._facts = ""
         self._quitting = False
         self._log_window: LogWindow | None = None
+        self._traffic_meter = traffic.TrafficMeter()
+        self._traffic_timer = QTimer(self)
+        self._traffic_timer.setInterval(int(traffic.SAMPLE_SECONDS * 1000))
+        self._traffic_timer.timeout.connect(self._tick_traffic)
 
         self.header = HeaderBar(self)
         self.header.move(0, 0)
@@ -224,6 +232,7 @@ class MainWindow(QWidget):
         self.dropdown = self.main_page.dropdown
         self.disc = self.main_page.disc
         self.status = self.main_page.status
+        self.traffic = self.main_page.traffic
 
         self.header.menu_clicked.connect(self._on_menu)
         self.header.logs_clicked.connect(self._show_logs)
@@ -298,6 +307,29 @@ class MainWindow(QWidget):
         self._state = state
         self.disc.set_state(state)
         self.status.set_status(word, detail, self._word_color(state), detail_color)
+        # The traffic line belongs to a tunnel that is up: it starts when the
+        # tunnel does and goes away with it, so an idle window is unchanged.
+        if state == "connected":
+            self._start_traffic()
+        else:
+            self._stop_traffic()
+
+    def _start_traffic(self) -> None:
+        if not self._traffic_timer.isActive():
+            self._traffic_meter.start()
+            self.traffic.set_sample(None)
+            self.traffic.setVisible(True)
+            self._traffic_timer.start()
+
+    def _stop_traffic(self) -> None:
+        if self._traffic_timer.isActive():
+            self._traffic_timer.stop()
+        self._traffic_meter.stop()
+        if self.traffic.isVisible():
+            self.traffic.setVisible(False)
+
+    def _tick_traffic(self) -> None:
+        self.traffic.set_sample(self._traffic_meter.sample())
 
     def _word_color(self, state: str) -> str:
         return {

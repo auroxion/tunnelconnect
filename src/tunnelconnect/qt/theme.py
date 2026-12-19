@@ -73,6 +73,11 @@ DISC_D = 124
 DISC_X = (W - DISC_D) // 2          # 108
 DISC_Y = 204
 
+#: The live traffic line sits between the disc's sweep ring (which reaches 338)
+#: and the status word, and is only drawn while the tunnel is up.
+TRAFFIC_Y = 336
+TRAFFIC_H = 16
+
 STATUS_Y = 356
 DETAIL_Y = 376
 STATUS_X, STATUS_W = 20, 300

@@ -29,6 +29,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from tunnelconnect import traffic
 from tunnelconnect.qt import paint, theme
 
 
@@ -730,6 +731,36 @@ class StatusBlock(QWidget):
                                QRectF(0, theme.DETAIL_Y - theme.STATUS_Y, theme.STATUS_W, 60),
                                theme.font(11.5, 400), theme.color(self._detail_color),
                                theme.DETAIL_LINE_HEIGHT)
+        painter.end()
+
+
+class TrafficReadout(QWidget):
+    """One line under the disc: what the tunnel is carrying right now.
+
+    Hidden unless the tunnel is up, so the idle window keeps the approved
+    layout exactly as it was.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(theme.STATUS_W, theme.TRAFFIC_H)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._text = traffic.format_sample(None)
+        self.setVisible(False)
+
+    def set_sample(self, sample: traffic.TrafficSample | None) -> None:
+        self._text = traffic.format_sample(sample)
+        self.update()
+
+    def text(self) -> str:
+        return self._text
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        paint.draw_text(painter, self._text, QRectF(0, 0, theme.STATUS_W, theme.TRAFFIC_H),
+                        theme.font(10.5, 400, mono=True), theme.color(theme.SUB),
+                        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
         painter.end()
 
 
