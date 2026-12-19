@@ -37,7 +37,36 @@ _THREAD_LOCK = threading.Lock()
 
 
 def profile_key(profile: ConnectionProfile) -> str:
-    """Stable identity used for deduplication, merging, and tombstones."""
+    """Stable identity used for deduplication, merging, and tombstones.
+
+    Everything that changes what the connector does belongs in here. The payload
+    and the SSH credentials do: an HTTP Custom config is a server *plus* a
+    payload, so two of them against one server are two configs. Keying on the
+    server alone merged them and dropped the second without a word.
+    """
+    values = (
+        profile.kind.value,
+        profile.connect_host,
+        str(profile.connect_port),
+        profile.ssh_host,
+        str(profile.ssh_port),
+        profile.username,
+        profile.password or "",
+        profile.private_key,
+        profile.payload,
+        profile.uuid,
+        profile.password_trojan,
+        profile.network,
+        profile.path,
+        profile.host_header,
+        str(profile.tls),
+        profile.sni,
+    )
+    return "|".join(values)
+
+
+def legacy_profile_key(profile: ConnectionProfile) -> str:
+    """The identity older builds wrote, kept so their tombstones still match."""
     values = (
         profile.kind.value,
         profile.connect_host,
@@ -54,6 +83,11 @@ def profile_key(profile: ConnectionProfile) -> str:
         profile.sni,
     )
     return "|".join(values)
+
+
+def profile_keys(profile: ConnectionProfile) -> tuple[str, str]:
+    """Both forms of this profile's key: the current one and the older one."""
+    return (profile_key(profile), legacy_profile_key(profile))
 
 
 # Backward-compatible alias for older callers of the private name.
@@ -236,20 +270,21 @@ def save_state_merged(
         merged: list[ConnectionProfile] = []
         merged_keys: set[str] = set()
         for profile in profiles:
-            key = profile_key(profile)
-            if key in tombstones:
+            keys = profile_keys(profile)
+            key = keys[0]
+            if any(candidate in tombstones for candidate in keys):
                 continue
-            if known_keys is not None and key in known_keys and key not in disk_keys:
+            if known_keys is not None and any(c in known_keys for c in keys) and not any(c in disk_keys for c in keys):
                 # Present in memory, was on disk, now gone: deleted externally.
-                tombstones.add(key)
+                tombstones.update(keys)
                 continue
             merged.append(profile)
-            merged_keys.add(key)
+            merged_keys.update(keys)
         for profile in disk_profiles:
-            key = profile_key(profile)
-            if key not in merged_keys and key not in tombstones:
+            keys = profile_keys(profile)
+            if not any(c in merged_keys for c in keys) and not any(c in tombstones for c in keys):
                 merged.append(profile)
-                merged_keys.add(key)
+                merged_keys.update(keys)
 
         _write_state(
             settings=settings,

@@ -42,10 +42,12 @@ PROBE_TARGET = ("1.1.1.1", 443)
 
 #: Where it asks for an *answer*. A connection that completes only proves the
 #: core accepted it: the core's own SOCKS inbound replies before it has dialled
-#: anything, so a dead server reads as healthy. These two are what the probe
-#: sends a request to and reads a reply from, plain HTTP first and TLS second so
-#: a network that blocks one port does not read as a dead profile.
-PROBE_HTTP_TARGET = ("1.1.1.1", 80)
+#: anything, so a dead server reads as healthy. This is the request the probe
+#: sends and the status the reply has to carry. It is the same target the health
+#: check uses, so the two cannot disagree about whether a tunnel works.
+PROBE_HTTP_TARGET = ("www.google.com", 443)
+PROBE_HTTP_PATH = "/gen_204"
+PROBE_EXPECTED_STATUS = 204
 
 #: How long the whole probe may take, past the cheap TCP check.
 DEFAULT_TIMEOUT = 12.0
@@ -183,23 +185,18 @@ def _probe_core(profile: ConnectionProfile, *, timeout: float) -> ProbeResult:
         budget = max(4.0, timeout - 4.0)
         try:
             with _socks5_connect("127.0.0.1", local_port, PROBE_HTTP_TARGET, timeout=budget) as sock:
-                answered, detail = http_round_trip(sock, PROBE_HTTP_TARGET[0], timeout=budget)
+                answered, detail = https_round_trip(sock, PROBE_HTTP_TARGET[0], timeout=budget)
             if answered:
                 return _ok((time.monotonic() - connect_started) * 1000.0,
-                           "The server answered an HTTP request through this profile.")
-            detail = f"the HTTP request was not answered ({detail})"
+                           f"The server answered {PROBE_EXPECTED_STATUS} through this profile.")
+            detail = f"the request did not come back as expected ({detail})"
         except OSError as exc:
-            detail = f"the core did not carry an HTTP request ({exc})"
-        try:
-            with _socks5_connect("127.0.0.1", local_port, PROBE_TARGET, timeout=budget) as sock:
-                answered, tls_detail = tls_round_trip(sock, PROBE_TARGET[0], timeout=budget)
-            if answered:
-                return _ok((time.monotonic() - connect_started) * 1000.0,
-                           "The server completed a TLS handshake through this profile.")
-            detail = f"{detail}, and the TLS handshake was not completed ({tls_detail})"
-        except OSError as exc:
-            detail = f"{detail}, and the core did not carry a TLS handshake either ({exc})"
-        return _core_failure(process, f"The core started but nothing came back through it: {detail}.")
+            detail = f"the core did not carry the request ({exc})"
+        return _core_failure(
+            process,
+            f"The core started, but the request through it did not come back as expected: {detail}. "
+            "If this network blocks that address, the profile can still be fine.",
+        )
     finally:
         if process is not None:
             with contextlib.suppress(Exception):
@@ -256,12 +253,42 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def http_round_trip(sock: socket.socket, host: str, *, timeout: float) -> tuple[bool, str]:
-    """Send one HTTP request over an open socket and wait for the reply.
+def https_round_trip(sock: socket.socket, host: str, *, timeout: float) -> tuple[bool, str]:
+    """Fetch the probe URL over an open socket and check the status it returns.
 
     An empty read is not an answer: the far end closed without saying anything,
-    which is what a tunnel with nothing behind it looks like.
+    which is what a tunnel with nothing behind it looks like. Anything other
+    than the expected status is a failure that says what came back, including a
+    refused certificate, which is what a network that intercepts the request
+    looks like.
     """
+    import ssl
+
+    context = ssl.create_default_context()
+    sock.settimeout(timeout)
+    try:
+        with context.wrap_socket(sock, server_hostname=host) as tls:
+            tls.sendall(
+                f"GET {PROBE_HTTP_PATH} HTTP/1.1\r\nHost: {host}\r\n"
+                f"User-Agent: tunnelconnect-probe\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            reply = tls.recv(64)
+    except ssl.SSLCertVerificationError as exc:
+        return False, f"the certificate {host} presented was not accepted ({exc.verify_message})"
+    except (OSError, ssl.SSLError) as exc:
+        return False, f"{host} did not answer over TLS ({exc})"
+    if not reply:
+        return False, f"{host} closed the connection without answering"
+    if not reply.startswith(b"HTTP/"):
+        return False, f"{host} answered, but not with an HTTP reply"
+    status_line = reply.split(b"\r\n")[0].decode("latin-1", "replace").strip()
+    if f" {PROBE_EXPECTED_STATUS}" not in status_line:
+        return False, f"{host} answered {status_line} instead of {PROBE_EXPECTED_STATUS}"
+    return True, f"{host} answered {PROBE_EXPECTED_STATUS} to {PROBE_HTTP_PATH}"
+
+
+def http_round_trip(sock: socket.socket, host: str, *, timeout: float) -> tuple[bool, str]:
+    """Send one plain HTTP request over an open socket and read the reply."""
     sock.settimeout(timeout)
     sock.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
     reply = sock.recv(32)

@@ -49,9 +49,6 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
 #: An address reached by number, so this probe never depends on DNS.
 PROBE_ADDRESS = "1.1.1.1"
 PROBE_PORT = 443
-#: Plain HTTP is tried first and TLS second, so a network that blocks one port
-#: does not read as a dead tunnel. Either answer is proof of a round trip.
-PROBE_HTTP_PORT = 80
 
 
 #: The resolver the probe asks by address, so no resolver configuration is in
@@ -100,17 +97,29 @@ def dns_query_by_address(
     return True, f"{server}:{port} answered a DNS query for {name} through the tunnel"
 
 
-def _http_round_trip(timeout: float) -> tuple[bool, str]:
-    """Send a request and wait for a reply, by address, through the tunnel."""
-    where = f"{PROBE_ADDRESS}:{PROBE_HTTP_PORT}"
+def _named_round_trip(timeout: float) -> tuple[bool | None, str]:
+    """Fetch the probe URL by name, through the tunnel, and check the status.
+
+    ``None`` means the name could not be resolved at all, which is a resolver
+    answer rather than a verdict on the tunnel: the caller falls back to an
+    address so a broken resolver does not read as a tunnel carrying nothing.
+    """
+    host, port = probe.PROBE_HTTP_TARGET
     try:
-        with socket.create_connection((PROBE_ADDRESS, PROBE_HTTP_PORT), timeout=timeout) as sock:
-            answered, detail = probe.http_round_trip(sock, where, timeout=timeout)
-    except socket.timeout:
-        return False, f"nothing came back from {where}"
-    except OSError as exc:
-        return False, f"{where} could not be reached ({exc})"
-    return answered, f"{detail} through the tunnel" if answered else detail
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return None, f"{host} could not be resolved before the request ({exc})"
+    ipv4 = [info for info in addresses if info[0] == socket.AF_INET] or addresses
+    last = f"{host} could not be reached"
+    for family, socktype, proto, _canonical, sockaddr in ipv4:
+        try:
+            with socket.socket(family, socktype, proto) as sock:
+                sock.settimeout(timeout)
+                sock.connect(sockaddr)
+                return probe.https_round_trip(sock, host, timeout=timeout)
+        except OSError as exc:
+            last = f"{host} could not be reached ({exc})"
+    return False, last
 
 
 def _tls_round_trip(timeout: float) -> tuple[bool, str]:
@@ -136,16 +145,20 @@ def tunnel_carries_traffic(timeout: float = 4.0) -> tuple[bool, str]:
     A connection that merely completes is not proof. The TUN's userspace stack
     answers the handshake locally, so a tunnel whose far end is dead still
     "accepts" a connection; that is how a dead config came to be reported as a
-    DNS failure. Only bytes from the other end prove the request left the
-    machine, so this sends a request and waits for the reply.
+    DNS failure. Only a real answer proves the request left the machine, so this
+    fetches the same URL the Test button fetches and wants the same status back.
     """
-    http_ok, http_detail = _http_round_trip(timeout)
-    if http_ok:
-        return True, http_detail
-    tls_ok, tls_detail = _tls_round_trip(timeout)
-    if tls_ok:
-        return True, tls_detail
-    return False, f"{http_detail}, and {tls_detail}"
+    answered, detail = _named_round_trip(timeout)
+    if answered:
+        return True, detail + " through the tunnel"
+    if answered is None:
+        # The name never resolved, so this says nothing about the tunnel. Prove
+        # traffic by address instead and let the DNS step below name the fault.
+        tls_ok, tls_detail = _tls_round_trip(timeout)
+        if tls_ok:
+            return True, f"{tls_detail}, and {detail}"
+        return False, f"{detail}, and {tls_detail}"
+    return False, detail
 
 
 def check_through_tun(

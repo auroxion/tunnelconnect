@@ -351,8 +351,14 @@ class SessionController(QObject):
         return added
 
     @staticmethod
-    def _key(profile: ConnectionProfile) -> tuple[str, str, int, str]:
-        return (profile.kind.value, profile.connect_host, profile.connect_port, profile.name)
+    def _key(profile: ConnectionProfile) -> str:
+        """What makes two profiles the same config.
+
+        The full identity, not the server: two HTTP Custom configs point at the
+        same host with different payloads, and keying on the server alone merged
+        them and threw the second away while reporting only the first as added.
+        """
+        return storage.profile_key(profile)
 
     def can_delete(self) -> bool:
         """Whether the selected config may be deleted right now.
