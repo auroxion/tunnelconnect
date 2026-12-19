@@ -6,13 +6,15 @@ publisher, no product name. Support cannot tell two builds apart that way, and
 Windows' own "Apps & features" list shows a blank version for the app.
 
 The file is written at build time from ``src/tunnelconnect/__init__.py``, so the
-resource cannot drift from the version the app reports. PyInstaller accepts the
-plain ``key=value`` form below; everything not named here is filled in with
-sensible defaults by PyInstaller itself.
+resource cannot drift from the version the app reports. PyInstaller reads the
+file as a Python ``VSVersionInfo`` expression, so it is written as one and
+parsed here before it is handed over: a bad value fails the build with a clear
+message instead of PyInstaller's "failed to deserialize".
 """
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -23,14 +25,26 @@ _VERSION_LINE = re.compile(r'^__version__ = "([^"]+)"', re.MULTILINE)
 
 _TEMPLATE = """\
 # UTF-8
-CompanyName={company}
-FileDescription={description}
-FileVersion={file_version}
-InternalName={internal_name}
-LegalCopyright={copyright}
-OriginalFilename={original_filename}
-ProductName=TunnelConnect
-ProductVersion={file_version}
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={four},
+    prodvers={four},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable('040904B0', [
+{strings}
+      ])
+    ]),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
 """
 
 
@@ -43,11 +57,11 @@ def read_version(root: Path) -> str:
     return match.group(1)
 
 
-def _four_part(version: str) -> str:
+def _four_part(version: str) -> tuple[int, int, int, int]:
     """A version Windows accepts in a resource: four numbers, nothing else.
 
-    ``1.1.0`` becomes ``1.1.0.0``. A suffix such as ``-rc1`` is dropped rather
-    than guessed at, because the resource holds numbers only.
+    ``1.1.0`` becomes ``1, 1, 0, 0``. A suffix such as ``-rc1`` is dropped
+    rather than guessed at, because the resource holds numbers only.
     """
     numbers: list[int] = []
     for piece in re.split(r"[.\-+]", version.strip())[:4]:
@@ -55,7 +69,7 @@ def _four_part(version: str) -> str:
         numbers.append(int(digits.group()) if digits else 0)
     while len(numbers) < 4:
         numbers.append(0)
-    return ".".join(str(number) for number in numbers[:4])
+    return numbers[0], numbers[1], numbers[2], numbers[3]
 
 
 def write_version_file(
@@ -69,17 +83,24 @@ def write_version_file(
     copyright_text: str = "Copyright (C) 2026 AUROXION",
 ) -> Path:
     """Write a PyInstaller version resource and return its path."""
+    four = _four_part(version)
+    fields = (
+        ("CompanyName", company),
+        ("FileDescription", description),
+        ("FileVersion", ".".join(str(part) for part in four)),
+        ("InternalName", internal_name),
+        ("LegalCopyright", copyright_text),
+        ("OriginalFilename", original_filename),
+        ("ProductName", "TunnelConnect"),
+        ("ProductVersion", ".".join(str(part) for part in four)),
+    )
+    strings = ",\n".join(
+        f"        StringStruct({key!r}, {value!r})" for key, value in fields
+    )
+    text = _TEMPLATE.format(four=four, strings=strings)
+    ast.parse(text)  # a resource PyInstaller cannot read must not reach the build
+
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(
-        _TEMPLATE.format(
-            company=company,
-            description=description,
-            file_version=_four_part(version),
-            internal_name=internal_name,
-            copyright=copyright_text,
-            original_filename=original_filename,
-        ),
-        encoding="utf-8",
-    )
+    destination.write_text(text, encoding="utf-8")
     return destination
