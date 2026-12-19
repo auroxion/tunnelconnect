@@ -61,7 +61,12 @@ class LicensesDialog(QDialog):
         body = QHBoxLayout()
         body.setSpacing(10)
         self.list = QListWidget(self)
-        self.list.setFixedWidth(200)
+        self.list.setFixedWidth(210)
+        # Long titles are elided rather than wrapped: a wrapped row makes the
+        # list jump as the selection moves.
+        self.list.setWordWrap(False)
+        self.list.setTextElideMode(Qt.TextElideMode.ElideRight)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.setStyleSheet(
             f"QListWidget {{ background: {theme.BTN}; color: {theme.TEXT};"
             f" border: 1px solid {theme.LINE}; border-radius: 8px; }}"

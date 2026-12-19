@@ -53,7 +53,7 @@ def _titles() -> dict[str, str]:
     return {
         "LICENSE": "TunnelConnect (Apache-2.0)",
         "NOTICE": "Notice",
-        "SOURCES.md": "Where the bundled code comes from",
+        "SOURCES.md": "Sources and written offer",
         "xray-MPL-2.0.txt": "xray (MPL-2.0)",
         "sing-box-GPL-3.0-or-later.txt": "sing-box (GPL-3.0-or-later)",
         "GPL-3.0.txt": "GNU GPL version 3",
