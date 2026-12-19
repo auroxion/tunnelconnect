@@ -242,6 +242,30 @@ def _derive_master_key(config: dict[str, Any]) -> bytes:
     return hashlib.sha256(payload.encode("utf-8")).digest()
 
 
+def _open_iv_prefixed(payload: bytes, l1_key: bytes) -> tuple[int, int] | None:
+    """Open the layout that puts the IV in front of the ciphertext.
+
+    Later app versions stop using a fixed IV: the first 16 bytes of the payload
+    are the IV for AES-256-CBC over the rest, which decrypts to the same kind of
+    colon-separated text. Only the shape of that text is reported here, because
+    the envelope behind it is not implemented; the return value is the size of
+    its first two fields, so the message can describe what was found.
+    """
+    if len(payload) < 48 or (len(payload) - 16) % 16:
+        return None
+    with contextlib.suppress(Exception):
+        text = unpad(AES.new(l1_key, AES.MODE_CBC, payload[:16]).decrypt(payload[16:]), 16).decode("utf-8")
+        fields = text.split(":")
+        if len(fields) != 3:
+            return None
+        sizes = []
+        for field in fields[:2]:
+            padded = field + "=" * (-len(field) % 4)
+            sizes.append(len(base64.b64decode(padded, validate=True)))
+        return sizes[0], sizes[1]
+    return None
+
+
 class EhiFormat(FormatDecoder):
     """Decoder for HTTP Injector (.ehi) configuration files."""
 
@@ -266,15 +290,11 @@ class EhiFormat(FormatDecoder):
         matched_iv: bytes | None = None
 
         version = _container_version(data)
-        if version and version not in _KEY_SETS:
-            raise DecodingError(
-                f"This .ehi comes from HTTP Injector {version}. The key sets this build carries are for "
-                f"{', '.join(sorted(_KEY_SETS))}, and the outer layer is keyed per app version: the keys for "
-                f"{version} have to be recovered from that version's APK. Another version's keys are not "
-                "tried on it, because they cannot open it.",
-                format_name=self.format_id,
-            )
-        keys = _KEY_SETS.get(version, _DEFAULT_KEY_SET)
+        # The outer key is the same across the app versions we have seen: the
+        # 4.5.8 files open with the set recovered from 6.5.0. What changed
+        # between them is the shape of the container, not the key, so the set is
+        # always tried and the version only ever appears in what we say.
+        keys = _DEFAULT_KEY_SET
 
         for iv in (*keys.bypass_ivs, *keys.standard_ivs):
             with contextlib.suppress(Exception):
@@ -293,10 +313,26 @@ class EhiFormat(FormatDecoder):
                     break
 
         if not config:
+            # A later layout puts the IV in front of the ciphertext instead of
+            # using a fixed one. Opening that much is worth doing even though the
+            # envelope behind it is a different shape: it says the file and the
+            # key are fine and the missing piece is the inner envelope.
+            later_layout = _open_iv_prefixed(payload, keys.l1_key)
+            if later_layout is not None:
+                named = f" comes from HTTP Injector {version}" if version else ""
+                first_field, second_field = later_layout
+                raise DecodingError(
+                    f"This .ehi{named} and opens at its outer layer with the key this decoder carries, but the "
+                    "envelope inside it is a layout this decoder does not implement: three fields of "
+                    f"{first_field} and {second_field} bytes in front of the payload, instead of the "
+                    "16-byte IV and throwaway field it expects. The file is fine and the key is right; "
+                    "the inner step for this layout is what is missing.",
+                    format_name=self.format_id,
+                )
             if version:
                 raise DecodingError(
-                    f"This .ehi names HTTP Injector {version}, and the key set for that version does not open "
-                    "it: either the file is damaged, or it was written by a build that changed its keys.",
+                    f"This .ehi names HTTP Injector {version}, and the key set this build carries does not "
+                    "open it: either the file is damaged, or it was written by a build that changed its keys.",
                     format_name=self.format_id,
                 )
             raise DecodingError(
