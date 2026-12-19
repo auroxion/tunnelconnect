@@ -19,7 +19,9 @@ ways, and the scheme in the text says which:
     A single locked profile: version byte, 12-byte IV, then AES-256-GCM
     ciphertext. Its key is produced by a native function inside SlipNet's
     ``libslipstream`` library, so it is the vendor's secret, not something this
-    decoder carries. Those files are refused with that reason.
+    decoder carries. Those files are refused with that reason, after their
+    envelope is checked the way the app checks it, so a link that was cut off
+    is reported as damaged rather than as merely locked.
 
 Everything here was established from the app's own open-source exporter and
 lock utility, not from a third-party decoder, so the field layout is the one
@@ -31,6 +33,7 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import re
 from typing import Any
 
 from Crypto.Cipher import AES
@@ -46,6 +49,7 @@ _FIELD_DELIMITER = "|"
 _RESOLVER_DELIMITER = ","
 _RESOLVER_PART_DELIMITER = ":"
 
+_ENCRYPTED_VERSION = 0x01
 _BUNDLE_VERSION = 0x01
 _BUNDLE_SALT_SIZE = 16
 _BUNDLE_IV_SIZE = 12
@@ -287,6 +291,59 @@ def _decode_plain(payload: str) -> list[dict[str, Any]]:
     return profiles
 
 
+def _check_locked(payload: str) -> int:
+    """Validate a slipnet-enc:// envelope and return its format version.
+
+    The app's own LockPasswordUtil.decryptConfig rejects a payload that is
+    empty, too short for the IV and GCM tag, or carries an unknown version
+    before it ever reaches the key. Doing the same here keeps a link that a
+    chat app elided or a copy that lost its tail from being reported as merely
+    locked: those files are damaged, and no key would open them.
+    """
+    cleaned = "".join(payload.split())
+    if not cleaned:
+        raise DecodingError(
+            "This slipnet-enc:// link carries no payload after the scheme, so it was cut off before "
+            "it was saved.",
+            format_name="slipnet",
+        )
+    padded = cleaned + "=" * (-len(cleaned) % 4)
+    try:
+        raw = base64.b64decode(padded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        # The app writes standard base64, but its own link parser falls back to
+        # the URL-safe alphabet, so a re-encoded link is not treated as damage.
+        if not re.fullmatch(r"[A-Za-z0-9_-]+=*", cleaned):
+            raise DecodingError(
+                "This locked SlipNet link is not clean base64 after the scheme, so it was elided or "
+                f"re-wrapped in transit and the profile cannot be recovered from it ({exc}).",
+                format_name="slipnet",
+            ) from exc
+        try:
+            raw = base64.urlsafe_b64decode(padded)
+        except (binascii.Error, ValueError) as exc2:
+            raise DecodingError(
+                "This locked SlipNet link is not clean base64 after the scheme, so it was elided or "
+                f"re-wrapped in transit and the profile cannot be recovered from it ({exc2}).",
+                format_name="slipnet",
+            ) from exc2
+
+    minimum = 1 + _BUNDLE_IV_SIZE + _TAG_SIZE
+    if len(raw) < minimum:
+        raise DecodingError(
+            f"This locked SlipNet link holds {len(raw)} bytes once decoded, but a locked profile is at "
+            f"least {minimum} (version, IV and tag), so it was cut off in transit.",
+            format_name="slipnet",
+        )
+    if raw[0] != _ENCRYPTED_VERSION:
+        raise DecodingError(
+            f"This locked SlipNet link says format version {raw[0]}; the app writes version "
+            f"{_ENCRYPTED_VERSION}, so the link is damaged or came from a newer exporter.",
+            format_name="slipnet",
+        )
+    return raw[0]
+
+
 def _decode_bundle(payload: str, passphrase: str) -> list[dict[str, Any]]:
     raw = _b64(payload)
     minimum = 1 + _BUNDLE_SALT_SIZE + _BUNDLE_IV_SIZE + _TAG_SIZE
@@ -342,10 +399,12 @@ class SlipNetFormat(FormatDecoder):
         lowered = text.lower()
 
         if lowered.startswith(_ENCRYPTED_SCHEME):
+            version = _check_locked(text[len(_ENCRYPTED_SCHEME) :])
             raise DecodingError(
-                "This is a locked SlipNet profile (slipnet-enc://). Its contents are encrypted with a key "
-                "built into SlipNet's own native library, which this decoder does not carry, so it cannot "
-                "be opened here. A plain slipnet:// link or a password bundle can.",
+                "This is a locked SlipNet profile (slipnet-enc://, format version "
+                f"{version}). Its contents are encrypted with a key built into SlipNet's own native "
+                "library, which this decoder does not carry, so it cannot be opened here. A plain "
+                "slipnet:// link or a password bundle can.",
                 format_name=self.format_id,
             )
 
