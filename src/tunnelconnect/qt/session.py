@@ -25,7 +25,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from tunnelconnect import bundled, retry, storage
+from tunnelconnect import bundled, i18n, retry, storage
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
 from tunnelconnect.dependencies import check_profile_dependencies
 from tunnelconnect.health import check_through_tun
@@ -57,7 +57,7 @@ def endpoint_label(profile: ConnectionProfile) -> str:
 def facts_line(profile: ConnectionProfile | None) -> str:
     """The dropdown cannot fit protocol and endpoint; the status line can."""
     if profile is None:
-        return "drag a config file here to load a profile"
+        return i18n.tr("drag a config file here to load a profile")
     return f"{kind_label(profile)} · {endpoint_label(profile)}"
 
 

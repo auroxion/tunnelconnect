@@ -304,6 +304,11 @@ def run(argv: list[str] | None = None) -> int:
     instance.on_raise = bring_to_front
     instance.on_open = window.open_configs
     window.show()
+    # First launch asks which language to use; every launch after it reads the
+    # answer from the settings and applies it before the window paints. A smoke
+    # run is not a person at a keyboard, so it never waits on the question.
+    if not smoke:
+        window.ask_language_once()
     install_tray(app, window, controller, bring_to_front)
 
     # One quiet check per launch, after the window is up and never on the way
