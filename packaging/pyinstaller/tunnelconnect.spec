@@ -27,6 +27,14 @@ PLATFORM_KEY = "windows-x64" if WINDOWS else "linux-x64"
 CORES = ROOT / "vendor" / "cores" / PLATFORM_KEY
 APP_NAME = "TunnelConnect"
 
+# The version resource the Windows executables carry. Without it, file properties
+# show no version and support cannot tell two builds apart. It is written from
+# src/tunnelconnect/__init__.py, so it cannot drift from what the app reports.
+sys.path.insert(0, str(ROOT / "scripts"))
+from version_info import read_version, write_version_file  # noqa: E402
+
+VERSION = read_version(ROOT)
+
 # Package data the app reads at run time: the format decoders' tables and the
 # stylesheet. Without these the frozen app starts and then cannot open a config.
 datas = collect_data_files("tunnelcodec") + collect_data_files("tunnelconnect")
@@ -64,6 +72,7 @@ window = EXE(
     upx=False,
     console=False,
     icon=str(ICONS / "dev.tunnelconnect.App.ico") if WINDOWS else None,
+    version=str(write_version_file(ROOT / "build" / "version-window.txt", VERSION)) if WINDOWS else None,
 )
 
 exes = [window]
@@ -97,6 +106,13 @@ if WINDOWS:
             console=False,
             icon=str(ICONS / "dev.tunnelconnect.App.ico"),
             manifest=str(ROOT / "packaging" / "windows" / "helper.manifest"),
+            version=str(write_version_file(
+                ROOT / "build" / "version-helper.txt",
+                VERSION,
+                description="TunnelConnect privileged helper",
+                internal_name="TunnelConnectHelper",
+                original_filename="TunnelConnectHelper.exe",
+            )),
         )
     )
 
