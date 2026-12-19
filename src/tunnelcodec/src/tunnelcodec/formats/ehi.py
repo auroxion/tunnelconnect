@@ -15,8 +15,9 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import struct
-from typing import Any
+from typing import Any, NamedTuple
 
 from Crypto.Cipher import AES, ChaCha20_Poly1305
 from Crypto.Util.Padding import unpad
@@ -52,6 +53,41 @@ _CUSTOM_ALPHABET = "RkLC2QaVMPYgGJW/A4f7qzDb9e+t6Hr0Zp8OlNyjuxKcTw1o5EIimhBn3Uvd
 _TRANSLATION_TABLE = str.maketrans(_CUSTOM_ALPHABET, _STD_ALPHABET)
 
 _VITAL_KEYS = frozenset({"overwriteServerData"})
+
+#: What a version field looks like: 4.5.8, 6.5.0, 10.
+_VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+
+
+class _KeySet(NamedTuple):
+    """Everything one app version's outer and inner layers need."""
+
+    l1_key: bytes
+    l2_key: bytes
+    xxtea_key: bytes
+    bypass_ivs: tuple[bytes, ...]
+    standard_ivs: tuple[bytes, ...]
+
+
+#: Key sets by the app version the container names in its header.
+#:
+#: 6.5.0 is the version these constants were recovered from; every public
+#: decoder carries the same set. A version that is not listed here has no
+#: entry on purpose: the outer layer is keyed per app version, and a file from
+#: a version we have no keys for is reported as such instead of being tried
+#: against another version's keys, which would only ever produce noise.
+_KEY_SETS: dict[str, _KeySet] = {
+    "6.5.0": _KeySet(
+        l1_key=_L1_KEY,
+        l2_key=_L2_KEY_STATIC,
+        xxtea_key=_XXTEA_MASTER_KEY,
+        bypass_ivs=_BYPASS_IVS,
+        standard_ivs=_STANDARD_IVS,
+    ),
+}
+
+#: Used for a container that names no version at all, which is what a file our
+#: own writer made looks like. A named version never falls back to this.
+_DEFAULT_KEY_SET = _KEY_SETS["6.5.0"]
 
 
 def _custom_b64_decode(encoded: str) -> bytes:
@@ -150,16 +186,18 @@ def _xxtea_decrypt(data: bytes, key: bytes) -> bytes:
 def _container_version(data: bytes) -> str:
     """The app version the container names, for saying which one this is.
 
-    The header carries it as a length-prefixed UTF field; a file that is not
-    an .ehi has nothing there, and an empty string is the answer then.
+    The header carries it as a length-prefixed UTF field. Only a field that
+    reads as a version (digits and dots) is taken as one: a file our own writer
+    made puts something else there, and that is reported as no version rather
+    than as a version with a strange name.
     """
     with contextlib.suppress(struct.error, IndexError, UnicodeDecodeError):
         stream = io.BytesIO(data)
-        for _ in range(2):
+        for index in range(2):
             length = struct.unpack(">H", stream.read(2))[0]
             value = stream.read(length).decode("utf-8")
-            if _ == 1:
-                return value
+            if index == 1:
+                return value if _VERSION_RE.fullmatch(value) else ""
             stream.read(8)
     return ""
 
@@ -227,16 +265,27 @@ class EhiFormat(FormatDecoder):
         config: dict[str, Any] | None = None
         matched_iv: bytes | None = None
 
-        for iv in (*_BYPASS_IVS, *_STANDARD_IVS):
+        version = _container_version(data)
+        if version and version not in _KEY_SETS:
+            raise DecodingError(
+                f"This .ehi comes from HTTP Injector {version}. The key sets this build carries are for "
+                f"{', '.join(sorted(_KEY_SETS))}, and the outer layer is keyed per app version: the keys for "
+                f"{version} have to be recovered from that version's APK. Another version's keys are not "
+                "tried on it, because they cannot open it.",
+                format_name=self.format_id,
+            )
+        keys = _KEY_SETS.get(version, _DEFAULT_KEY_SET)
+
+        for iv in (*keys.bypass_ivs, *keys.standard_ivs):
             with contextlib.suppress(Exception):
-                cipher = AES.new(_L1_KEY, AES.MODE_CBC, iv)
+                cipher = AES.new(keys.l1_key, AES.MODE_CBC, iv)
                 layer1_text = unpad(cipher.decrypt(payload), 16).decode("utf-8")
                 parts = layer1_text.split(":")
                 if len(parts) < 3:
                     continue
-                cipher2 = AES.new(_L2_KEY_STATIC, AES.MODE_CBC, base64.b64decode(parts[0]))
+                cipher2 = AES.new(keys.l2_key, AES.MODE_CBC, base64.b64decode(parts[0]))
                 garbage = unpad(cipher2.decrypt(base64.b64decode(parts[2])), 16)
-                final_raw = _xxtea_decrypt(garbage, _XXTEA_MASTER_KEY)
+                final_raw = _xxtea_decrypt(garbage, keys.xxtea_key)
                 start = final_raw.find(b"{")
                 if start != -1:
                     config = json.loads(final_raw[start:].decode("utf-8", errors="ignore"))
@@ -244,18 +293,19 @@ class EhiFormat(FormatDecoder):
                     break
 
         if not config:
-            version = _container_version(data)
-            named = f" from HTTP Injector {version}" if version else ""
+            if version:
+                raise DecodingError(
+                    f"This .ehi names HTTP Injector {version}, and the key set for that version does not open "
+                    "it: either the file is damaged, or it was written by a build that changed its keys.",
+                    format_name=self.format_id,
+                )
             raise DecodingError(
-                f"This .ehi comes{named}, but its outer layer does not open with the key set this "
-                "decoder carries: those keys were recovered from a different app version, and the "
-                "key for this one has to come from its APK.",
-                format_name=self.format_id,
+                "Failed to decrypt the outer envelope with any known IV.", format_name=self.format_id
             )
 
         target_salt = config.get("configSalt", "EVZJNI")
 
-        if matched_iv in _BYPASS_IVS:
+        if matched_iv in keys.bypass_ivs:
             parsed_final: dict[str, Any] = config
         else:
             target_data = config.get("configData")
