@@ -58,8 +58,18 @@ def _attach_console() -> None:
     try:
         import ctypes
 
-        if not ctypes.windll.kernel32.AttachConsole(-1):  # ATTACH_PARENT_PROCESS
+        kernel32 = ctypes.windll.kernel32
+        if not kernel32.AttachConsole(-1):  # ATTACH_PARENT_PROCESS
             return
+        # The console's own code page is what turns these bytes into glyphs, and
+        # a config file can be named in any script (Arabic is common here). Set
+        # it to UTF-8, which is what the handles below are opened with, so a
+        # name prints as itself instead of as question marks.
+        try:
+            kernel32.SetConsoleOutputCP(65001)
+            kernel32.SetConsoleCP(65001)
+        except Exception:  # noqa: BLE001 - printing at all matters more than the page
+            pass
         for name, mode, device in (
             ("stdin", "r", "CONIN$"),
             ("stdout", "w", "CONOUT$"),
