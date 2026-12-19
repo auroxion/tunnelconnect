@@ -53,6 +53,10 @@ fi
 cp "${ROOT_DIR}/packaging/aur/dev.tunnelconnect.App.metainfo.xml" "${APP_DIR}/usr/share/metainfo/"
 cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" \
   "${APP_DIR}/usr/share/icons/hicolor/512x512/apps/dev.tunnelconnect.App.png"
+# The licence and the notice travel with the image, in the place a desktop
+# looks for them.
+mkdir -p "${APP_DIR}/usr/share/licenses/tunnelconnect"
+cp "${ROOT_DIR}/LICENSE" "${ROOT_DIR}/NOTICE" "${APP_DIR}/usr/share/licenses/tunnelconnect/"
 # appimagetool looks for the entry and the icon at the AppDir root.
 cp "${ROOT_DIR}/packaging/aur/tunnelconnect.desktop" "${APP_DIR}/dev.tunnelconnect.App.desktop"
 cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" "${APP_DIR}/dev.tunnelconnect.App.png"

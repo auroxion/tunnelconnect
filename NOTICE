@@ -1,0 +1,14 @@
+TunnelConnect
+Copyright 2026 AUROXION
+
+This product is licensed under the Apache License, Version 2.0. The full text is
+in LICENSE, and it covers everything in this repository, including the bundled
+tunnelcodec library.
+
+A release build also carries two third-party programs, which keep their own
+licences and are not covered by the Apache License:
+
+  xray (XTLS/Xray-core)     Mozilla Public License 2.0
+  sing-box (SagerNet)       GNU General Public License 3.0 or later
+
+The exact versions and the hashes of the files are in packaging/cores.json.

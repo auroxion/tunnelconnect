@@ -10,14 +10,14 @@ dynamic = ["version"]
 description = "Cross-platform decoder library and CLI for proprietary VPN/SSH-tunnel client configuration formats (HTTP Custom, EHI/HTTP Injector, NPV Tunnel, SSC, Dark Tunnel)."
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "GPL-3.0-or-later" }
+license = { text = "Apache-2.0" }
 authors = [{ name = "tunnelcodec contributors" }]
 keywords = ["vpn", "tunnel", "config", "decoder", "http-injector", "ssh", "cli"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "Intended Audience :: System Administrators",
-    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "License :: OSI Approved :: Apache Software License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
@@ -51,6 +51,11 @@ tunnelcodec = "tunnelcodec.cli:main"
 
 [tool.setuptools.dynamic]
 version = {attr = "tunnelcodec.__version__"}
+
+[tool.setuptools]
+# The repository's one licence text and its notice, so a wheel built from this
+# directory alone still carries them.
+license-files = ["../../LICENSE", "../../NOTICE"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

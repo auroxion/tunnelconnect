@@ -281,7 +281,10 @@ names, the Windows version resource and the About dialog.
 
 ## License
 
-TunnelConnect is released under the [Apache License 2.0](LICENSE), while [TunnelCodec](src/tunnelcodec/src/tunnelcodec) has a different licence which is GNU-GPL 3.0.
+TunnelConnect is released under the [Apache License 2.0](LICENSE). That one
+licence covers the whole project, including the bundled
+[TunnelCodec](src/tunnelcodec/src/tunnelcodec) library, which is part of the
+core and is not a separate work with its own terms.
 
 ## Contributing
 

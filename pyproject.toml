@@ -72,6 +72,8 @@ build = ["pyinstaller>=6.11,<7"]
 version = {attr = "tunnelconnect.__version__"}
 
 [tool.setuptools]
+# The one licence text in the repository, shipped inside the wheel.
+license-files = ["LICENSE", "NOTICE"]
 package-dir = {"" = "src", "tunnelcodec" = "src/tunnelcodec/src/tunnelcodec"}
 packages = [
     "tunnelconnect",

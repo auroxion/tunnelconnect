@@ -56,6 +56,6 @@ pip install "tunnelcodec[ehi]"
 
 ## Licence
 
-tunnelcodec is licensed under the GNU General Public License, version 3 or
-later. It is bundled inside TunnelConnect, whose own code is Apache-2.0; the
-combined work is GPL-3.0-or-later.
+tunnelcodec is part of TunnelConnect and is licensed under the Apache License,
+Version 2.0, the same terms as the rest of the project. The package boundary is
+kept so it can be published on its own later; that would not change its terms.

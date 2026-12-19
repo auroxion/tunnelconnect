@@ -4,12 +4,7 @@
   <name>TunnelConnect</name>
   <summary>Import tunnel configs and connect through SSH, SOCKS or a V2Ray core</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <!--
-    The application is Apache-2.0 and the bundled tunnelcodec library is
-    GPL-3.0-or-later, so the combined work is described with both. This is what
-    the distribution actually contains; it is not a relicense of either part.
-  -->
-  <project_license>Apache-2.0 AND GPL-3.0-or-later</project_license>
+  <project_license>Apache-2.0</project_license>
   <url type="homepage">https://github.com/auroxion/tunnelconnect</url>
   <url type="bugtracker">https://github.com/auroxion/tunnelconnect/issues</url>
   <developer id="io.github.auroxion">

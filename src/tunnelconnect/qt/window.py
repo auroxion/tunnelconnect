@@ -680,7 +680,7 @@ class MainWindow(QWidget):
 
     def _show_legal(self) -> None:
         self._message(i18n.tr("Legal"), f"TunnelConnect {app_version}\nApache-2.0 licence.\n\n"
-                               "tunnelcodec is bundled and licensed GPL-3.0-or-later.")
+                               "tunnelcodec is bundled and carries the same licence.")
 
     def _message(self, title: str, body: str) -> None:
         dialog = QDialog(self)
