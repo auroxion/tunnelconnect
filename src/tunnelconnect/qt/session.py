@@ -790,16 +790,30 @@ class SessionController(QObject):
         return None
 
     def _kill_switch_endpoints(self, profile: ConnectionProfile) -> list[tuple[str, int]]:
-        """The connector's own upstream addresses, which must stay reachable."""
+        """The connector's own upstream addresses, which must stay reachable.
+
+        The connector pins one address when it dials, and a fresh lookup here can
+        return a different member of the same rotation: a deny-by-default table
+        that only listed the new answer cut the connection the connector was
+        already using, which reads as the peer resetting it. Both go in, and the
+        list is logged so a reset right after install can be traced.
+        """
         try:
             infos = socket.getaddrinfo(profile.connect_host, profile.connect_port, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise ConnectError("cannot resolve",
                                f"could not resolve {profile.connect_host} for the kill switch: {exc}") from exc
-        addresses = sorted({str(info[4][0]) for info in infos})
+        addresses = {str(info[4][0]) for info in infos}
+        pinned = self._connector.upstream_address if self._connector is not None else ""
+        if pinned:
+            addresses.add(pinned)
         if not addresses:
             raise ConnectError("cannot resolve", f"could not resolve {profile.connect_host}")
-        return [(address, profile.connect_port) for address in addresses]
+        ordered = sorted(addresses)
+        self.log_line(
+            f"kill switch keeps the connector endpoint reachable: {', '.join(ordered)}:{profile.connect_port}"
+        )
+        return [(address, profile.connect_port) for address in ordered]
 
     def _teardown(self) -> None:
         """Tunnel and rules down first, then the connector under them."""
