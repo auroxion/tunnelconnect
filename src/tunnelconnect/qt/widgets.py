@@ -307,8 +307,10 @@ class ProfilePopup(QWidget):
         self._names = names
         self._current = current
         self._hover = current if 0 <= current < len(names) else 0
-        self._top = 0
         self._visible = min(self.MAX_ROWS, max(1, len(names)))
+        # Open around the selected profile: with more profiles than rows, a
+        # list that always started at the top hid the profile in use.
+        self._top = max(0, min(self._hover - self._visible // 2, len(names) - self._visible))
         height = self._visible * self.ROW_H + self.PAD * 2
         self.setFixedSize(theme.DD_W, height)
         self.setMouseTracking(True)
@@ -350,7 +352,22 @@ class ProfilePopup(QWidget):
             paint.draw_text(painter, endpoint_text, QRectF(endpoint_x, y + 11, 132, 16),
                             mono, theme.color(theme.FAINT),
                             endpoint_align | Qt.AlignmentFlag.AlignTop)
+        if len(self._names) > self._visible:
+            self._draw_scroll_hint(painter)
         painter.end()
+
+    def _draw_scroll_hint(self, painter: QPainter) -> None:
+        """Thin bar on the right edge: the profile list runs past the popup."""
+        track_top = self.PAD + 4
+        track_h = self.height() - self.PAD * 2 - 8
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme.color(theme.MENU_LINE))
+        painter.drawRoundedRect(QRectF(self.width() - 5, track_top, 2, track_h), 1, 1)
+        thumb_h = max(16.0, track_h * self._visible / len(self._names))
+        max_top = len(self._names) - self._visible
+        offset = (track_h - thumb_h) * (self._top / max_top) if max_top > 0 else 0.0
+        painter.setBrush(theme.color(theme.FAINT))
+        painter.drawRoundedRect(QRectF(self.width() - 5, track_top + offset, 2, thumb_h), 1, 1)
 
     def _row_at(self, pos: QPoint) -> int | None:
         if pos.y() < self.PAD:
@@ -360,6 +377,26 @@ class ProfilePopup(QWidget):
             return None
         index = self._top + int(row)
         return index if index < len(self._names) else None
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt API
+        steps = event.angleDelta().y()
+        if steps:
+            self._scroll(-1 if steps > 0 else 1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def _scroll(self, delta: int) -> None:
+        """Move the window over the profile list and keep the highlight in it."""
+        top = max(0, min(self._top + delta, len(self._names) - self._visible))
+        if top == self._top:
+            return
+        self._top = top
+        if self._hover < self._top:
+            self._hover = self._top
+        elif self._hover >= self._top + self._visible:
+            self._hover = self._top + self._visible - 1
+        self.update()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
         row = self._row_at(event.position().toPoint())
