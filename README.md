@@ -20,7 +20,7 @@ TunnelConnect requires:
 - `sing-box` on `PATH` for full-device TUN routing when running from a source checkout
 - Linux full-device routing: `/dev/net/tun`, `nftables`, and the privileges the helper asks for at connect
 - Windows full-device routing: Wintun, which ships beside the bundled `sing-box`
-- `argon2-cffi` for EHI profiles
+- `argon2-cffi` to open a locked `.ehi`; plain `.ehi` files need nothing extra. The release builds install it
 
 ## Installation
 
@@ -42,11 +42,13 @@ uv sync          # installs the locked, audited versions
 uv audit         # re-checks them for known advisories
 ```
 
-To enable EHI support:
+To open locked `.ehi` files from a source checkout:
 
 ```bash
 .venv/bin/python -m pip install ".[ehi]"
 ```
+
+Plain `.ehi` files open without it. The release builds carry it, so both kinds open there.
 
 The installed wheel contains both `tunnelconnect` and `tunnelcodec`.
 
@@ -176,7 +178,7 @@ TunnelConnect recognizes these codec formats:
 | Format              | Typical inputs                                        |
 | ------------------- | ----------------------------------------------------- |
 | HTTP Custom         | `.hc` and compatible binary profiles                  |
-| EHI / HTTP Injector | `.ehi` profiles when EHI support is installed         |
+| EHI / HTTP Injector | `.ehi` profiles, plain and locked                    |
 | NPVT                | NPV Tunnel profiles such as `.npvt`                   |
 | NPVS                | NPV Tunnel export containers (`.npvs`, `.npv4`)       |
 | HAT                 | HA Tunnel Plus profiles such as `.hat`                |

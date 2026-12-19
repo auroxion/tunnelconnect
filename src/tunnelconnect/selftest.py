@@ -46,7 +46,17 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001 - a missing Qt is exactly what this reports
         print(f"PySide6: missing ({exc})")
 
+    # A locked .ehi needs this, and it is an optional extra: a build that forgot
+    # it can open plain .ehi files but not locked ones, which is worth saying in
+    # the artefact's own report rather than discovering from a bug report.
     missing: list[str] = []
+    try:
+        import argon2
+
+        print(f"argon2-cffi: {argon2.__version__} (locked .ehi files can open)")
+    except Exception as exc:  # noqa: BLE001 - this is exactly what it reports
+        print(f"argon2-cffi: MISSING ({exc}); locked .ehi files cannot open")
+        missing.append("argon2-cffi")
     try:
         from tunnelconnect.qt.app import TRAY_STATE_COLOURS, _icon_candidates, tray_icon_candidates
 

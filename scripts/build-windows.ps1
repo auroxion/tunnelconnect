@@ -68,7 +68,7 @@ $pythonVersion = if ($env:PYTHON_VERSION) { $env:PYTHON_VERSION } else { "3.10" 
 Write-Host "Python: $pythonVersion (the version the lockfile is resolved for)"
 
 Write-Host "`n[1/5] Installing the locked dependencies..."
-uv sync --frozen --group build --no-editable --python $pythonVersion --reinstall-package tunnelconnect
+uv sync --frozen --group build --extra ehi --no-editable --python $pythonVersion --reinstall-package tunnelconnect
 if ($LASTEXITCODE -ne 0) { Fail "could not install the Python dependencies." "Check the network, then run: uv sync --frozen --group build --no-editable --python $pythonVersion" }
 
 Write-Host "`n[2/5] Downloading and verifying the core binaries (xray, sing-box)..."

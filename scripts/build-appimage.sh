@@ -13,7 +13,7 @@ cd "${ROOT_DIR}"
 
 # --reinstall-package: a local rebuild of the same version must not reuse a
 # cached wheel of the previous source.
-uv sync --frozen --group build --no-editable --python "${PYTHON_VERSION}" --reinstall-package tunnelconnect
+uv sync --frozen --group build --extra ehi --no-editable --python "${PYTHON_VERSION}" --reinstall-package tunnelconnect
 .venv/bin/python scripts/fetch-cores.py --platform linux-x64
 .venv/bin/python -m PyInstaller --noconfirm --distpath dist --workpath build \
   packaging/pyinstaller/tunnelconnect.spec
