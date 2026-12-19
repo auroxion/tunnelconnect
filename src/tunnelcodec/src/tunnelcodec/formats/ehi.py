@@ -71,10 +71,10 @@ class _KeySet(NamedTuple):
 #: Key sets by the app version the container names in its header.
 #:
 #: 6.5.0 is the version these constants were recovered from; every public
-#: decoder carries the same set. A version that is not listed here has no
-#: entry on purpose: the outer layer is keyed per app version, and a file from
-#: a version we have no keys for is reported as such instead of being tried
-#: against another version's keys, which would only ever produce noise.
+#: decoder carries the same set. Across the versions we have opened, the keys
+#: are identical and only the IV that starts the outer layer differs, so a
+#: version that is not listed here is a version whose IVs we do not have, not
+#: one with different keys. Entries are additive: adding a version appends one.
 _KEY_SETS: dict[str, _KeySet] = {
     "6.5.0": _KeySet(
         l1_key=_L1_KEY,
@@ -242,28 +242,32 @@ def _derive_master_key(config: dict[str, Any]) -> bytes:
     return hashlib.sha256(payload.encode("utf-8")).digest()
 
 
-def _open_iv_prefixed(payload: bytes, l1_key: bytes) -> tuple[int, int] | None:
-    """Open the layout that puts the IV in front of the ciphertext.
+_FIELD_TEXT_RE = re.compile(r"[A-Za-z0-9+/=:]+")
 
-    Later app versions stop using a fixed IV: the first 16 bytes of the payload
-    are the IV for AES-256-CBC over the rest, which decrypts to the same kind of
-    colon-separated text. Only the shape of that text is reported here, because
-    the envelope behind it is not implemented; the return value is the size of
-    its first two fields, so the message can describe what was found.
+
+def _field_text_under_another_iv(payload: bytes, l1_key: bytes) -> bool:
+    """Whether this payload is ours but was encrypted under an IV we lack.
+
+    In CBC, plaintext block 1 is the ciphertext of block 0 xor block 0's own
+    decryption, so it does not depend on the IV at all: with the right key and a
+    wrong IV only the first 16 bytes are noise and everything after them is the
+    real text. Decrypting from the second block therefore reads back the field
+    text even when the IV is unknown, which is what tells "we are missing this
+    version's IV" apart from "we are missing this version's keys".
     """
-    if len(payload) < 48 or (len(payload) - 16) % 16:
-        return None
+    if len(payload) < 64 or len(payload) % 16:
+        return False
     with contextlib.suppress(Exception):
-        text = unpad(AES.new(l1_key, AES.MODE_CBC, payload[:16]).decrypt(payload[16:]), 16).decode("utf-8")
-        fields = text.split(":")
-        if len(fields) != 3:
-            return None
-        sizes = []
-        for field in fields[:2]:
-            padded = field + "=" * (-len(field) % 4)
-            sizes.append(len(base64.b64decode(padded, validate=True)))
-        return sizes[0], sizes[1]
-    return None
+        raw = AES.new(l1_key, AES.MODE_CBC, bytes(16)).decrypt(payload[16:])
+        # The first block of that decrypt is noise and the second starts inside
+        # the first field, so the tail is checked for the shape of the text
+        # rather than parsed: base64 and field separators, nothing else.
+        tail = raw[32:]
+        while tail and tail[-1] <= 16:  # the block padding, which is not text
+            tail = tail[:-1]
+        text = tail.decode("utf-8")
+        return ":" in text and _FIELD_TEXT_RE.fullmatch(text) is not None
+    return False
 
 
 class EhiFormat(FormatDecoder):
@@ -290,11 +294,12 @@ class EhiFormat(FormatDecoder):
         matched_iv: bytes | None = None
 
         version = _container_version(data)
-        # The outer key is the same across the app versions we have seen: the
-        # 4.5.8 files open with the set recovered from 6.5.0. What changed
-        # between them is the shape of the container, not the key, so the set is
-        # always tried and the version only ever appears in what we say.
-        keys = _DEFAULT_KEY_SET
+        # The keys are the same across the app versions we have seen; the IV that
+        # opens the outer layer is what changes. The set named by the header is
+        # the one tried, and it only counts when the whole stack behind it parses
+        # to a config, so opening is never a guess. A version we carry no IVs
+        # for is reported as that, not blamed on its keys.
+        keys = _KEY_SETS.get(version, _DEFAULT_KEY_SET)
 
         for iv in (*keys.bypass_ivs, *keys.standard_ivs):
             with contextlib.suppress(Exception):
@@ -313,20 +318,12 @@ class EhiFormat(FormatDecoder):
                     break
 
         if not config:
-            # A later layout puts the IV in front of the ciphertext instead of
-            # using a fixed one. Opening that much is worth doing even though the
-            # envelope behind it is a different shape: it says the file and the
-            # key are fine and the missing piece is the inner envelope.
-            later_layout = _open_iv_prefixed(payload, keys.l1_key)
-            if later_layout is not None:
-                named = f" comes from HTTP Injector {version}" if version else ""
-                first_field, second_field = later_layout
+            if version and version not in _KEY_SETS and _field_text_under_another_iv(payload, keys.l1_key):
                 raise DecodingError(
-                    f"This .ehi{named} and opens at its outer layer with the key this decoder carries, but the "
-                    "envelope inside it is a layout this decoder does not implement: three fields of "
-                    f"{first_field} and {second_field} bytes in front of the payload, instead of the "
-                    "16-byte IV and throwaway field it expects. The file is fine and the key is right; "
-                    "the inner step for this layout is what is missing.",
+                    f"This .ehi comes from HTTP Injector {version}, and its outer layer starts with an IV "
+                    "this build does not carry for that version, so it does not open yet. The key is right: "
+                    "under it the payload reads back as clean field text, so the file is not damaged and "
+                    "nothing is missing but that version's IV.",
                     format_name=self.format_id,
                 )
             if version:
