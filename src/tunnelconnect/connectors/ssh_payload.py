@@ -646,20 +646,37 @@ class SshPayloadConnector(BaseConnector):
             try:
                 response = sock.recv(_PAYLOAD_RESPONSE_MAX_BYTES)
             except (TimeoutError, socket.timeout):
-                self.log("stage=gateway_response: no reply to the last request within 3.0s; continuing to SSH on it")
-                response = b""
+                self.log("stage=gateway_response: the last request was not answered within 3.0s")
+                with contextlib.suppress(Exception):
+                    sock.close()
+                raise ConnectorError(
+                    "stage=gateway_response: the front never answered the last request, so the connection "
+                    "was not upgraded and SSH was not attempted. Speaking SSH into a socket that is not a "
+                    "tunnel fails as a banner or credential error, which is not what happened here."
+                )
             finally:
                 sock.settimeout(None)
-        except (OSError, ConnectorError) as exc:
-            self.log(f"stage=gateway_response: the retry with the last request could not run ({exc})")
+        except OSError as exc:
+            # Only the reconnect belongs here: a TLS or protocol failure raised
+            # below is the attempt's own answer and must reach the caller.
+            self.log(f"stage=gateway_response: the retry with the last request could not connect ({exc})")
             return None
 
         if not response:
-            return sock
-        status_line = _parse_http_response(response)[0]
-        code = _status_code(status_line or "")
-        if code is not None and code >= 400:
-            self.log(f"stage=gateway_response: the last request was refused too ({status_line})")
+            self.log("stage=gateway_response: the front closed the connection on the last request")
+            with contextlib.suppress(Exception):
+                sock.close()
+            return None
+        status_line = _parse_http_response(response)[0] or ""
+        code = _status_code(status_line)
+        if code != 101:
+            # Only a switch of protocols makes this socket a tunnel. Anything
+            # else - a refusal, a plain page, or bytes that are not HTTP - is a
+            # failed attempt, not an invitation to start SSH on it.
+            self.log(
+                f"stage=gateway_response: the last request did not switch protocols "
+                f"({status_line or 'no status line'})"
+            )
             with contextlib.suppress(Exception):
                 sock.close()
             return None
