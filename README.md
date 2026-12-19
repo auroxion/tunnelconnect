@@ -76,6 +76,10 @@ Build an AppImage from a checkout with:
 ./scripts/build-appimage.sh
 ```
 
+The image is built on Ubuntu 22.04, the oldest release it runs on; newer ones are
+fine. It also carries the X11 libraries Qt's xcb plugin links, so a desktop that
+has none of them installed still starts it.
+
 TunnelConnect uses full-device TUN routing by default, on Linux and on Windows.
 The bundled `sing-box` runtime creates the tunnel device and routes system
 traffic through the active tunnel:

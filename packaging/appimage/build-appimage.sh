@@ -4,9 +4,10 @@
 #   packaging/appimage/build-appimage.sh [dist-folder] [output.AppImage]
 #
 # The frozen folder already carries Python, Qt and the cores, so this only adds
-# the AppImage furniture: AppRun, the desktop entry, the icon, and the two X
-# libraries Ubuntu 22.04 does not ship. No network access is needed beyond
-# downloading appimagetool itself, which is cached under .cache/.
+# the AppImage furniture: AppRun, the desktop entry, the icon, and the X11
+# libraries Qt's xcb plugin links but a desktop does not always have. No network
+# access is needed beyond downloading appimagetool itself, which is cached under
+# .cache/.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -58,17 +59,45 @@ cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" "${APP_DIR}/dev.tunne
 cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" "${APP_DIR}/.DirIcon"
 cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.svg" "${APP_DIR}/dev.tunnelconnect.App.svg"
 
-# Qt's xcb plugin links these; 22.04 has neither, 24.04 has the first.
-for library in libxcb-cursor.so.0 libxkbcommon-x11.so.0; do
+# Qt's xcb platform plugin links these, and a desktop does not reliably have
+# them: a minimal install has none, and Qt then refuses to load the plugin, so
+# the window never opens. The image carries them, which is why the build host
+# has to have them first - PyInstaller can only collect what it can resolve.
+XCB_LIBRARIES="
+libxcb-cursor.so.0
+libxcb-icccm.so.4
+libxcb-image.so.0
+libxcb-keysyms.so.1
+libxcb-render-util.so.0
+libxcb-shape.so.0
+libxcb-util.so.1
+libxcb-xkb.so.1
+libxkbcommon-x11.so.0
+"
+absent=""
+for library in ${XCB_LIBRARIES}; do
+  # PyInstaller already puts a dependency it could resolve next to the app.
+  if [ -n "$(find "${APP_DIR}/usr/lib/tunnelconnect" -name "${library}" -print -quit)" ]; then
+    continue
+  fi
   # grep -m1 stops early, so the pipe is closed under `pipefail`; tolerate that.
   source_path="$(ldconfig -p 2>/dev/null | grep -m1 " ${library} " | awk '{print $NF}' || true)"
   if [ -n "${source_path}" ] && [ -e "${source_path}" ]; then
     cp -L "${source_path}" "${APP_DIR}/usr/lib/"
     echo "bundled ${library} from ${source_path}"
   else
-    echo "warning: ${library} not on this build host, so it is not in the image" >&2
+    absent="${absent} ${library}"
   fi
 done
+if [ -n "${absent}" ]; then
+  {
+    echo "the Qt xcb plugin needs these and this host cannot supply them:${absent}"
+    echo "Install them here and build again; the image, not the user, carries them:"
+    echo "  sudo apt-get install libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1" \
+         "libxcb-render-util0 libxcb-shape0 libxcb-util1 libxcb-xkb1 libxkbcommon-x11-0"
+  } >&2
+  exit 1
+fi
 
 TOOL="${WORK_DIR}/appimagetool"
 if [ ! -x "${TOOL}" ]; then

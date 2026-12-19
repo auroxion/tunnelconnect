@@ -11,7 +11,10 @@ permissions:
 
 jobs:
   appimage:
-    runs-on: ubuntu-24.04
+    # The oldest Ubuntu the image has to run on, not the newest: PyInstaller puts
+    # the build host's libstdc++ and X11 stack inside the image, and a copy built
+    # on 24.04 refuses to start on 22.04 (its libstdc++ needs GLIBC_2.38).
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,11 +24,41 @@ jobs:
           python-version: '3.12'
       - uses: astral-sh/setup-uv@v4
       - name: Install build dependencies
+        # The X11 libraries are here so the image can carry them: Qt's xcb
+        # plugin links them, a bare desktop does not have them, and PyInstaller
+        # can only collect what this host can resolve. xvfb runs the packaged
+        # image without a real display. A user needs none of these.
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-venv python3-dev pkg-config libegl1
+          sudo apt-get install -y python3-venv python3-dev pkg-config libegl1 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-render-util0 libxcb-shape0 libxcb-util1 libxcb-xkb1 \
+            libxkbcommon-x11-0 xvfb
       - name: Build AppImage
         run: ./scripts/build-appimage.sh "${GITHUB_REF_NAME#v}"
+      - name: Start the image with the host's X11 libraries hidden
+        # The build script opens the window from the extracted image, but this
+        # host has the libraries, so a copy the image forgot could still be
+        # loaded from here. Hide them and start it again: this is what a bare
+        # desktop looks like, and it is the only way to prove the image carries
+        # its own.
+        run: |
+          set -eu
+          image="${PWD}/$(ls TunnelConnect-*-x86_64.AppImage)"
+          work="$(mktemp -d)"
+          ( cd "${work}" && "${image}" --appimage-extract >/dev/null )
+          cat > "${work}/prove.sh" <<'PROVE'
+          set -eu
+          root="$1"
+          masked=0
+          for path in $(ldconfig -p | awk '/libxcb-(cursor|icccm|image|keysyms|render-util|shape|util|xkb)\.so|libxkbcommon-x11\.so/ {print $NF}'); do
+            mount --bind /dev/null "$(readlink -f "${path}")"
+            masked=$((masked+1))
+          done
+          [ "${masked}" -ge 9 ] || { echo "hid ${masked} libraries, expected at least 9: the host is not what this check assumes" >&2; exit 1; }
+          xvfb-run -a env QT_QPA_PLATFORM=xcb "${root}/AppRun" --smoke
+          PROVE
+          sudo unshare -m --propagation private bash "${work}/prove.sh" "${work}/squashfs-root"
       - uses: actions/upload-artifact@v4
         with:
           name: tunnelconnect-appimage
