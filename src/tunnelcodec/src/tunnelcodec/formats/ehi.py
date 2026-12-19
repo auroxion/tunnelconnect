@@ -207,13 +207,6 @@ class EhiFormat(FormatDecoder):
         if not payload:
             raise DecodingError("Could not parse the .ehi container structure.", format_name=self.format_id)
 
-        if not _ARGON2_AVAILABLE:
-            raise MissingDependencyError(
-                "Decoding locked .ehi profiles requires the 'argon2-cffi' package.",
-                package="argon2-cffi",
-                extra="ehi",
-            )
-
         config: dict[str, Any] | None = None
         matched_iv: bytes | None = None
 
@@ -252,6 +245,17 @@ class EhiFormat(FormatDecoder):
             if len(raw_payload) <= 50:
                 raise DecodingError("Decrypted inner payload is too short to be valid.", format_name=self.format_id)
 
+            # Only this envelope needs argon2: the plain ones above open without
+            # it, and asking for the package before looking was what made every
+            # .ehi fail in a build that did not carry it.
+            if not _ARGON2_AVAILABLE:
+                raise MissingDependencyError(
+                    "This .ehi is a locked profile: opening it needs the 'argon2-cffi' package, "
+                    "which this build does not carry.",
+                    package="argon2-cffi",
+                    extra="ehi",
+                )
+
             try:
                 argon_key = _argon2_hash_secret_raw(
                     secret=_derive_master_key(config),
@@ -267,8 +271,13 @@ class EhiFormat(FormatDecoder):
                 decrypted_json = cipher3.decrypt_and_verify(raw_payload[0x32:-16], raw_payload[-16:])
                 parsed_final = json.loads(decrypted_json.decode("utf-8", errors="ignore"))
             except Exception as exc:
+                # The outer envelope opened, so the file is an .ehi; what did not
+                # open is its locked payload. That is a password the exporter set,
+                # or a damaged file - not a format this app does not know.
                 raise DecodingError(
-                    f"Argon2/ChaCha20-Poly1305 unlock failed: {exc}", format_name=self.format_id
+                    "This .ehi opened, but its locked profile did not: it needs the password it was "
+                    "exported with, or the file is damaged. (Argon2/ChaCha20-Poly1305 unlock failed.)",
+                    format_name=self.format_id,
                 ) from exc
 
         cleaned = _decode_inner_fields(parsed_final, target_salt)
