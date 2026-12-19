@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import re
 import json
 import os
 import shutil
@@ -224,7 +225,7 @@ class SshPayloadConnector(BaseConnector):
             self._raw_socket = sock
 
         if profile.payload:
-            self._send_payload_and_drain_response(sock)
+            sock = self._send_payload_and_drain_response(sock)
 
         ssh_target = (
             f"{profile.ssh_host}:{profile.ssh_port}"
@@ -510,7 +511,16 @@ class SshPayloadConnector(BaseConnector):
             "handshake were not attempted"
         ) from last_error
 
-    def _send_payload_and_drain_response(self, sock: socket.socket) -> None:
+    def _send_payload_and_drain_response(self, sock: socket.socket) -> socket.socket:
+        """Send the injector payload and return the socket the SSH handshake uses.
+
+        A payload can hold a decoy request followed by the real one. Some fronts
+        refuse the pair (403 for a host they do not serve) and accept the second
+        request on its own with 101 Switching Protocols, so a 4xx reply is
+        retried once on a fresh connection with that request alone. The retry
+        only runs when the payload really holds more than one request, so a
+        single-request payload behaves exactly as before.
+        """
         self.log("stage=gateway_payload: sending injector payload ...")
         try:
             sock.sendall(self.profile.payload.encode("utf-8", errors="replace"))
@@ -526,13 +536,93 @@ class SshPayloadConnector(BaseConnector):
                     "stage=gateway_response: gateway closed the connection without accepting the payload; "
                     "likely payload/endpoint protocol mismatch (check TLS-vs-plain-HTTP, Host, method, and CRLFs)"
                 )
-            self._handle_gateway_response(response)
         except TimeoutError:
             self.log("stage=gateway_response: no response within 3.0s; continuing to SSH")
+            return sock
         except socket.timeout:
             self.log("stage=gateway_response: no response within 3.0s; continuing to SSH")
+            return sock
         finally:
             sock.settimeout(None)
+
+        status_code = _status_code(_parse_http_response(response)[0] or "")
+        if status_code is not None and 400 <= status_code < 500 and len(self._payload_request_blocks()) > 1:
+            retried = self._retry_with_last_request(status_code)
+            if retried is not None:
+                return retried
+        self._handle_gateway_response(response)
+        return sock
+
+    def _payload_request_blocks(self) -> list[str]:
+        """The blank-line-separated requests a payload holds, in order."""
+        payload = (self.profile.payload or "").strip()
+        if not payload:
+            return []
+        return [block for block in re.split(r"\n[ \t]*\n", payload) if block.strip()]
+
+    def _last_request_block(self) -> str:
+        """The payload's last request on its own, with the front named as its Host.
+
+        The Host is forced only when the request names the connect host, because
+        a front answers for its own name and refuses the address it was dialled
+        at. Anything else in the request is left as the file wrote it.
+        """
+        blocks = self._payload_request_blocks()
+        if len(blocks) < 2:
+            return ""
+        block = blocks[-1].rstrip()
+        host = self.profile.connect_host
+        front = self.profile.sni or ""
+        if host and front and host != front:
+            block = re.sub(r"(?im)^Host:[ \t]*" + re.escape(host) + r"[ \t]*$", f"Host: {front}", block)
+        # The blank line that ends the request is part of the payload's shape,
+        # not padding: without it the front keeps waiting for the rest of the
+        # request and never answers.
+        return block + "\r\n\r\n"
+
+    def _retry_with_last_request(self, status_code: int) -> socket.socket | None:
+        """Reconnect and send only the payload's last request. None means it failed."""
+        block = self._last_request_block()
+        if not block:
+            return None
+        first_line = block.strip().splitlines()[0] if block.strip() else ""
+        self.log(
+            f"stage=gateway_response: {status_code} for the whole payload; retrying this attempt with the "
+            f"last request on its own ({first_line})"
+        )
+        dial_host = self._pinned_address or self.profile.connect_host
+        try:
+            sock = socket.create_connection(
+                (dial_host, self.profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
+            )
+            if self._wants_tls():
+                sock = self._start_tls(sock, lambda: socket.create_connection(
+                    (dial_host, self.profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS))
+            self._raw_socket = sock
+            sock.sendall(block.encode("utf-8", errors="replace"))
+            sock.settimeout(_PAYLOAD_RESPONSE_READ_TIMEOUT_SECONDS)
+            try:
+                response = sock.recv(_PAYLOAD_RESPONSE_MAX_BYTES)
+            except (TimeoutError, socket.timeout):
+                self.log("stage=gateway_response: no reply to the last request within 3.0s; continuing to SSH on it")
+                response = b""
+            finally:
+                sock.settimeout(None)
+        except (OSError, ConnectorError) as exc:
+            self.log(f"stage=gateway_response: the retry with the last request could not run ({exc})")
+            return None
+
+        if not response:
+            return sock
+        status_line = _parse_http_response(response)[0]
+        code = _status_code(status_line or "")
+        if code is not None and code >= 400:
+            self.log(f"stage=gateway_response: the last request was refused too ({status_line})")
+            with contextlib.suppress(Exception):
+                sock.close()
+            return None
+        self.log(f"stage=gateway_response: the last request was accepted ({status_line})")
+        return sock
 
     def _handle_gateway_response(self, response: bytes) -> None:
         status_line, headers, body = _parse_http_response(response)
