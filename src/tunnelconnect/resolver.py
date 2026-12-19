@@ -176,11 +176,23 @@ def _apply_posix(interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
     if resolved_available():
         code, _output = _run(["resolvectl", "dns", interface, *servers])
         if code == 0:
-            _run(["resolvectl", "domain", interface, "~."])
-            _run(["resolvectl", "default-route", interface, "yes"])
-            _run(["resolvectl", "flush-caches"])
+            # The servers on the link are not enough: without the routing domain
+            # and the default route nothing sends a query to them, so a failure
+            # here is a failure, and what was half applied is taken back.
+            domain_code, domain_output = _run(["resolvectl", "domain", interface, "~."])
+            route_code, route_output = _run(["resolvectl", "default-route", interface, "yes"])
+            if domain_code != 0 or route_code != 0:
+                _run(["resolvectl", "revert", interface])
+                detail = (domain_output or route_output).strip() or (
+                    f"domain exit {domain_code}, default-route exit {route_code}")
+                return False, (
+                    f"resolvectl set the DNS on {interface} but would not route queries to it: {detail}"
+                )
+            flush_code, flush_output = _run(["resolvectl", "flush-caches"])
             _write_state(state_path, ResolverState(MODE_RESOLVED, interface, servers))
-            return True, f"DNS on {interface} now goes through the tunnel ({', '.join(servers)})"
+            note = "" if flush_code == 0 else (
+                f"; the DNS cache was not flushed: {flush_output.strip() or f'exit {flush_code}'}")
+            return True, f"DNS on {interface} now goes through the tunnel ({', '.join(servers)}){note}"
         # Fall through to the file path rather than leave DNS where it was.
 
     try:
@@ -195,6 +207,17 @@ def _apply_posix(interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
     backup = directory / BACKUP_FILE
     try:
         backup.write_bytes(original)
+    except OSError as exc:
+        return False, f"cannot write the {RESOLV_CONF.name} backup: {exc}"
+
+    # The record is written before the file is touched. A kill between the two
+    # must leave something that says the file was moved and what to put back;
+    # the other order leaves resolv.conf pointing at the tunnel with nothing to
+    # restore from, which is a machine that resolves nothing until it is edited
+    # by hand.
+    _write_state(state_path, ResolverState(MODE_FILE, interface, servers,
+                                           symlink_target=symlink_target, backup=str(backup)))
+    try:
         if RESOLV_CONF.is_symlink():
             RESOLV_CONF.unlink()
         temporary = RESOLV_CONF.with_name(RESOLV_CONF.name + ".tunnelconnect")
@@ -205,10 +228,10 @@ def _apply_posix(interface: str, *, servers: tuple[str, ...] = PUBLIC_RESOLVERS,
         )
         os.replace(temporary, RESOLV_CONF)
     except OSError as exc:
-        return False, f"cannot write {RESOLV_CONF}: {exc}"
+        return False, (
+            f"cannot write {RESOLV_CONF}: {exc} (the record is kept, so a disconnect can put it back)"
+        )
 
-    _write_state(state_path, ResolverState(MODE_FILE, interface, servers,
-                                           symlink_target=symlink_target, backup=str(backup)))
     return True, f"{RESOLV_CONF} now points at {', '.join(servers)} (through the tunnel)"
 
 
@@ -366,11 +389,17 @@ def _restore_posix(*, state_dir: Path | None = None) -> tuple[bool, str]:
 
     if state.mode == MODE_RESOLVED:
         code, output = _run(["resolvectl", "revert", state.interface])
-        _run(["resolvectl", "flush-caches"])
-        _state_path(state_dir).unlink(missing_ok=True)
         if code != 0:
+            # Keep the record. It is the only note that DNS was moved at all, and
+            # deleting it here would stop every later run from trying again: the
+            # machine would sit on the tunnel's resolvers with nothing to restore
+            # from and nothing that knows it should.
             return False, f"resolvectl revert {state.interface} failed: {output}"
-        return True, f"DNS on {state.interface} handed back to systemd-resolved"
+        _state_path(state_dir).unlink(missing_ok=True)
+        flush_code, flush_output = _run(["resolvectl", "flush-caches"])
+        note = "" if flush_code == 0 else (
+            f"; the DNS cache was not flushed: {flush_output.strip() or f'exit {flush_code}'}")
+        return True, f"DNS on {state.interface} handed back to systemd-resolved{note}"
 
     backup = Path(state.backup) if state.backup else None
     if backup is None or not backup.exists():
