@@ -1325,12 +1325,15 @@ def _sanitize_dark_tunnel_v2ray(config: dict[str, Any]) -> dict[str, Any]:
 _ALIASES: dict[str, tuple[str, ...]] = {
     "host": ("sshhost", "host", "hostname", "address", "server", "addr"),
     "port": ("sshport", "port", "serverport"),
-    "proxy_host": ("proxyhost", "frontinghost"),
-    "proxy_port": ("proxyport",),
+    # HTTP Injector calls the front host "remoteProxy", and it is a host:port
+    # pair in one string; the split happens where the profile is built.
+    "proxy_host": ("proxyhost", "frontinghost", "remoteproxy"),
+    "proxy_port": ("proxyport", "remoteproxyport"),
     "username": ("sshusername", "username", "user"),
     "password": ("sshpassword", "password", "pass"),
     "payload": ("payload", "injectpayload", "httppayload", "sshpayload"),
-    "sni": ("sni", "servername"),
+    # "sniHostname" is the same decoy name the other formats call sni.
+    "sni": ("sni", "servername", "snihostname"),
 }
 
 
@@ -1370,6 +1373,11 @@ def _from_generic_scan(decoded: DecodedConfig) -> list[ConnectionProfile]:
 
     proxy_host = str(found.get("proxy_host", ""))
     proxy_port = _to_int(found.get("proxy_port"), 0)
+    if proxy_host and ":" in proxy_host and not proxy_port:
+        # "front.example:80" in one field, which is how HTTP Injector writes it.
+        head, _, tail = proxy_host.partition(":")
+        if tail.isdigit():
+            proxy_host, proxy_port = head, int(tail)
     connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (host, port)
     payload = _substitute_payload(str(found.get("payload", "")), target_host=host, target_port=port)
 
