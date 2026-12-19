@@ -18,13 +18,14 @@ jobs:
     # on 24.04 refuses to start on 22.04 (its libstdc++ needs GLIBC_2.38).
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@v4
+      # setup-uv stopped publishing major tags at v8, so this one is pinned to a release.
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Install build dependencies
         # The X11 libraries are here so the image can carry them: Qt's xcb
         # plugin links them, a bare desktop does not have them, and PyInstaller
@@ -61,7 +62,7 @@ jobs:
           xvfb-run -a env QT_QPA_PLATFORM=xcb "${root}/AppRun" --smoke
           PROVE
           sudo unshare -m --propagation private bash "${work}/prove.sh" "${work}/squashfs-root"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tunnelconnect-appimage
           path: '*.AppImage'
@@ -70,13 +71,14 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@v4
+      # setup-uv stopped publishing major tags at v8, so this one is pinned to a release.
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Install Inno Setup
         run: choco install innosetup --yes
       - name: Build the Windows app and installer
@@ -88,7 +90,7 @@ jobs:
         run: .\dist\TunnelConnect\TunnelConnect.exe --smoke
       # The installer is the only Windows artefact: the app folder is built and
       # checked here, then packed by Inno Setup.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tunnelconnect-windows-installer
           path: '*-windows-x64-setup.exe'
