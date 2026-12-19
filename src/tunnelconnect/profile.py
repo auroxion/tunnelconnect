@@ -542,29 +542,6 @@ def _from_slipnet(decoded: DecodedConfig) -> list[ConnectionProfile]:
 
 
 # ---------------------------------------------------------------------------
-# Soar (soar://)
-# ---------------------------------------------------------------------------
-
-
-def _from_soar(decoded: DecodedConfig) -> list[ConnectionProfile]:
-    """Refuse a Soar profile, with its own details and the reason.
-
-    Soar is a DNS tunnel of WhiteDNS's own: the app carries no client for it and
-    no core speaks it, so a profile that imported here could only ever fail at
-    connect time with a worse message than this one.
-    """
-    data = decoded.data if isinstance(decoded.data, dict) else {}
-    entries = data.get("profiles") if isinstance(data.get("profiles"), list) else []
-    names = [str(entry.get("domain") or entry.get("name") or "unnamed")
-             for entry in entries if isinstance(entry, dict)]
-    where = ", ".join(names) if names else "this profile"
-    raise ProfileError(
-        f"This is a Soar DNS-tunnel profile for {where}. TunnelConnect can read it - the fields are "
-        "all there - but it has no Soar client, so it cannot connect with it. Nothing was imported."
-    )
-
-
-# ---------------------------------------------------------------------------
 # HA Tunnel Plus (.hat / .ha)
 # ---------------------------------------------------------------------------
 
@@ -1451,11 +1428,17 @@ _BUILDERS = {
     "hat": _from_hat,
     "npvs": _from_npvs,
     "slipnet": _from_slipnet,
-    "soar": _from_soar,
     "ssc": _from_ssc,
     "dark_tunnel": _from_dark_tunnel,
     "tls": _from_tls,
 }
+
+
+#: Formats the codec can read that this app does not import. Soar is WhiteDNS's
+#: own DNS tunnel: nothing here speaks it, so a profile built from one could only
+#: ever fail at connect time. The decoder stays in tunnelcodec, where the codec's
+#: own tools can read it; this app behaves as if the file were not a config.
+NOT_IMPORTED_FORMATS = frozenset({"soar"})
 
 
 def build_profiles(decoded: DecodedConfig) -> list[ConnectionProfile]:
@@ -1471,6 +1454,11 @@ def build_profiles(decoded: DecodedConfig) -> list[ConnectionProfile]:
     Raises:
         ProfileError: No connection-relevant fields could be identified.
     """
+    if decoded.format_id in NOT_IMPORTED_FORMATS:
+        # Refused before any builder or scan sees it, and without naming a format
+        # the app does not offer.
+        raise ProfileError("TunnelConnect does not import this kind of config file.")
+
     builder = _BUILDERS.get(decoded.format_id, _from_generic_scan)
     return builder(decoded)
 

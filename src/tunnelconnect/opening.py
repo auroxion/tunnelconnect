@@ -15,15 +15,18 @@ needs Qt, so it is testable and identical on both platforms.
 from __future__ import annotations
 
 import os
-
 from collections.abc import Sequence
 from pathlib import Path
 
 from tunnelcodec import EXTENSION_MAP
+from tunnelconnect.profile import NOT_IMPORTED_FORMATS
 
-#: Suffixes the codec can decode, taken from the codec itself so a format added
-#: there cannot be forgotten here.
-CONFIG_SUFFIXES: tuple[str, ...] = tuple(sorted(EXTENSION_MAP))
+#: Suffixes this app opens, taken from the codec so a format added there cannot
+#: be forgotten here - minus the formats the codec reads but this app does not
+#: import, which it should not offer in a file dialog either.
+CONFIG_SUFFIXES: tuple[str, ...] = tuple(
+    sorted(suffix for suffix, fmt in EXTENSION_MAP.items() if fmt.format_id not in NOT_IMPORTED_FORMATS)
+)
 
 #: The file dialog filter. The bare ``*.json``/``*.txt`` are there because the
 #: codec also reads a config pasted into a text file.
