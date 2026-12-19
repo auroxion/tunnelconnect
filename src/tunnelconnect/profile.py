@@ -927,9 +927,30 @@ def _transport_tls(config: dict[str, Any]) -> tuple[bool, str, bool]:
         or bool(modern.get("tls"))
         or str(settings.get("sshTransport", "")).lower() in {"ssl", "tls"}
     )
-    sni = str(config.get("sni") or settings.get("sni") or modern.get("sni") or "")
+    raw_sni = config.get("sni") or settings.get("sni") or modern.get("sni") or ""
+    if isinstance(raw_sni, dict):
+        # A parsed field can carry the name inside it.
+        raw_sni = raw_sni.get("sni") or raw_sni.get("host") or raw_sni.get("name") or ""
+    sni = _clean_sni(raw_sni)
     bypass = bool(settings.get("sslBypass") or config.get("sslBypass"))
     return tls, sni, bypass
+
+
+def _clean_sni(value: object) -> str:
+    """A name, not a blob.
+
+    A field that arrived as unparsed JSON is text beginning with a brace, and
+    handing that to a TLS session as the server name asks for a name no server
+    answers for. Empty is the honest answer: the connector then asks for the
+    host instead, which is a name that exists.
+    """
+    text = str(value or "").strip()
+    if not text or len(text) > 253:
+        return ""
+    for character in '{}[]"\',; \t\r\n':
+        if character in text:
+            return ""
+    return text
 
 
 def _http_custom_connection(
