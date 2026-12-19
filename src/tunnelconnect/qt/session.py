@@ -80,6 +80,15 @@ class Prerequisite:
     short: str
 
 
+def full_device_stage(platform: str | None = None) -> str:
+    """What the full-device stage is called on this platform.
+
+    Windows has no kill switch yet, so naming one there would be the window
+    claiming work this app did not do.
+    """
+    return "TUN" if (platform or sys.platform) == "win32" else "kill switch · TUN"
+
+
 def prerequisites() -> list[Prerequisite]:
     """Everything full-device routing needs on this machine, checked without privileges."""
     items: list[Prerequisite] = []
@@ -689,7 +698,7 @@ class SessionController(QObject):
             self._emit(self.stage, "permission")
             self._privileged.ensure_started()
 
-            self._emit(self.stage, "kill switch · TUN")
+            self._emit(self.stage, full_device_stage())
             detail = self._privileged.start_tunnel(
                 interface=TUN_INTERFACE,
                 upstream_host=host,
