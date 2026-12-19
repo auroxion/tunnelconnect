@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import re
 import json
 import os
@@ -26,7 +27,12 @@ from tunnelconnect.connectors.v2ray_core import build_core_config
 from tunnelconnect.core_config import validate_config
 from tunnelconnect.exceptions import ConnectorError, MissingRuntimeError
 from tunnelconnect import bundled
-from tunnelconnect.profile import ConnectionKind, ConnectionProfile, _sanitize_dark_tunnel_v2ray
+from tunnelconnect.profile import (
+    ConnectionKind,
+    ConnectionProfile,
+    _sanitize_dark_tunnel_v2ray,
+    substitute_placeholders,
+)
 
 _CHAIN_STARTUP_GRACE_SECONDS = 1.5
 _TCP_CONNECT_TIMEOUT_SECONDS = 15.0
@@ -450,32 +456,66 @@ class SshPayloadConnector(BaseConnector):
             return True
         return int(self.profile.connect_port or 0) in _TLS_PORTS
 
-    def _start_tls(self, sock: socket.socket, connect) -> ssl.SSLSocket:
-        """Wrap the socket, asking for the configured name first and the host second.
+    def _configured_sni(self) -> str:
+        """The config's SNI, with any placeholder tokens resolved.
 
-        A config's SNI is often stale: one of these asks for a name its front
-        host does not serve and the handshake is refused, while the same host
-        answers happily for its own name. Trying the host after the configured
-        name turns that from a dead config into a working one, and the log says
-        which name was used.
+        A config can write [host] in its SNI field exactly as it does in the
+        payload. Sending the token itself asks every front for a name no zone
+        serves, which is a handshake failure that looks like a dead config.
+        """
+        raw = (self.profile.sni or "").strip()
+        if not raw:
+            return ""
+        return substitute_placeholders(
+            raw, target_host=self._front_name() or self.profile.connect_host,
+            target_port=self.profile.connect_port,
+        ).strip()
+
+    def _front_name(self) -> str:
+        """The name the payload's own requests carry in Host.
+
+        That is the zone the front serves, so it is the name to ask for when the
+        configured SNI does not work: falling back to the connect host instead
+        lands the session in whatever zone that address answers for.
+        """
+        for block in reversed(self._payload_request_blocks()):
+            match = re.search(r"(?im)^Host:[ \t]*([^\s]+)", block)
+            if match:
+                # A Host line can end in the payload's own tokens ([crlf] and
+                # friends) when the config wrote it that way; the name stops
+                # where the token starts.
+                name = match.group(1).strip().split("[")[0].rstrip(".:")
+                if name and not _is_ip_literal(name):
+                    return name
+        return self.profile.ssh_host or ""
+
+    def _start_tls(self, sock: socket.socket, connect) -> ssl.SSLSocket:
+        """Wrap the socket, asking for the configured name, then the front, then the host.
+
+        A config's SNI is often stale or a decoy: it asks for a name its front
+        does not serve and the handshake is refused, while the front answers
+        happily for the name the payload itself uses. That name is tried before
+        the connect host, and the log says which name the session ended up on.
         """
         host = self.profile.connect_host
-        names = [self.profile.sni] if self.profile.sni else []
-        if host and host not in names:
-            names.append(host)
-        names = names or [host]
+        configured = self._configured_sni()
+        front = self._front_name()
+        names: list[str] = []
+        for name in (configured, front, host):
+            if name and name not in names:
+                names.append(name)
         why = "the config asks for SSL" if self.profile.tls else f"port {self.profile.connect_port} is a TLS port"
         bypass = bool(self.profile.extra.get("ssl_bypass")) if isinstance(self.profile.extra, dict) else False
         # A decoy name is the point of these configs: the certificate presented
         # belongs to the front host, never to the name being asked for, so
         # verifying against the decoy can only fail. HTTP Injector and HTTP
         # Custom do not verify in that case either.
-        decoy = bool(self.profile.sni) and self.profile.sni != host
+        decoy = bool(configured) and configured != host
         context = ssl.create_default_context()
         if bypass or decoy:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
-            reason = "this config asks for that" if bypass else f"{self.profile.sni} is a decoy name, not the host"
+            reason = "this config asks for that" if bypass else f"{configured} is a decoy name, not the host"
             self.log(f"stage=tls: certificate verification is off, because {reason}")
         else:
             self.log(f"stage=tls: the certificate will be verified against {host}")
@@ -483,7 +523,9 @@ class SshPayloadConnector(BaseConnector):
         for index, name in enumerate(names):
             self.log(f"stage=tls: starting TLS with {name} ({why}); payload and SSH travel inside it")
             try:
-                return context.wrap_socket(sock, server_hostname=name)
+                wrapped = context.wrap_socket(sock, server_hostname=name)
+                self.log(f"stage=tls: the session is with {name}")
+                return wrapped
             except Exception as exc:  # noqa: BLE001 - every failure here must reach the log
                 last_error = exc
                 with contextlib.suppress(Exception):
@@ -735,6 +777,14 @@ class SshPayloadConnector(BaseConnector):
                 self._raw_socket.close()
             except OSError:
                 pass
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value.strip("[]"))
+    except ValueError:
+        return False
+    return True
 
 
 def _parse_http_response(response: bytes) -> tuple[str | None, dict[str, str], bytes]:

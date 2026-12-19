@@ -146,6 +146,16 @@ def _substitute_payload(payload: str, *, target_host: str, target_port: int) -> 
     return result
 
 
+def substitute_placeholders(text: str, *, target_host: str, target_port: int) -> str:
+    """Replace an injector's placeholder tokens with real values.
+
+    The same tokens appear in a payload and in the fields beside it: a config can
+    put [host] in its SNI as readily as in a request line. Exposed so the
+    connector can resolve a name it was handed rather than sending the token.
+    """
+    return _substitute_payload(text, target_host=target_host, target_port=target_port)
+
+
 def _ssh_auth_fields(source: dict[str, Any]) -> dict[str, Any]:
     private_key = source.get("privateKey") or source.get("private_key") or source.get("identityFile") or ""
     passphrase = source.get("privateKeyPassphrase") or source.get("keyPassphrase") or None
