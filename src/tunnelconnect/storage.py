@@ -87,6 +87,42 @@ def _from_jsonable(data: dict[str, Any]) -> ConnectionProfile:
     return ConnectionProfile(**values)
 
 
+#: The marker a profile bundle carries, so importing one is not a guess.
+BUNDLE_MARKER = "tunnelconnect.profiles"
+
+
+def profiles_to_bundle(profiles: list[ConnectionProfile]) -> dict[str, Any]:
+    """A profile bundle: the app's own profiles, in the app's own shape.
+
+    Share links cannot carry everything a profile can hold (an SSH payload, a
+    jump host), so the manager exports what the app actually stores rather than
+    something lossier that happens to look standard.
+    """
+    return {
+        "schema": BUNDLE_MARKER,
+        "version": _STATE_VERSION,
+        "profiles": [_to_jsonable(profile) for profile in profiles],
+    }
+
+
+def profiles_from_bundle(payload: Any) -> list[ConnectionProfile]:
+    """The profiles in a bundle, skipping any entry this build cannot read."""
+    if not isinstance(payload, dict) or payload.get("schema") != BUNDLE_MARKER:
+        return []
+    items = payload.get("profiles")
+    if not isinstance(items, list):
+        return []
+    profiles: list[ConnectionProfile] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            profiles.append(_from_jsonable(item))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return profiles
+
+
 def load_state() -> dict[str, Any]:
     empty: dict[str, Any] = {"version": _STATE_VERSION, "settings": {}, "profiles": [], "deleted": []}
     try:

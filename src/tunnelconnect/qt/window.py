@@ -34,6 +34,7 @@ from tunnelconnect import i18n
 from tunnelconnect import opening, retry, traffic, update
 from tunnelconnect.qt import paint, theme
 from tunnelconnect.qt.icons import app_icon_pixmap
+from tunnelconnect.qt.profiles import ProfileManager
 from tunnelconnect.qt.session import (
     SessionController,
     describe_prerequisites,
@@ -218,6 +219,7 @@ class MainWindow(QWidget):
         self._last_detail = ""
         self._quitting = False
         self._log_window: LogWindow | None = None
+        self._profiles_window: ProfileManager | None = None
         self._traffic_meter = traffic.TrafficMeter()
         self._traffic_timer = QTimer(self)
         self._traffic_timer.setInterval(int(traffic.SAMPLE_SECONDS * 1000))
@@ -492,6 +494,12 @@ class MainWindow(QWidget):
             Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight
         )
         self.header.apply_direction()
+        # The manager builds its own labels once, in the language it opened in.
+        # Dropping it here means the next open speaks the new one rather than
+        # sitting there half translated.
+        if self._profiles_window is not None:
+            self._profiles_window.close()
+            self._profiles_window = None
         self._relabel()
         self.update()
 
@@ -637,6 +645,14 @@ class MainWindow(QWidget):
         self.header.set_title("TunnelConnect")
         self.header.set_back(False)
         self.stack.setCurrentIndex(0)
+
+    def _show_profiles(self) -> None:
+        if self._profiles_window is None:
+            self._profiles_window = ProfileManager(self.controller, self)
+        self._profiles_window.refresh()
+        self._profiles_window.show()
+        self._profiles_window.raise_()
+        self._profiles_window.activateWindow()
 
     def _show_logs(self) -> None:
         if self._log_window is None:

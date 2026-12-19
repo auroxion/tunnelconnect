@@ -385,6 +385,52 @@ class SessionController(QObject):
         self.log_line(f"deleted the config {profile.name!r}; the file it was imported from is untouched")
         return profile
 
+    def delete_profiles(self, profiles: list[ConnectionProfile]) -> int:
+        """Forget these configs, the way delete_current forgets one.
+
+        The tunnel's own config cannot be deleted while it is up: the connector
+        is running on it. Each removal is tombstoned, so a merge with the state
+        on disk cannot bring it back.
+        """
+        if self.is_active():
+            self.log_line("not deleting configs while the tunnel is up; disconnect first")
+            return 0
+        doomed = {storage.profile_key(profile) for profile in profiles}
+        remaining = [profile for profile in self.profiles
+                     if storage.profile_key(profile) not in doomed]
+        removed = len(self.profiles) - len(remaining)
+        if not removed:
+            return 0
+        self.profiles = remaining
+        self._deletions |= doomed
+        self.selected = min(self.selected, len(self.profiles) - 1) if self.profiles else -1
+        self._remember_selection()
+        self._emit(self.profiles_changed)
+        self._emit(self.ready, facts_line(self.current()))
+        self._persist()
+        self.log_line(f"deleted {removed} config(s); the files they came from are untouched")
+        return removed
+
+    def sort_profiles(self, key: str, *, pings: dict[str, float | None] | None = None) -> None:
+        """Reorder the list: by name, protocol, or last ping (dead ones last)."""
+        current = self.current()
+        pings = pings or {}
+        if key == "ping":
+            self.profiles.sort(key=lambda profile: (
+                pings.get(storage.profile_key(profile)) is None,
+                pings.get(storage.profile_key(profile)) or 0.0,
+                profile.name.lower(),
+            ))
+        elif key == "protocol":
+            self.profiles.sort(key=lambda profile: (profile.kind.value, profile.name.lower()))
+        else:
+            self.profiles.sort(key=lambda profile: profile.name.lower())
+        if current is not None and current in self.profiles:
+            self.selected = self.profiles.index(current)
+        self._remember_selection()
+        self._emit(self.profiles_changed)
+        self._persist()
+
     def load_files(self, paths: list[str]) -> None:
         """Parse config files off the UI thread (the codec is the entry point)."""
 

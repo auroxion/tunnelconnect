@@ -14,11 +14,13 @@ Two input paths converge here:
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
 from tunnelcodec.exceptions import TunnelCodecError
 
 import tunnelcodec
+from tunnelconnect import storage
 from tunnelconnect.exceptions import ProfileError
 from tunnelconnect.profile import ConnectionProfile, build_profiles, build_profiles_from_text
 
@@ -74,6 +76,17 @@ def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
             f"Could not decrypt this as a known tunnel config ({decode_error}), "
             "and it isn't valid UTF-8 text either."
         ) from decode_error
+
+    # A bundle the profile manager exported carries its own marker; it is the
+    # app's own shape, not a share link, and it round-trips what it holds.
+    try:
+        bundle = json.loads(text)
+    except ValueError:
+        bundle = None
+    if isinstance(bundle, dict):
+        restored = storage.profiles_from_bundle(bundle)
+        if restored:
+            return LoadResult(profiles=restored, source_label="TunnelConnect profile bundle")
 
     try:
         profiles = build_profiles_from_text(text)

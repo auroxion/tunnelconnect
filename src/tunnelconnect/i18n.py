@@ -102,6 +102,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "dead": "معطّل",
         "alive": "يعمل",
         "untested": "لم يُختبر",
+        "Disconnect first: the tunnel is running on a config.": "اقطع الاتصال أولًا: النفق يعمل على أحد الإعدادات.",
     },
     "fr": {
         "Menu": "Menu",
@@ -163,6 +164,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "dead": "mort",
         "alive": "actif",
         "untested": "non testé",
+        "Disconnect first: the tunnel is running on a config.":
+            "Déconnectez d'abord : le tunnel tourne sur un profil.",
     },
     "es": {
         "Menu": "Menú",
@@ -224,6 +227,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "dead": "sin respuesta",
         "alive": "activo",
         "untested": "sin probar",
+        "Disconnect first: the tunnel is running on a config.":
+            "Desconecta primero: el túnel está usando un perfil.",
     },
 }
 
