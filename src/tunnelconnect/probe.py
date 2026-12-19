@@ -36,9 +36,16 @@ from pathlib import Path
 from tunnelconnect import ping
 from tunnelconnect.profile import ConnectionKind, ConnectionProfile
 
-#: Where the probe asks for a connection. A public address that answers on 443
-#: is enough to prove traffic crosses the tunnel; the probe never reads a byte.
+#: Where the probe asks for a connection. Addressed by number, so the probe
+#: never depends on the DNS it is testing.
 PROBE_TARGET = ("1.1.1.1", 443)
+
+#: Where it asks for an *answer*. A connection that completes only proves the
+#: core accepted it: the core's own SOCKS inbound replies before it has dialled
+#: anything, so a dead server reads as healthy. These two are what the probe
+#: sends a request to and reads a reply from, plain HTTP first and TLS second so
+#: a network that blocks one port does not read as a dead profile.
+PROBE_HTTP_TARGET = ("1.1.1.1", 80)
 
 #: How long the whole probe may take, past the cheap TCP check.
 DEFAULT_TIMEOUT = 12.0
@@ -169,13 +176,30 @@ def _probe_core(profile: ConnectionProfile, *, timeout: float) -> ProbeResult:
         if not _wait_for_port(local_port, deadline=started + CORE_START_TIMEOUT, process=process):
             return _core_failure(process, "The core did not open its local port.")
 
+        # A connection the core accepted is not evidence: its SOCKS inbound
+        # answers before it has dialled the server, so every dead config used to
+        # come back "1 ms, carried a connection". Ask for an answer instead.
         connect_started = time.monotonic()
+        budget = max(4.0, timeout - 4.0)
         try:
-            with _socks5_connect("127.0.0.1", local_port, PROBE_TARGET, timeout=max(4.0, timeout - 4.0)):
-                elapsed = (time.monotonic() - connect_started) * 1000.0
-            return _ok(elapsed, "The core carried a connection through this profile's own server.")
+            with _socks5_connect("127.0.0.1", local_port, PROBE_HTTP_TARGET, timeout=budget) as sock:
+                answered, detail = http_round_trip(sock, PROBE_HTTP_TARGET[0], timeout=budget)
+            if answered:
+                return _ok((time.monotonic() - connect_started) * 1000.0,
+                           "The server answered an HTTP request through this profile.")
+            detail = f"the HTTP request was not answered ({detail})"
         except OSError as exc:
-            return _core_failure(process, f"The core started but could not carry traffic: {exc}")
+            detail = f"the core did not carry an HTTP request ({exc})"
+        try:
+            with _socks5_connect("127.0.0.1", local_port, PROBE_TARGET, timeout=budget) as sock:
+                answered, tls_detail = tls_round_trip(sock, PROBE_TARGET[0], timeout=budget)
+            if answered:
+                return _ok((time.monotonic() - connect_started) * 1000.0,
+                           "The server completed a TLS handshake through this profile.")
+            detail = f"{detail}, and the TLS handshake was not completed ({tls_detail})"
+        except OSError as exc:
+            detail = f"{detail}, and the core did not carry a TLS handshake either ({exc})"
+        return _core_failure(process, f"The core started but nothing came back through it: {detail}.")
     finally:
         if process is not None:
             with contextlib.suppress(Exception):
@@ -202,12 +226,16 @@ def _core_failure(process, fallback: str) -> ProbeResult:
         return _fail("tls refused", _last_line(output) or fallback)
     if "failed to" in lowered or "invalid" in lowered:
         return _fail("core refused", _last_line(output) or fallback)
-    return _fail("no traffic", _last_line(output) or fallback)
+    # Nothing the core said points at this, so the caller's own account of what
+    # came back is the better line: the core's last words here are usually a
+    # deprecation notice, which reads as the reason when it is not.
+    return _fail("no traffic", fallback)
 
 
 def _last_line(output: str) -> str:
     lines = [line.strip() for line in (output or "").splitlines() if line.strip()]
-    return lines[-1][:200] if lines else ""
+    useful = [line for line in lines if "deprecat" not in line.lower()]
+    return (useful or lines)[-1][:200] if lines else ""
 
 
 def _wait_for_port(port: int, *, deadline: float, process) -> bool:
@@ -228,6 +256,54 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def http_round_trip(sock: socket.socket, host: str, *, timeout: float) -> tuple[bool, str]:
+    """Send one HTTP request over an open socket and wait for the reply.
+
+    An empty read is not an answer: the far end closed without saying anything,
+    which is what a tunnel with nothing behind it looks like.
+    """
+    sock.settimeout(timeout)
+    sock.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
+    reply = sock.recv(32)
+    if not reply:
+        return False, f"{host} closed the connection without answering"
+    if not reply.startswith(b"HTTP/"):
+        return False, f"{host} answered, but not with an HTTP reply"
+    return True, f"{host} answered an HTTP request"
+
+
+def tls_round_trip(sock: socket.socket, host: str, *, timeout: float) -> tuple[bool, str]:
+    """Complete a TLS handshake over an open socket, which needs bytes both ways."""
+    import ssl
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    sock.settimeout(timeout)
+    try:
+        with context.wrap_socket(sock):
+            return True, f"{host} completed a TLS handshake"
+    except (OSError, ssl.SSLError) as exc:
+        return False, f"{host} did not complete a handshake ({exc})"
+
+
+def _drain_socks_reply(sock: socket.socket, address_type: int) -> None:
+    """Read the rest of a SOCKS5 reply: the bound address and port."""
+    if address_type == 3:
+        length = sock.recv(1)
+        if not length:
+            raise OSError("the proxy closed during its SOCKS5 reply")
+        remaining = length[0] + 2
+    else:
+        remaining = {1: 4 + 2, 4: 16 + 2}.get(address_type, 4 + 2)
+    received = 0
+    while received < remaining:
+        chunk = sock.recv(remaining - received)
+        if not chunk:
+            raise OSError("the proxy closed during its SOCKS5 reply")
+        received += len(chunk)
+
+
 def _socks5_connect(host: str, port: int, target: tuple[str, int], *, timeout: float):
     """Ask a SOCKS5 server for a connection, the way an application would."""
     sock = socket.create_connection((host, port), timeout=timeout)
@@ -242,6 +318,11 @@ def _socks5_connect(host: str, port: int, target: tuple[str, int], *, timeout: f
         reply = sock.recv(4)
         if len(reply) < 2 or reply[1] != 0:
             raise OSError(f"the proxy refused the connection (code {reply[1] if len(reply) > 1 else '?'})")
+        # The reply carries the bound address and port after the four bytes
+        # already read. Leaving them in the socket hands them to the next read as
+        # if they were the far end's answer: the probe then "sees" a reply that
+        # is really its own proxy's bookkeeping.
+        _drain_socks_reply(sock, reply[3] if len(reply) > 3 else 1)
         return sock
     except Exception:
         sock.close()
