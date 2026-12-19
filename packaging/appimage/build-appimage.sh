@@ -38,7 +38,7 @@ ln -s ../lib/tunnelconnect/TunnelConnect "${APP_DIR}/usr/bin/tunnelconnect"
 
 cp "${ROOT_DIR}/packaging/appimage/AppRun" "${APP_DIR}/AppRun"
 chmod +x "${APP_DIR}/AppRun"
-cp "${ROOT_DIR}/packaging/aur/tunnelconnect.desktop" "${APP_DIR}/usr/share/applications/"
+cp "${ROOT_DIR}/packaging/desktop/tunnelconnect.desktop" "${APP_DIR}/usr/share/applications/"
 # What a config file is, so a file manager that knows the image offers
 # TunnelConnect in "Open with" for one. This only describes the type: nothing
 # here makes TunnelConnect the default handler for anything.
@@ -50,15 +50,16 @@ else
   echo "warning: update-mime-database is not on this host, so the image ships the" \
        "MIME definition without a compiled cache" >&2
 fi
-cp "${ROOT_DIR}/packaging/aur/dev.tunnelconnect.App.metainfo.xml" "${APP_DIR}/usr/share/metainfo/"
+cp "${ROOT_DIR}/packaging/desktop/dev.tunnelconnect.App.metainfo.xml" "${APP_DIR}/usr/share/metainfo/"
 cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" \
   "${APP_DIR}/usr/share/icons/hicolor/512x512/apps/dev.tunnelconnect.App.png"
-# The licence and the notice travel with the image, in the place a desktop
-# looks for them.
+# Everything the app carries a licence for travels with the image, in the place
+# a desktop looks for it: ours, the bundled cores' own texts, and where their
+# source is.
 mkdir -p "${APP_DIR}/usr/share/licenses/tunnelconnect"
-cp "${ROOT_DIR}/LICENSE" "${ROOT_DIR}/NOTICE" "${APP_DIR}/usr/share/licenses/tunnelconnect/"
+cp -a "${DIST_DIR}/licenses/." "${APP_DIR}/usr/share/licenses/tunnelconnect/"
 # appimagetool looks for the entry and the icon at the AppDir root.
-cp "${ROOT_DIR}/packaging/aur/tunnelconnect.desktop" "${APP_DIR}/dev.tunnelconnect.App.desktop"
+cp "${ROOT_DIR}/packaging/desktop/tunnelconnect.desktop" "${APP_DIR}/dev.tunnelconnect.App.desktop"
 cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" "${APP_DIR}/dev.tunnelconnect.App.png"
 cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.png" "${APP_DIR}/.DirIcon"
 cp "${ROOT_DIR}/packaging/icons/dev.tunnelconnect.App.svg" "${APP_DIR}/dev.tunnelconnect.App.svg"

@@ -52,16 +52,6 @@ Plain `.ehi` files open without it. The release builds carry it, so both kinds o
 
 The installed wheel contains both `tunnelconnect` and `tunnelcodec`.
 
-### Arch Linux package
-
-The repository includes an AUR package definition in [`packaging/aur`](packaging/aur). It packages the bundled codec and declares its runtime libraries directly, so `python-tunnelcodec` is not required.
-
-```bash
-makepkg -si -D packaging/aur
-```
-
-Install `xray` or `v2ray` separately when using VMess, VLESS, or Trojan profiles.
-
 ### Windows
 
 Download `TunnelConnect-<version>-windows-x64-setup.exe` from the releases page
@@ -259,8 +249,8 @@ Run the available checks:
 .venv/bin/python -m build --wheel
 ```
 
-To move the release version, which is written in the app package, the codec
-package and the AUR metadata, set all of them at once:
+To move the release version, which is written in the app package and the codec
+package, set both at once:
 
 ```bash
 python3 scripts/bump-version.py 1.2.0

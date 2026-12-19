@@ -3,16 +3,15 @@
 
     python scripts/bump-version.py 1.2.0
 
-The app's version and the codec's version are two separate packages, and the
-AUR package carries a third copy for its own metadata, so a release bump used to
-be three edits that could disagree. This does all of them at once and fails
-loudly if one of them has moved, rather than leaving a build that reports one
-version and installs another.
+The app's version and the codec's version are two separate packages, so a
+release bump used to be two edits that could disagree. This does both at once,
+plus the example file names in the docs, and fails loudly if a line it expects
+has moved rather than leaving a build that reports one version and installs
+another.
 
 Everything else is derived: the wheel metadata, the AppImage name, the installer
 name, the Windows version resource and the About dialog all read one of these
-files. The workflow rewrites the AUR version again at tag time, which is
-harmless: it sets the same value the tag carries.
+files.
 """
 
 from __future__ import annotations
@@ -28,7 +27,6 @@ ROOT = Path(__file__).resolve().parent.parent
 LOCATIONS: tuple[tuple[str, str], ...] = (
     ("src/tunnelconnect/__init__.py", r'^__version__ = "([^"]+)"'),
     ("src/tunnelcodec/src/tunnelcodec/__init__.py", r'^__version__ = "([^"]+)"'),
-    ("packaging/aur/PKGBUILD", r"^pkgver=(.+)$"),
     # Example file names in the docs, which go stale the moment the version moves.
     ("README.md", r"TunnelConnect-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)-x86_64\.AppImage"),
     ("src/tunnelconnect/codec_cli.py", r"TunnelConnect-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)-x86_64\.AppImage"),

@@ -5,10 +5,18 @@ This product is licensed under the Apache License, Version 2.0. The full text is
 in LICENSE, and it covers everything in this repository, including the bundled
 tunnelcodec library.
 
-A release build also carries two third-party programs, which keep their own
-licences and are not covered by the Apache License:
+A release also carries four programs from other projects. They keep their own
+licences, which are in the licenses folder beside the app and readable from
+About -> Legal inside it:
 
   xray (XTLS/Xray-core)     Mozilla Public License 2.0
-  sing-box (SagerNet)       GNU General Public License 3.0 or later
+  sing-box (SagerNet)       GNU GPL 3.0 or later, with an additional clause
+                            about its name
+  Wintun (WireGuard LLC)    Prebuilt Binaries License, redistributed with the
+                            sing-box build that uses it and not separately
+  Cronet (Chromium)         BSD 3-Clause
 
-The exact versions and the hashes of the files are in packaging/cores.json.
+sing-box and xray are redistributed unmodified. The versions and the SHA-256 of
+every file are pinned in packaging/cores.json, and the source each one came from
+is named in licenses/SOURCES.md, which also carries the written offer for the
+GPL parts.

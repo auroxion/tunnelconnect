@@ -143,3 +143,20 @@ if CORES.is_dir():
     shutil.copytree(CORES, target)
 else:
     print(f"WARNING: no bundled cores at {CORES}; the release would need them on PATH")
+
+# One folder a person can open from the About box: this project's licence and
+# notice, the licence each bundled core shipped with, and the texts that belong
+# to this tree rather than to an archive (the full GPL, Chromium's notice, and
+# where each component's source is).
+licenses_dst = dist / "licenses"
+if licenses_dst.exists():
+    shutil.rmtree(licenses_dst)
+licenses_dst.mkdir()
+for ours in (ROOT / "LICENSE", ROOT / "NOTICE"):
+    shutil.copy2(ours, licenses_dst / ours.name)
+for folder in (CORES / "licenses", ROOT / "packaging" / "licenses"):
+    if folder.is_dir():
+        for item in sorted(folder.iterdir()):
+            if item.is_file():
+                shutil.copy2(item, licenses_dst / item.name)
+print(f"licences: {len(list(licenses_dst.iterdir()))} file(s) in {licenses_dst}")

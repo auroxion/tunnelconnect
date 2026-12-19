@@ -25,6 +25,15 @@ run.
 - **Qt plugins**: collected by PyInstaller from the PySide6 wheel.
 - **`wintun.dll`**: ships inside the Xray Windows archive and is placed beside
   `sing-box.exe`, which is where sing-box looks for it.
+- **Licences**: `packaging/licenses/` holds the texts that belong to this tree
+  (the full GPL-3.0, Chromium's notice, and `SOURCES.md` with the written offer
+  and the source of each component). `cores.json` lists, per platform, the
+  licence file each archive carries and its hash, so `fetch-cores.py` extracts
+  and verifies those from the same archive as the binary. The build assembles
+  all of them into a `licenses/` folder beside the executable, the AppImage puts
+  them in `usr/share/licenses/tunnelconnect/`, and the installer installs them
+  with the app. The About screen opens the same folder, so the texts are
+  readable without leaving the app.
 
 The cores are copied next to the executable as `cores/`, and
 `tunnelconnect.bundled` puts that folder first on `PATH` at start, in the window

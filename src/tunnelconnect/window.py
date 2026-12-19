@@ -1158,12 +1158,14 @@ class MainWindow(Adw.ApplicationWindow):
             "VMess, VLESS, and Trojan configs using tunnelcodec.",
             website="https://github.com/auroxion/tunnelconnect",
         )
-        # Gtk.License.MIT is not exposed by some GTK4/PyGObject versions;
-        # AboutDialog accepts the string form and older bindings accept the
-        # enum. Avoid crashing merely because the About menu was opened.
-        license_enum = getattr(Gtk.License, "MIT", None) or getattr(Gtk.License, "MIT_X11", None)
+        # The project is Apache-2.0, which GTK's licence enum does not have, so
+        # the About window says CUSTOM and names it. Some GTK4/PyGObject
+        # versions do not expose the enum at all: a missing one must not crash
+        # the About menu.
+        license_enum = getattr(Gtk.License, "CUSTOM", None)
         if license_enum is not None:
             common_kwargs["license_type"] = license_enum
+        common_kwargs["license"] = "Apache-2.0. The bundled cores keep their own licences; see the app's licenses folder."
         if hasattr(Adw, "AboutDialog"):
             about = Adw.AboutDialog(**common_kwargs)
             about.present(self)

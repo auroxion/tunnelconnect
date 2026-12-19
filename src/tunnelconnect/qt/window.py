@@ -33,6 +33,7 @@ from tunnelconnect import __version__ as app_version
 from tunnelconnect import i18n
 from tunnelconnect import opening, retry, traffic, update
 from tunnelconnect.qt import paint, theme
+from tunnelconnect.qt.licenses_view import LicensesDialog
 from tunnelconnect.qt.icons import app_icon_pixmap
 from tunnelconnect.qt.profiles import ProfileManager
 from tunnelconnect.qt.session import (
@@ -679,8 +680,10 @@ class MainWindow(QWidget):
         self._message(i18n.tr("Details"), "\n".join(lines))
 
     def _show_legal(self) -> None:
-        self._message(i18n.tr("Legal"), f"TunnelConnect {app_version}\nApache-2.0 licence.\n\n"
-                               "tunnelcodec is bundled and carries the same licence.")
+        # The licences are files in the build, not a paragraph: the About screen
+        # opens the texts themselves, including the ones the bundled cores
+        # shipped with.
+        LicensesDialog(self).exec()
 
     def _message(self, title: str, body: str) -> None:
         dialog = QDialog(self)
