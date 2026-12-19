@@ -318,7 +318,16 @@ def check_profile(profile: ConnectionProfile, *, timeout: float = 6.0, out=None)
 def load_profiles(*, files: Sequence[str] = (), profile_ids: Sequence[str] = ()) -> list[ConnectionProfile]:
     profiles: list[ConnectionProfile] = []
     for name in files:
-        result = load_from_bytes(Path(name).read_bytes(), filename=Path(name).name)
+        # A glob brings whatever is in the folder. One file that will not parse
+        # is a line in the report, not the end of the run.
+        try:
+            result = load_from_bytes(Path(name).read_bytes(), filename=Path(name).name)
+        except Exception as exc:  # noqa: BLE001 - every failure here is a line, not a crash
+            print(f"skipped {name}: {exc}", file=sys.stdout)
+            continue
+        if not result.profiles:
+            print(f"skipped {name}: no usable profile in it", file=sys.stdout)
+            continue
         profiles.extend(result.profiles)
     if profile_ids:
         stored = restore_profiles()
@@ -356,8 +365,8 @@ def main(argv: Sequence[str]) -> int:
 
     profiles = load_profiles(files=files, profile_ids=ids)
     if not profiles:
-        print("nothing to check: no profile in that input", file=sys.stderr)
-        return 2
+        print("nothing to check: no file in that input produced a profile", file=sys.stdout)
+        return 1
 
     started = time.time()
     results = [check_profile(profile, timeout=timeout) for profile in profiles]
