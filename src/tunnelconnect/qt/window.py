@@ -440,6 +440,12 @@ class MainWindow(QWidget):
             delete_action.setEnabled(self.controller.can_delete())
             delete_action.triggered.connect(self._delete_current_config)
             menu.addAction(delete_action)
+        # The manager exists for what one profile at a time cannot do: import a
+        # folder, export, ping, sort, delete the ones that stopped answering.
+        # Until this line there was no way to open it at all.
+        profiles_action = QAction(f"{i18n.tr('Profiles')}…", menu)
+        profiles_action.triggered.connect(self._show_profiles)
+        menu.addAction(profiles_action)
         menu.addSeparator()
 
         if self.controller.is_active():
