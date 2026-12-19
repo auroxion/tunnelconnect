@@ -20,7 +20,9 @@ nothing here fails soft on the safety-critical path.
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -57,6 +59,71 @@ def available() -> tuple[bool, str]:
     return True, "nftables is available"
 
 
+#: A Linux interface name, and nothing else: it is interpolated into a script
+#: that runs as root, so a quote or a newline in it would be a rule of its own.
+_INTERFACE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@-]{0,14}")
+
+
+def checked_interface(interface: str) -> str:
+    """The interface name, or a refusal. Never a string that can end a rule."""
+    name = str(interface or "")
+    if not _INTERFACE.fullmatch(name):
+        raise KillSwitchError(
+            "refusing to build rules for an interface name that is not a plain name: "
+            f"{name!r}"
+        )
+    return name
+
+
+def checked_endpoints(endpoints: object) -> list[tuple[str, int]]:
+    """The endpoints as ``(address, port)`` pairs, or a refusal.
+
+    Every address has to parse as an IP address and every port has to be a port.
+    The list arrives from the unprivileged side, and it is written into the same
+    root script as the interface name.
+    """
+    checked: list[tuple[str, int]] = []
+    for item in endpoints or []:
+        try:
+            address, port = item
+        except (TypeError, ValueError) as exc:
+            raise KillSwitchError(
+                f"refusing to build rules for an endpoint that is not a pair: {item!r}"
+            ) from exc
+        text = str(address)
+        try:
+            ipaddress.ip_address(text)
+        except ValueError as exc:
+            raise KillSwitchError(
+                f"refusing to build rules for an endpoint that is not an IP address: {text!r}"
+            ) from exc
+        try:
+            number = int(port)
+        except (TypeError, ValueError) as exc:
+            raise KillSwitchError(
+                f"refusing to build rules for a port that is not a number: {port!r}"
+            ) from exc
+        if not 1 <= number <= 65535:
+            raise KillSwitchError(f"refusing to build rules for a port outside 1-65535: {number}")
+        checked.append((text, number))
+    return checked
+
+
+def checked_resolvers(resolvers: object) -> tuple[str, ...]:
+    """The resolver addresses, or a refusal: they are written into the script too."""
+    checked: list[str] = []
+    for address in resolvers or ():
+        text = str(address)
+        try:
+            ipaddress.ip_address(text)
+        except ValueError as exc:
+            raise KillSwitchError(
+                f"refusing to build rules for a resolver that is not an IP address: {text!r}"
+            ) from exc
+        checked.append(text)
+    return tuple(checked)
+
+
 def _run_nft(args: list[str], *, stdin: str | None = None) -> tuple[int, str]:
     try:
         result = winproc.run(
@@ -87,6 +154,9 @@ def build_script(
     its endpoint before any tunnel exists, so those addresses -- and only those
     -- may still receive a query over the physical link.
     """
+    interface = checked_interface(interface)
+    endpoints = checked_endpoints(endpoints)
+    resolvers = checked_resolvers(resolvers)
     lines = [f"table {TABLE_FAMILY} {TABLE_NAME} {{", "\tchain output {"]
     lines.append("\t\ttype filter hook output priority 0; policy accept;")
     lines.append('\t\toifname "lo" accept')

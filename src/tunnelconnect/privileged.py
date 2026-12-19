@@ -35,6 +35,7 @@ import json
 import os
 import shutil
 import subprocess
+import stat
 import sys
 import threading
 import time
@@ -217,7 +218,7 @@ class _WindowsTun:
     def start(self) -> None:
         from tunnelconnect.tun import _sing_box_version_tuple, build_tun_config  # noqa: PLC0415
 
-        binary = shutil.which("sing-box") or shutil.which("sing-box.exe")
+        binary = bundled.core_binary("sing-box")
         if binary is None:
             raise TunError(bundled.missing_core_detail(
                 "sing-box", "sing-box.exe is not on PATH; install sing-box for Windows and put it on PATH"))
@@ -398,6 +399,44 @@ def emergency_teardown(log: Callable[[str], None] | None = None) -> str:
     except Exception as exc:  # noqa: BLE001
         say(f"could not restore DNS: {exc}")
     return "; ".join(notes)
+
+
+def _validated_job(job: dict[str, Any]) -> dict[str, Any]:
+    """The job with its interface and endpoints checked, or a refusal.
+
+    Both are written into a root-owned nftables script on Linux, and both arrive
+    in a file the unprivileged window wrote, so neither is used as it arrives.
+    """
+    try:
+        interface = killswitch.checked_interface(str(job.get("interface") or TUN_INTERFACE))
+        endpoints = killswitch.checked_endpoints(job.get("endpoints") or [])
+    except killswitch.KillSwitchError as exc:
+        raise TunError(str(exc)) from exc
+    return {**job, "interface": interface, "endpoints": endpoints}
+
+
+def _session_directory_problem(directory: Path, owner_uid: int) -> str:
+    """Why this directory must not be used, or "" when it is fine.
+
+    It is created by the unprivileged window and read here as root, so a symlink
+    or a directory another user owns is another user choosing what root reads.
+    """
+    try:
+        info = os.lstat(directory)
+    except OSError as exc:
+        return f"cannot read the session directory {directory}: {exc}"
+    if stat.S_ISLNK(info.st_mode):
+        return f"the session directory {directory} is a symlink; refusing to use it"
+    if not stat.S_ISDIR(info.st_mode):
+        return f"the session directory {directory} is not a directory"
+    if hasattr(os, "getuid"):
+        if owner_uid and info.st_uid != owner_uid:
+            return (f"the session directory {directory} belongs to uid {info.st_uid}, "
+                    f"not to the window that asked (uid {owner_uid})")
+        if info.st_mode & 0o022:
+            return (f"the session directory {directory} is writable by other users "
+                    f"(mode {oct(stat.S_IMODE(info.st_mode))})")
+    return ""
 
 
 class _Helper:
@@ -590,6 +629,12 @@ class _Helper:
         self._stop()
 
     def _start(self, job: dict[str, Any]) -> None:
+        try:
+            job = _validated_job(job)
+        except TunError as exc:
+            self.status.log(f"job refused: {exc}")
+            self.status.emit("error", reason=str(exc))
+            return
         generation = job.get("generation")
         if isinstance(generation, int):
             self._generation = generation
@@ -735,9 +780,23 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--selftest", action="store_true",
                         help="report the prerequisites this helper can see, then exit")
+    parser.add_argument(
+        "--owner-uid", type=int, default=0,
+        help="the uid of the window that asked; the session directory must belong to it",
+    )
     args = parser.parse_args(argv)
 
     directory = Path(args.session_dir)
+    problem = _session_directory_problem(directory, args.owner_uid)
+    if problem:
+        print(json.dumps({"ok": False, "detail": problem, "platform": sys.platform}))
+        return 2
+    # Nothing below resolves a program or a file against the working directory:
+    # it belongs to the window that asked, and on Windows it is searched first.
+    try:
+        os.chdir(str(Path(sys.argv[0]).resolve().parent))
+    except OSError:  # pragma: no cover - an install directory that cannot be entered
+        pass
     if args.selftest:
         ok, message = check_tun_prerequisites()
         print(json.dumps({"ok": ok, "detail": message, "platform": sys.platform}))
