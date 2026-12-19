@@ -405,6 +405,11 @@ class _Helper:
         self.directory = directory
         self.status = _Status(directory)
         self._bridge: Any = None
+        #: The client's number for the connect attempt that owns the tunnel. A
+        #: stop naming an older attempt is refused: the attempt it belonged to
+        #: has already been superseded, and taking the tunnel down here would
+        #: kill the one the newer attempt is running.
+        self._generation: int | None = None
         self._kill_switch = False
         self._running = False
         # Set by any signal, by the watchdog, or by a quit job: the main loop
@@ -455,7 +460,7 @@ class _Helper:
                 if action == "start":
                     self._start(job)
                 elif action == "stop":
-                    self._stop()
+                    self._stop_job(job)
                 else:
                     self.status.emit("error", reason=f"unknown action {action!r}")
             self.status.log(f"stopping: {self._stop_reason or 'asked to stop'}")
@@ -568,7 +573,26 @@ class _Helper:
         if self._closing.is_set():
             raise _Abandoned(self._stop_reason or "the helper was asked to stop during startup")
 
+    def _stop_job(self, job: dict[str, Any]) -> None:
+        """Stop, unless the job belongs to a tunnel that has been replaced."""
+        wanted = job.get("generation")
+        if (
+            isinstance(wanted, int)
+            and isinstance(self._generation, int)
+            and wanted < self._generation
+            and (self._running or self._kill_switch)
+        ):
+            self.status.log(
+                f"stop ignored: attempt {wanted} has been replaced by attempt {self._generation}"
+            )
+            self.status.emit("stopped", detail="stop ignored: a newer attempt owns the tunnel")
+            return
+        self._stop()
+
     def _start(self, job: dict[str, Any]) -> None:
+        generation = job.get("generation")
+        if isinstance(generation, int):
+            self._generation = generation
         if self._running or self._kill_switch:
             # A retry, not a first connect: the previous tunnel comes down and
             # the rules stay up. Taking them down here would leave the machine on

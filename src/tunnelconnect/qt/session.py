@@ -654,27 +654,28 @@ class SessionController(QObject):
                 upstream_port=port,
                 upstream_supports_udp=profile_supports_udp(profile),
                 endpoints=self._kill_switch_endpoints(profile),
+                generation=session,
             )
             if session != self._session:
-                self._privileged.stop_tunnel()
+                self._privileged.stop_tunnel(generation=session)
                 return None
             self.log_line(f"tunnel is up: {detail}")
 
             self._emit(self.stage, "health")
             health = check_through_tun()
             if session != self._session:
-                self._privileged.stop_tunnel()
+                self._privileged.stop_tunnel(generation=session)
                 return None
             if not health.ok and health.category not in _STRUCTURAL_FAILURES:
                 # One probe that did not pass is not a verdict on the tunnel.
                 self.log_line(f"health check did not pass ({health.detail}); asking again once")
                 time.sleep(2.0)
                 if session != self._session:
-                    self._privileged.stop_tunnel()
+                    self._privileged.stop_tunnel(generation=session)
                     return None
                 health = check_through_tun()
                 if session != self._session:
-                    self._privileged.stop_tunnel()
+                    self._privileged.stop_tunnel(generation=session)
                     return None
             if not health.ok:
                 raise classify_failure(profile, health.detail)

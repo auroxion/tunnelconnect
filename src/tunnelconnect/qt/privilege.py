@@ -293,8 +293,9 @@ class PrivilegedSession:
                              f"the helper did not report '{expect}' within {timeout:.0f}s")
 
     def start_tunnel(self, *, interface: str, upstream_host: str, upstream_port: int,
-                     upstream_supports_udp: bool, endpoints: list[tuple[str, int]]) -> str:
-        return self.send({
+                     upstream_supports_udp: bool, endpoints: list[tuple[str, int]],
+                     generation: int | None = None) -> str:
+        job: dict[str, object] = {
             "action": "start",
             "interface": interface,
             "session_dir": str(self.directory),
@@ -302,16 +303,25 @@ class PrivilegedSession:
             "upstream_port": upstream_port,
             "upstream_supports_udp": upstream_supports_udp,
             "endpoints": [[ip, port] for ip, port in endpoints],
-        }, expect="ready")
+        }
+        if generation is not None:
+            # The helper remembers this number, and refuses a stop that names an
+            # older one: a connect attempt that was already superseded must not
+            # take down the tunnel its successor is running.
+            job["generation"] = generation
+        return self.send(job, expect="ready")
 
-    def stop_tunnel(self, timeout: float = _STOP_TIMEOUT) -> str:
+    def stop_tunnel(self, timeout: float = _STOP_TIMEOUT, *, generation: int | None = None) -> str:
         if not self.running():
             if self._ever_started:
                 return "the privileged helper is no longer running, so there is no tunnel to stop"
             return ("no privileged helper to stop: it had not been started yet, because the connector "
                     "failed before the permission step")
+        job: dict[str, object] = {"action": "stop"}
+        if generation is not None:
+            job["generation"] = generation
         try:
-            return self.send({"action": "stop"}, expect="stopped", timeout=timeout)
+            return self.send(job, expect="stopped", timeout=timeout)
         except PrivilegeError as exc:
             self._log(f"privileged stop: {exc.reason}")
             return exc.reason
