@@ -201,16 +201,18 @@ class EhiFormat(FormatDecoder):
         return False
 
     def decode(self, data: bytes) -> DecodedConfig:
+        # The container is parsed before the optional package is asked for: a
+        # file that is not an .ehi at all should say so, not ask for argon2.
+        payload = _parse_container(data)
+        if not payload:
+            raise DecodingError("Could not parse the .ehi container structure.", format_name=self.format_id)
+
         if not _ARGON2_AVAILABLE:
             raise MissingDependencyError(
                 "Decoding locked .ehi profiles requires the 'argon2-cffi' package.",
                 package="argon2-cffi",
                 extra="ehi",
             )
-
-        payload = _parse_container(data)
-        if not payload:
-            raise DecodingError("Could not parse the .ehi container structure.", format_name=self.format_id)
 
         config: dict[str, Any] | None = None
         matched_iv: bytes | None = None
