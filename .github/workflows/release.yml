@@ -103,6 +103,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: tunnelconnect-windows-installer
+      - name: Checksums for the two builds
+        # The app checks a download against this file when the release carries
+        # one, so it is part of the release rather than an extra.
+        run: sha256sum TunnelConnect-* > SHA256SUMS
       - name: Publish GitHub release as github-actions[bot]
         uses: softprops/action-gh-release@v2
         with:

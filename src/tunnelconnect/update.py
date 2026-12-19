@@ -6,6 +6,9 @@ The policy this module implements, in the order it matters:
   tunnel is coming up.
 - Nothing is downloaded until the person using the app says yes, and nothing is
   ever installed by this code. The worst case is a file in the Downloads folder.
+- A release that publishes a SHA256SUMS file is verified against it, and a
+  download that does not match is thrown away. A release with no checksums file
+  falls back to the size the API declared, which is what older releases have.
 - Failure is silence. No network, a rate limit, an answer that is not JSON, a
   release with no build for this platform: the app carries on as if the check
   had never run. A background check is not something anybody should have to
@@ -18,6 +21,7 @@ Nothing here imports Qt, so it can be tested without a window.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -49,6 +53,9 @@ MAX_DOWNLOAD_BYTES = 400 * 1024 * 1024
 _ALLOWED_DOWNLOAD_HOSTS = ("github.com", "api.github.com", "objects.githubusercontent.com",
                            "github-releases.githubusercontent.com")
 
+#: The release asset that carries the checksums, when a release publishes one.
+CHECKSUMS_ASSET = "SHA256SUMS"
+
 #: Settings keys. The first is the off switch, the second remembers a "not now".
 SETTING_ENABLED = "check_for_updates"
 SETTING_DECLINED = "update_declined"
@@ -66,6 +73,8 @@ class Release:
     asset_name: str
     asset_url: str
     asset_size: int
+    #: Where the release's SHA256SUMS file is, or "" when it published none.
+    checksums_url: str = ""
 
     def summary(self) -> str:
         return f"TunnelConnect {self.version} is available."
@@ -146,6 +155,15 @@ def parse_release(payload: Any, platform: str) -> Release | None:
     asset = pick_asset(assets if isinstance(assets, list) else [], platform)
     if asset is None or not _safe_download_url(asset["browser_download_url"]):
         return None
+    checksums_url = ""
+    for candidate in assets if isinstance(assets, list) else []:
+        if not isinstance(candidate, dict):
+            continue
+        if str(candidate.get("name", "")).strip().lower() == CHECKSUMS_ASSET.lower():
+            url = candidate.get("browser_download_url")
+            if isinstance(url, str) and _safe_download_url(url):
+                checksums_url = url
+            break
     notes = payload.get("body")
     page = payload.get("html_url")
     size = asset.get("size")
@@ -156,6 +174,7 @@ def parse_release(payload: Any, platform: str) -> Release | None:
         asset_name=asset["name"],
         asset_url=asset["browser_download_url"],
         asset_size=size if isinstance(size, int) and size > 0 else 0,
+        checksums_url=checksums_url,
     )
 
 
@@ -206,6 +225,48 @@ def remember_declined(release: Release, today: date | None = None) -> dict[str, 
     return {"version": release.version, "date": (today or date.today()).isoformat()}
 
 
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def parse_checksums(text: str) -> dict[str, str]:
+    """Digests from a SHA256SUMS file, keyed by file name in lower case.
+
+    The format is sha256sum's: a 64-character digest, whitespace, then the file
+    name, with an optional "*" in front of the name for binary mode. Anything
+    that is not that shape is ignored, so a file with a comment or a signature
+    line in it still yields the digests it does carry.
+    """
+    digests: dict[str, str] = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest = parts[0].strip().lower()
+        name = parts[1].strip().lstrip("*").strip()
+        if _DIGEST_RE.match(digest) and name:
+            digests[os.path.basename(name).lower()] = digest
+    return digests
+
+
+def fetch_checksums(url: str, timeout: float, opener: _Opener | None) -> dict[str, str]:
+    """The release's published digests. Raises when it cannot be read."""
+    request = urllib.request.Request(url, headers={"User-Agent": f"TunnelConnect/{__version__}"})
+    open_url = opener or urllib.request.urlopen
+    with open_url(request, timeout=timeout) as response:
+        return parse_checksums(response.read(256 * 1024).decode("utf-8", errors="replace"))
+
+
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(256 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def download(
     release: Release,
     directory: Path,
@@ -244,6 +305,22 @@ def download(
     if release.asset_size and written != release.asset_size:
         target.unlink(missing_ok=True)
         raise OSError("the download did not match the size the release declared")
+    if release.checksums_url:
+        # A published checksum is the real check; the size above only says the
+        # transfer finished. When the release names this file, the file must
+        # match it or it is thrown away rather than opened.
+        try:
+            digests = fetch_checksums(release.checksums_url, timeout, open_url)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            target.unlink(missing_ok=True)
+            raise OSError("the release's checksums could not be read") from exc
+        expected = digests.get(name.lower())
+        if expected is None:
+            target.unlink(missing_ok=True)
+            raise OSError("the release publishes checksums but none for this file")
+        if _sha256_of(target) != expected:
+            target.unlink(missing_ok=True)
+            raise OSError("the download did not match the checksum the release published")
     return target
 
 
