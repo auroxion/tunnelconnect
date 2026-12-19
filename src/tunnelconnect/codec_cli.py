@@ -22,7 +22,7 @@ from tunnelcodec import __version__ as _codec_version
 from tunnelconnect import __version__
 
 #: The codec's subcommands. Anything else is a file to open, or not ours.
-COMMANDS = ("formats", "decode", "batch")
+COMMANDS = ("formats", "decode", "batch", "fronts")
 
 
 def _program_name() -> str:
@@ -38,6 +38,7 @@ def _usage(prog: str) -> str:
         f"  {prog} decode FILE ...   print what a config file holds, as JSON\n"
         f"  {prog} formats           list the formats this build can read\n"
         f"  {prog} batch DIR         decode every config file in a directory\n"
+        f"  {prog} fronts FILE ...    ask each config's front whether it carries the profile\n"
         "\n"
         f'Run "{prog} <command> --help" for that command\'s own options.\n'
     )
@@ -97,6 +98,11 @@ def maybe_run(arguments: Sequence[str]) -> int | None:
         return None
 
     _attach_console()
+
+    if first == "fronts":
+        from tunnelconnect.frontcheck import main as fronts_main
+
+        return fronts_main(list(arguments[1:]))
 
     from tunnelcodec.cli import main as codec_main
 

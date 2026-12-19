@@ -600,7 +600,9 @@ class SshPayloadConnector(BaseConnector):
         payload = (self.profile.payload or "").strip()
         if not payload:
             return []
-        return [block for block in re.split(r"\n[ \t]*\n", payload) if block.strip()]
+        # A blank line separates the requests, and a payload written with CRLF
+        # has "\r\n\r\n" there, which a plain "\n\n" split would miss.
+        return [block for block in re.split(r"\r?\n[ \t]*\r?\n", payload) if block.strip()]
 
     def _last_request_block(self) -> str:
         """The payload's last request on its own, with the front named as its Host.
