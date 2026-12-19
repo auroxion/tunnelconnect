@@ -4,7 +4,9 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tunnelcodec"
-version = "1.1.0"
+# The version is set in tunnelcodec/__init__.py, the same way the app does it, so
+# a release bump is one command (scripts/bump-version.py) rather than a search.
+dynamic = ["version"]
 description = "Cross-platform decoder library and CLI for proprietary VPN/SSH-tunnel client configuration formats (HTTP Custom, EHI/HTTP Injector, NPV Tunnel, SSC, Dark Tunnel)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -46,6 +48,9 @@ Issues = "https://github.com/auroxion/tunnelconnect/issues"
 
 [project.scripts]
 tunnelcodec = "tunnelcodec.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "tunnelcodec.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

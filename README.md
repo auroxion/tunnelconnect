@@ -259,6 +259,16 @@ Run the available checks:
 .venv/bin/python -m build --wheel
 ```
 
+To move the release version, which is written in the app package, the codec
+package and the AUR metadata, set all of them at once:
+
+```bash
+python3 scripts/bump-version.py 1.2.0
+```
+
+Everything else reads from those: the wheel metadata, the AppImage and installer
+names, the Windows version resource and the About dialog.
+
 ## Security and limitations
 
 - Configuration formats supported by `tunnelcodec` are reverse-engineered formats.
