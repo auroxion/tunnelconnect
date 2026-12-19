@@ -906,7 +906,7 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
     return profiles
 
 
-def _transport_tls(config: dict[str, Any]) -> tuple[bool, str, bool]:
+def _transport_tls(config: dict[str, Any], *, target_host: str = "", target_port: int = 0) -> tuple[bool, str, bool]:
     """Whether this config asks for TLS, and the name to ask for it with.
 
     HTTP Custom keeps this in ``connection_settings``: ``methods`` lists what the
@@ -928,6 +928,11 @@ def _transport_tls(config: dict[str, Any]) -> tuple[bool, str, bool]:
         or str(settings.get("sshTransport", "")).lower() in {"ssl", "tls"}
     )
     raw_sni = config.get("sni") or settings.get("sni") or modern.get("sni") or ""
+    if isinstance(raw_sni, str) and "[" in raw_sni:
+        # These fields use the same placeholders as the payload: one of his
+        # configs carries the literal text [host], which is the front host's
+        # name once substituted and looks like a broken JSON array until then.
+        raw_sni = _substitute_payload(raw_sni, target_host=target_host, target_port=target_port)
     if isinstance(raw_sni, dict):
         # A parsed field can carry the name inside it.
         raw_sni = raw_sni.get("sni") or raw_sni.get("host") or raw_sni.get("name") or ""
@@ -967,7 +972,7 @@ def _http_custom_connection(
         ssh_host, ssh_port, username, password = parsed_ssh
         connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (ssh_host, ssh_port)
         payload = _substitute_payload(str(config.get("payload", "")), target_host=ssh_host, target_port=ssh_port)
-        tls, sni, ssl_bypass = _transport_tls(config)
+        tls, sni, ssl_bypass = _transport_tls(config, target_host=ssh_host, target_port=ssh_port)
         return ConnectionProfile(
             name=name,
             kind=ConnectionKind.SSH_PAYLOAD,

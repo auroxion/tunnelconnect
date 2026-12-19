@@ -12,6 +12,7 @@ read-merge-write cycle atomic between instances.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import tempfile
@@ -61,8 +62,24 @@ def profile_key(profile: ConnectionProfile) -> str:
         profile.host_header,
         str(profile.tls),
         profile.sni,
+        # The core config is what the connector will actually run. Two profiles
+        # that differ only there - one verifying the server's certificate and one
+        # not, say - are two configs, and merging them silently kept whichever
+        # arrived first.
+        _core_config_digest(profile.core_config),
     )
     return "|".join(values)
+
+
+def _core_config_digest(core_config: object) -> str:
+    """A stable digest of a profile's core config, empty when it has none."""
+    if not core_config:
+        return ""
+    try:
+        payload = json.dumps(core_config, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return repr(core_config)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def legacy_profile_key(profile: ConnectionProfile) -> str:

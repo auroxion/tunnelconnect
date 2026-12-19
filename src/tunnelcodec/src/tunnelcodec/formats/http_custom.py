@@ -169,9 +169,17 @@ def _lenient_json(text: str) -> Any:
     raise ValueError("not JSON")
 
 
+_PLACEHOLDER = re.compile(r"^\[[a-zA-Z_][a-zA-Z0-9_]*\]$")
+
+
 def _json_field(value: str, label: str, warnings: list[str]) -> Any:
     """Parse a field that looks like JSON, and say what happened when it does not."""
     if not value.startswith(("{", "[")):
+        return value
+    if _PLACEHOLDER.match(value):
+        # A placeholder such as [host], not a broken array: it is substituted
+        # later, and warning about it sends the reader after a fault that is
+        # not there.
         return value
     for attempt in (json.loads, _lenient_json):
         try:

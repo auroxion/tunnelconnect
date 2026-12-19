@@ -465,30 +465,49 @@ class SshPayloadConnector(BaseConnector):
         names = names or [host]
         why = "the config asks for SSL" if self.profile.tls else f"port {self.profile.connect_port} is a TLS port"
         bypass = bool(self.profile.extra.get("ssl_bypass")) if isinstance(self.profile.extra, dict) else False
+        # A decoy name is the point of these configs: the certificate presented
+        # belongs to the front host, never to the name being asked for, so
+        # verifying against the decoy can only fail. HTTP Injector and HTTP
+        # Custom do not verify in that case either.
+        decoy = bool(self.profile.sni) and self.profile.sni != host
         context = ssl.create_default_context()
-        if bypass:
-            # The config asks for the certificate to be ignored; the session is
-            # there to reach the front host, not to authenticate it.
+        if bypass or decoy:
             context.check_hostname = False
             context.verify_mode = ssl.CERT_NONE
-            self.log("stage=tls: certificate verification is off, because this config asks for that")
+            reason = "this config asks for that" if bypass else f"{self.profile.sni} is a decoy name, not the host"
+            self.log(f"stage=tls: certificate verification is off, because {reason}")
+        else:
+            self.log(f"stage=tls: the certificate will be verified against {host}")
         last_error: Exception | None = None
         for index, name in enumerate(names):
             self.log(f"stage=tls: starting TLS with {name} ({why}); payload and SSH travel inside it")
             try:
                 return context.wrap_socket(sock, server_hostname=name)
-            except (ssl.SSLError, OSError) as exc:
+            except Exception as exc:  # noqa: BLE001 - every failure here must reach the log
                 last_error = exc
                 with contextlib.suppress(Exception):
                     sock.close()
                 if index + 1 < len(names):
-                    self.log(f"stage=tls: {name} was refused ({exc}); trying {names[index + 1]}")
-                    sock = connect()
+                    self.log(
+                        f"stage=tls: {name} was refused ({type(exc).__name__}: {exc}); "
+                        f"trying {names[index + 1]}"
+                    )
+                    try:
+                        sock = connect()
+                    except Exception as reopen_exc:  # noqa: BLE001
+                        raise ConnectorError(
+                            f"stage=tls: could not reconnect to try {names[index + 1]} "
+                            f"({type(reopen_exc).__name__}: {reopen_exc})"
+                        ) from reopen_exc
                     continue
+                # The last name failing has no successor to log, and a TLS
+                # failure with no line at all is worse than a wrong one.
+                self.log(f"stage=tls: {name} was refused ({type(exc).__name__}: {exc})")
                 break
         raise ConnectorError(
-            f"stage=tls: no TLS session with {', '.join(names)} ({last_error}); nothing was sent, so the "
-            "payload and the SSH handshake were not attempted"
+            f"stage=tls: no TLS session with {', '.join(names)} "
+            f"({type(last_error).__name__}: {last_error}); nothing was sent, so the payload and the SSH "
+            "handshake were not attempted"
         ) from last_error
 
     def _send_payload_and_drain_response(self, sock: socket.socket) -> None:
