@@ -12,6 +12,7 @@ Two probes exist because there are two ways this app can be connected:
 from __future__ import annotations
 
 import socket
+import ssl
 import time
 from dataclasses import dataclass
 
@@ -49,6 +50,9 @@ def _recv_exact(sock: socket.socket, size: int) -> bytes:
 #: An address reached by number, so this probe never depends on DNS.
 PROBE_ADDRESS = "1.1.1.1"
 PROBE_PORT = 443
+#: Plain HTTP is tried first and TLS second, so a network that blocks one port
+#: does not read as a dead tunnel. Either answer is proof of a round trip.
+PROBE_HTTP_PORT = 80
 
 
 #: The resolver the probe asks by address, so no resolver configuration is in
@@ -97,23 +101,61 @@ def dns_query_by_address(
     return True, f"{server}:{port} answered a DNS query for {name} through the tunnel"
 
 
+def _http_round_trip(timeout: float) -> tuple[bool, str]:
+    """Send a request and wait for a reply, by address, through the tunnel."""
+    request = (
+        f"HEAD / HTTP/1.1\r\nHost: {PROBE_ADDRESS}\r\nConnection: close\r\n\r\n"
+    ).encode("ascii")
+    try:
+        with socket.create_connection((PROBE_ADDRESS, PROBE_HTTP_PORT), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            sock.sendall(request)
+            reply = sock.recv(32)
+    except socket.timeout:
+        return False, f"nothing came back from {PROBE_ADDRESS}:{PROBE_HTTP_PORT}"
+    except OSError as exc:
+        return False, f"{PROBE_ADDRESS}:{PROBE_HTTP_PORT} could not be reached ({exc})"
+    if not reply.startswith(b"HTTP/"):
+        return False, f"{PROBE_ADDRESS}:{PROBE_HTTP_PORT} answered, but not with an HTTP reply"
+    return True, f"{PROBE_ADDRESS}:{PROBE_HTTP_PORT} answered an HTTP request through the tunnel"
+
+
+def _tls_round_trip(timeout: float) -> tuple[bool, str]:
+    """Complete a TLS handshake with the far end, which needs bytes both ways."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((PROBE_ADDRESS, PROBE_PORT), timeout=timeout) as raw:
+            raw.settimeout(timeout)
+            with context.wrap_socket(raw):
+                return True, f"{PROBE_ADDRESS}:{PROBE_PORT} completed a TLS handshake through the tunnel"
+    except socket.timeout:
+        return False, f"nothing came back from {PROBE_ADDRESS}:{PROBE_PORT}"
+    except (OSError, ssl.SSLError) as exc:
+        return False, f"{PROBE_ADDRESS}:{PROBE_PORT} did not complete a handshake ({exc})"
+
+
 def tunnel_carries_traffic(timeout: float = 4.0) -> tuple[bool, str]:
-    """Whether the tunnel passes packets at all, asked by address.
+    """Whether a real request through the tunnel gets a real answer.
 
     This runs before any lookup on purpose: if it fails, the problem is the
     tunnel, not the resolver, and saying "DNS failed" would send the reader to
     the wrong place.
+
+    A connection that merely completes is not proof. The TUN's userspace stack
+    answers the handshake locally, so a tunnel whose far end is dead still
+    "accepts" a connection; that is how a dead config came to be reported as a
+    DNS failure. Only bytes from the other end prove the request left the
+    machine, so this sends a request and waits for the reply.
     """
-    try:
-        with socket.create_connection((PROBE_ADDRESS, PROBE_PORT), timeout=timeout):
-            # The tunnel accepted the connection. That proves the packets reach
-            # it, not that the far end answered: the resolver query is what
-            # proves something came back.
-            return True, f"{PROBE_ADDRESS}:{PROBE_PORT} accepted a connection through the tunnel"
-    except socket.timeout:
-        return False, f"a connection to {PROBE_ADDRESS}:{PROBE_PORT} through the tunnel timed out"
-    except OSError as exc:
-        return False, f"could not reach {PROBE_ADDRESS}:{PROBE_PORT} through the tunnel: {exc}"
+    http_ok, http_detail = _http_round_trip(timeout)
+    if http_ok:
+        return True, http_detail
+    tls_ok, tls_detail = _tls_round_trip(timeout)
+    if tls_ok:
+        return True, tls_detail
+    return False, f"{http_detail}, and {tls_detail}"
 
 
 def check_through_tun(
