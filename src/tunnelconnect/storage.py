@@ -6,7 +6,9 @@ external editor of state.json), drops profiles that vanished from disk
 (deleted externally), and never resurrects profiles deleted in the UI
 (deletions are recorded as bounded tombstones keyed like
 :func:`profile_key`). A cross-process advisory lock keeps the
-read-merge-write cycle atomic between instances.
+read-merge-write cycle atomic between instances on POSIX; Windows has no
+``fcntl``, so there the lock is in-process only and the single-instance guard is
+what keeps two windows apart.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from dataclasses import asdict
 from pathlib import Path
@@ -219,6 +222,28 @@ def _exclusive_lock():
             handle.close()
 
 
+#: A rename over the state file is retried this many times, this far apart. On
+#: Windows a rename fails while another process has the target open, and the
+#: ones that do that here are not ours: a virus scanner reading the file it just
+#: saw written, or a backup agent. The temporary file is complete before the
+#: rename, so a retry costs a few milliseconds and losing the write costs the
+#: whole profile list.
+_REPLACE_ATTEMPTS = 6
+_REPLACE_DELAY_SECONDS = 0.05
+
+
+def _replace_with_retry(temporary: str, target: Path) -> None:
+    """``os.replace``, waiting out a momentary lock on the target."""
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_DELAY_SECONDS)
+
+
 def _write_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile], deleted: list[str]) -> None:
     payload = {
         "version": _STATE_VERSION,
@@ -237,7 +262,7 @@ def _write_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile],
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)
             handle.write("\n")
-        os.replace(temporary, _STATE_PATH)
+        _replace_with_retry(temporary, _STATE_PATH)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
