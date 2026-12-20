@@ -214,12 +214,20 @@ class LogWindow(QDialog):
         self._place_copy()
 
     def _place_copy(self) -> None:
-        """Keep the button on the log's top corner, on the side the language reads from."""
+        """Keep the button on the log's bottom edge, on the side the language reads from.
+
+        The log scrolls to the newest line, which is at the bottom, so the space
+        the button floats in is taken out of the text's viewport: it sits over
+        the log without ever covering a line.
+        """
         button = self.copy_button
         button.adjustSize()
+        self.text.setViewportMargins(0, 0, 0, button.height() + 16)
         area = self.text.geometry()
-        x = area.left() + 8 if i18n.is_rtl() else area.right() - button.width() - 8
-        button.move(x, area.top() + 8)
+        # Clear of the scrollbar, which keeps its own gutter whether it shows or not.
+        edge = area.right() - self.text.verticalScrollBar().sizeHint().width()
+        x = area.left() + 8 if i18n.is_rtl() else edge - button.width() - 8
+        button.move(x, area.bottom() - button.height() - 8)
         button.raise_()
 
     def _copy(self) -> None:
