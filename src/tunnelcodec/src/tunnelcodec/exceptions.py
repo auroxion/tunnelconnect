@@ -42,6 +42,18 @@ class DecodingError(TunnelCodecError):
         self.format_name = format_name
 
 
+class PassphraseRequired(DecodingError):
+    """Raised when a container is locked and the passphrase is what is missing.
+
+    Its own type so a caller can ask for the passphrase and try again, instead
+    of parsing the message to find out whether asking would help.
+    """
+
+
+class WrongPassphrase(DecodingError):
+    """Raised when the passphrase offered did not open the container."""
+
+
 class MissingDependencyError(TunnelCodecError):
     """Raised when an optional dependency required by a format is not installed.
 

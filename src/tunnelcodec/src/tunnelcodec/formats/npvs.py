@@ -48,7 +48,7 @@ from typing import Any
 
 from Crypto.Cipher import ChaCha20_Poly1305
 
-from tunnelcodec.exceptions import DecodingError
+from tunnelcodec.exceptions import DecodingError, PassphraseRequired, WrongPassphrase
 from tunnelcodec.formats import npvt as _npvt
 from tunnelcodec.formats.base import DecodedConfig, FormatDecoder
 
@@ -303,7 +303,7 @@ def _gen1_unlock(header: dict[str, Any], passphrase: str | None = None) -> tuple
     passphrase_block = header.get("passphrase")
     if isinstance(passphrase_block, dict):
         if not passphrase:
-            raise DecodingError(
+            raise PassphraseRequired(
                 "This .npvs is passphrase-protected. Whoever shared the config has the passphrase; "
                 "it cannot be recovered from the file.",
                 format_name="npvs",
@@ -326,7 +326,7 @@ def _gen1_unlock(header: dict[str, Any], passphrase: str | None = None) -> tuple
         try:
             return _open_aead(derived, wrap[:12], wrap[12:], salt), "passphrase"
         except DecodingError as exc:
-            raise DecodingError(
+            raise WrongPassphrase(
                 "The passphrase did not open this .npvs (wrong passphrase, or a tampered wrap).",
                 format_name="npvs",
             ) from exc
@@ -520,7 +520,7 @@ def _parse_gen2(data: bytes) -> dict[str, Any]:
         raise DecodingError(
             f"This .npvs declares an implausible KDF iteration count ({iterations}).", format_name="npvs"
         )
-    raise DecodingError(
+    raise PassphraseRequired(
         "This .npvs is passphrase-protected. Whoever shared the config has the passphrase; "
         "it cannot be recovered from the file.",
         format_name="npvs",
@@ -537,7 +537,15 @@ def _parse_gen2_with_passphrase(data: bytes, passphrase: str) -> dict[str, Any]:
         "sha256", passphrase.encode("utf-8"), block["salt"], block["iterations"], _GEN2_KEY_SIZE
     )
     wrap = block["wrap"]
-    content_key = _open_aead(key_encryption_key, wrap[:12], wrap[12:], block["salt"])
+    try:
+        content_key = _open_aead(key_encryption_key, wrap[:12], wrap[12:], block["salt"])
+    except DecodingError as exc:
+        # A wrong passphrase fails the wrap's tag, which is otherwise the same
+        # error as a damaged file. Here it is the passphrase that is in question.
+        raise WrongPassphrase(
+            "The passphrase did not open this .npvs (wrong passphrase, or a tampered file).",
+            format_name="npvs",
+        ) from exc
 
     metadata_key = _hkdf_sha256(content_key, block["nonce"], _GEN2_METADATA_INFO)
     metadata_bytes = _open_aead(metadata_key, block["nonce"], block["metadata"], block["prefix"])
@@ -726,12 +734,17 @@ class NpvsFormat(FormatDecoder):
     def decode_with_passphrase(self, data: bytes, passphrase: str) -> DecodedConfig:
         """Open a passphrase-protected container of either generation.
 
-        No caller passes a passphrase yet: the window has no prompt for one,
-        so a locked file is reported as locked. The decoding path exists so a
-        prompt can be wired up without touching the container logic.
+        ``decode()`` still refuses a locked container with
+        :class:`PassphraseRequired`; this is the door the window comes back
+        through once somebody has typed the passphrase.
         """
-        if len(data) < 9 or not data.lstrip().startswith(_MAGIC):
-            raise DecodingError("Not an NPVS container.", format_name=self.format_id)
+        if not data.lstrip().startswith(_MAGIC):
+            # An open export, or the legacy text container: nothing in it is
+            # locked, so the passphrase has nothing to do and the plain decode
+            # is what reads it.
+            return self.decode(data)
+        if len(data) < 9:
+            raise DecodingError("Truncated NPVS header.", format_name=self.format_id)
         version = data[4]
         if version in _GEN1_VERSIONS:
             result = _parse_gen1(data, passphrase)
