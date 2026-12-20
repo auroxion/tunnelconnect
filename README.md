@@ -290,17 +290,16 @@ names, the Windows version resource and the About dialog.
 A release is made by hand, with one command:
 
 ```bash
-python3 scripts/release.py            # build, collect, checksum, draft the notes
+python3 scripts/release.py            # build, collect, draft the notes
 python3 scripts/release.py --publish  # ...and create the GitHub release
 ```
 
 It starts the build workflow on the current branch, waits for it, downloads both
-artefacts into `release/<version>/`, writes `SHA256SUMS` beside them, and drafts
-`release-notes.md` from the commits since the last tag. It needs a GitHub token,
-from `GITHUB_TOKEN` or an existing `gh auth login`. Nothing is published without
-`--publish`, and the notes are a file you can edit first. `--skip-build` collects
-artefacts you already have, and `--run-id` collects a build that is already
-running or finished.
+artefacts into `release/<version>/` and drafts `release-notes.md` from the commits
+since the last tag. It needs a GitHub token, from `GITHUB_TOKEN` or an existing
+`gh auth login`. Nothing is published without `--publish`, and the notes are a
+file you can edit first. `--skip-build` collects artefacts you already have, and
+`--run-id` collects a build that is already running or finished.
 
 ## Security and limitations
 
