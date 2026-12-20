@@ -16,7 +16,7 @@ import json
 import threading
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, Qt, Signal
 from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -125,6 +125,15 @@ class ProfileManager(QDialog):
         self.setMinimumWidth(760)
 
         self._controller.profiles_changed.connect(self.refresh)
+        # Every way a row can become selected - a click, Ctrl+A, an arrow key,
+        # or the selectRow() that puts the selection back after a refresh -
+        # arrives as this one signal. Without it the buttons only followed the
+        # selection when something else happened to refresh the list, so
+        # "Delete selected" sat disabled with rows plainly selected.
+        self.table.itemSelectionChanged.connect(self._update_buttons)
+        # The tunnel starting or stopping changes whether deleting is allowed,
+        # and that can happen while this window is open.
+        self._controller.busy_changed.connect(self._update_buttons)
         self.refresh()
 
     # -- plumbing -------------------------------------------------------------
@@ -168,9 +177,23 @@ class ProfileManager(QDialog):
         for row, profile in enumerate(profiles):
             self._fill_row(row, profile)
         self.table.blockSignals(False)
-        for row, profile in enumerate(profiles):
-            if self._key(profile) in chosen:
-                self.table.selectRow(row)
+        # selectRow() clears what was selected before it, so putting a
+        # multi-row selection back one row at a time kept only the last row:
+        # every refresh silently shrank the selection, and a test run or a sort
+        # would leave one row chosen where the person had chosen several.
+        restore = [row for row, profile in enumerate(profiles) if self._key(profile) in chosen]
+        if restore:
+            selection = QItemSelection()
+            for row in restore:
+                selection.select(
+                    self.table.model().index(row, 0),
+                    self.table.model().index(row, self.table.columnCount() - 1),
+                )
+            self.table.selectionModel().select(
+                selection,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect
+                | QItemSelectionModel.SelectionFlag.Rows,
+            )
         self._update_status()
         self._update_buttons()
 
