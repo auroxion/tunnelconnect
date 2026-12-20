@@ -38,7 +38,7 @@ from typing import Any
 
 from Crypto.Cipher import AES
 
-from tunnelcodec.exceptions import DecodingError, WrongPassphrase
+from tunnelcodec.exceptions import DecodingError, PassphraseRequired, WrongPassphrase
 from tunnelcodec.formats.base import DecodedConfig, FormatDecoder
 
 _PLAIN_SCHEME = "slipnet://"
@@ -409,10 +409,9 @@ class SlipNetFormat(FormatDecoder):
             )
 
         if lowered.startswith(_BUNDLE_SCHEME):
-            raise DecodingError(
+            raise PassphraseRequired(
                 "This is a password-protected SlipNet backup (slipnet-bundle-enc://). It opens with the "
-                "password it was exported with, which is not stored in the file, and this build has no "
-                "prompt for it yet.",
+                "password it was exported with, which is not stored in the file.",
                 format_name=self.format_id,
             )
 
