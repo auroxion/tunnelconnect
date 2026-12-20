@@ -204,7 +204,7 @@ class ProfileManager(QDialog):
     def _update_status(self) -> None:
         total = len(self._controller.profiles)
         dead = len(self.dead_profiles())
-        text = f"{total} " + i18n.tr("Profiles").lower()
+        text = i18n.tr("{count} profiles").format(count=total)
         if dead:
             text += f" · {dead} {i18n.tr('dead')}"
         self.status.setText(text if total else i18n.tr("No profiles yet"))
