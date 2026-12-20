@@ -1,9 +1,13 @@
 name: Build
 
-# Builds the two release artefacts on the hosts that can build them. It does not
-# publish anything: a release is made by hand with scripts/release.py, which
-# runs this workflow, collects what it produced, writes the checksums and drafts
-# the notes. There is no tag trigger, because a release is not made by pushing a
+# Builds the two release artefacts on the hosts that can build them.
+#
+# On a dev branch every successful run also publishes what it built as a
+# pre-release (see the publish job), so a green build leaves a downloadable file
+# behind instead of an artifact that expires. A real release is still made by
+# hand with scripts/release.py: it runs this workflow, collects what it
+# produced, writes the checksums and drafts the notes, and publishes a normal
+# release. There is no tag trigger, because a release is not made by pushing a
 # tag.
 on:
   workflow_dispatch:
@@ -95,3 +99,75 @@ jobs:
           name: tunnelconnect-windows-installer
           path: '*-windows-x64-setup.exe'
           if-no-files-found: error
+
+  publish:
+    # Every successful build leaves a downloadable pre-release behind, so a green
+    # run is something that can be handed to someone instead of an artifact that
+    # expires. It is a pre-release on purpose: GitHub's "latest release" endpoint
+    # skips pre-releases, so the app's own update check keeps pointing at the
+    # last real release rather than offering a build to every user.
+    #
+    # Not on main and not on a tag: those are the release path, where a real
+    # release is published by hand from the same artifacts, and a pre-release
+    # next to it would only be noise.
+    needs: [appimage, windows]
+    if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    permissions:
+      # The build jobs read the repository; only this one may write a release.
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: artefacts
+      - name: Collect the builds and write their checksums
+        run: |
+          set -eu
+          mkdir -p release
+          find artefacts -type f \( -name '*.AppImage' -o -name '*-windows-x64-setup.exe' \) \
+            -exec cp {} release/ \;
+          cd release
+          ls -l
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Write the notes
+        env:
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          short="$(printf '%s' "${SHORT_SHA}" | cut -c1-7)"
+          {
+            echo "Automated build ${GITHUB_RUN_NUMBER} of \`${GITHUB_REF_NAME}\` at \`${short}\`."
+            echo
+            echo "Commit: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}"
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            echo "**This is a build, not a release.** It is published as a pre-release so it is"
+            echo "never offered as the latest version: the app's update check skips pre-releases."
+            echo
+            echo "Assets:"
+            echo "- \`TunnelConnect-<version>-x86_64.AppImage\` - Linux, chmod +x and run it."
+            echo "- \`TunnelConnect-<version>-windows-x64-setup.exe\` - Windows installer."
+            echo "- \`SHA256SUMS\` - sha256sum format, the same file the update check verifies."
+            echo
+            echo "The Windows installer is not code-signed, so SmartScreen asks before it runs."
+          } > notes.md
+          cat notes.md
+      - name: Publish the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          set -eu
+          short="$(printf '%s' "${SHORT_SHA}" | cut -c1-7)"
+          # The run number alone is reused when a run is re-run; the attempt
+          # makes the tag unique so a retry can never collide with the first.
+          tag="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "${tag}" release/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "Build ${GITHUB_RUN_NUMBER} · ${short} · ${GITHUB_REF_NAME}" \
+            --notes-file notes.md \
+            --prerelease
+          gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json url,tagName,isPrerelease,assets \
+            --jq '{url, tag: .tagName, prerelease: .isPrerelease, assets: [.assets[].name]}'
