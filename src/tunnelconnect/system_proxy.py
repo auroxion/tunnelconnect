@@ -165,3 +165,104 @@ def verify_system_proxy(host: str, port: int) -> tuple[bool, str]:
     ok_port, actual_port = _run_output(["gsettings", "get", "org.gnome.system.proxy.socks", "port"])
     verified = ok_mode and ok_host and ok_port and "manual" in mode and host in actual_host and str(port) in actual_port
     return verified, f"mode={mode.strip()} host={actual_host.strip()} port={actual_port.strip()}"
+
+
+# -- the snapshot -------------------------------------------------------------
+#
+# Turning the proxy off is not the same as putting it back. Somebody may have
+# had a proxy of their own before this app ever ran, and forcing "mode none"
+# silently throws that away. These two functions read the values that are there
+# and write them back, so a crash, a reboot or an uninstall restores what the
+# machine had rather than a guess at what it should have.
+
+_WINDOWS_KEY = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+
+
+def _gsettings_value(schema: str, key: str) -> str:
+    ok, value = _run_output(["gsettings", "get", schema, key])
+    return value.strip().strip("'") if ok else ""
+
+
+def read_system_proxy() -> tuple[bool, dict[str, str]]:
+    """The desktop's proxy settings, in a form :func:`restore_system_proxy` takes."""
+    if sys.platform == "darwin":
+        if not shutil.which("networksetup"):
+            return False, {}
+        ok, service = _run_output(["bash", "-c", "networksetup -listallnetworkservices | sed -n 2p"])
+        service_name = service.strip() if ok else "Wi-Fi"
+        ok, value = _run_output(["networksetup", "-getsocksfirewallproxy", service_name])
+        if not ok:
+            return False, {}
+        fields = dict(
+            line.split(":", 1) for line in value.splitlines() if ":" in line
+        )
+        return True, {
+            "kind": "macos",
+            "service": service_name,
+            "enabled": fields.get("Enabled", "No").strip(),
+            "server": fields.get("Server", "").strip(),
+            "port": fields.get("Port", "0").strip(),
+        }
+    if sys.platform == "win32":
+        if not shutil.which("reg"):
+            return False, {}
+        snapshot = {"kind": "windows"}
+        ok, enabled = _run_output(["reg", "query", _WINDOWS_KEY, "/v", "ProxyEnable"])
+        snapshot["enabled"] = "0x1" if ok and "0x1" in enabled.lower() else "0x0"
+        ok, server = _run_output(["reg", "query", _WINDOWS_KEY, "/v", "ProxyServer"])
+        # An absent value is different from an empty one: restoring must not
+        # create a ProxyServer that was never there.
+        snapshot["server"] = server.split("REG_SZ", 1)[1].strip() if ok and "REG_SZ" in server else ""
+        snapshot["server_present"] = "1" if ok else "0"
+        return True, snapshot
+    if not shutil.which("gsettings"):
+        return False, {}
+    return True, {
+        "kind": "gsettings",
+        "mode": _gsettings_value("org.gnome.system.proxy", "mode"),
+        "host": _gsettings_value("org.gnome.system.proxy.socks", "host"),
+        "port": _gsettings_value("org.gnome.system.proxy.socks", "port"),
+    }
+
+
+def restore_system_proxy(snapshot: dict[str, str]) -> tuple[bool, str]:
+    """Put the settings :func:`read_system_proxy` returned back on the machine."""
+    kind = str(snapshot.get("kind") or "")
+    if kind == "macos":
+        if not shutil.which("networksetup"):
+            return False, "networksetup not found"
+        service = snapshot.get("service") or "Wi-Fi"
+        state = "on" if snapshot.get("enabled", "No").lower().startswith("y") else "off"
+        ok, message = _run(["networksetup", "-setsocksfirewallproxystate", service, state])
+        return ok, message if not ok else f"macOS SOCKS proxy restored ({state})"
+    if kind == "windows":
+        if not shutil.which("reg"):
+            return False, "reg.exe not found"
+        enabled = "1" if snapshot.get("enabled") == "0x1" else "0"
+        ok, message = _run(["reg", "add", _WINDOWS_KEY, "/v", "ProxyEnable",
+                            "/t", "REG_DWORD", "/d", enabled, "/f"])
+        if not ok:
+            return False, message
+        if snapshot.get("server_present") == "1":
+            ok, message = _run(["reg", "add", _WINDOWS_KEY, "/v", "ProxyServer",
+                                "/d", snapshot.get("server", ""), "/f"])
+            if not ok:
+                return False, message
+        else:
+            _run(["reg", "delete", _WINDOWS_KEY, "/v", "ProxyServer", "/f"])
+        return True, "Windows proxy restored to the values that were there before"
+    if kind == "gsettings":
+        if not shutil.which("gsettings"):
+            return False, "gsettings not found (not a GNOME/GSettings desktop?)"
+        commands = [
+            ["gsettings", "set", "org.gnome.system.proxy", "mode", snapshot.get("mode") or "none"],
+            ["gsettings", "set", "org.gnome.system.proxy.socks", "host", snapshot.get("host") or ""],
+            ["gsettings", "set", "org.gnome.system.proxy.socks", "port",
+             snapshot.get("port") or "0"],
+        ]
+        for command in commands:
+            ok, message = _run(command)
+            if not ok:
+                return False, message
+        return True, f"GNOME proxy restored to mode={snapshot.get('mode') or 'none'}"
+    return False, "no saved proxy values to restore"
