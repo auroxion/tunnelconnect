@@ -195,7 +195,7 @@ tunnelconnect formats                      # list what this build can read
 tunnelconnect batch ./configs -r           # decode every config in a directory
 ```
 
-`TunnelConnect.exe` on Windows and the AppImage on Linux work the same way: `TunnelConnect.exe decode profile.hc`, `./TunnelConnect-1.1.0-x86_64.AppImage formats`. A bare `tunnelconnect`, a config path, or any app option still opens the window, so double-clicking a file and `tunnelconnect profile.tls` behave exactly as before. On Windows the release executable is built without a console of its own: started from cmd or PowerShell it attaches to that window to print, and the shell does not wait for it, so use `start /wait` when a script needs the exit code.
+`TunnelConnect.exe` on Windows and the AppImage on Linux work the same way: `TunnelConnect.exe decode profile.hc`, `./TunnelConnect-1.1.1-x86_64.AppImage formats`. A bare `tunnelconnect`, a config path, or any app option still opens the window, so double-clicking a file and `tunnelconnect profile.tls` behave exactly as before. On Windows the release executable is built without a console of its own: started from cmd or PowerShell it attaches to that window to print, and the shell does not wait for it, so use `start /wait` when a script needs the exit code.
 
 TunnelConnect recognizes these codec formats:
 
