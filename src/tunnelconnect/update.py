@@ -56,8 +56,8 @@ _ALLOWED_DOWNLOAD_HOSTS = ("github.com", "api.github.com", "objects.githubuserco
 #: The release asset that carries the checksums, when a release publishes one.
 CHECKSUMS_ASSET = "SHA256SUMS"
 
-#: Settings keys. The first is the off switch, the second remembers a "not now".
-SETTING_ENABLED = "check_for_updates"
+#: The setting that remembers a "not now". There is no off switch any more:
+#: the check runs on every launch and the menu asks for one on demand.
 SETTING_DECLINED = "update_declined"
 
 _Opener = Callable[..., Any]
@@ -209,6 +209,45 @@ def check(
     if release is None or not is_newer(release.version, current_version):
         return None
     return release
+
+
+@dataclass(frozen=True)
+class CheckOutcome:
+    """What a check found, and why it found nothing when that was the answer.
+
+    :func:`check` throws the reason away, because a background check that fails
+    should be silent. A check somebody asked for has to say which of the two
+    happened: no newer version, or no answer from the server at all.
+    """
+
+    release: Release | None = None
+    #: "" when the server answered, otherwise what went wrong, in one line.
+    reason: str = ""
+
+
+def _reason_for(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+
+
+def check_outcome(
+    current_version: str = __version__,
+    *,
+    platform: str | None = None,
+    timeout: float = CHECK_TIMEOUT_SECONDS,
+    opener: _Opener | None = None,
+) -> CheckOutcome:
+    """Like :func:`check`, but says whether the answer was "none" or "no reply"."""
+    try:
+        payload = _fetch_json(LATEST_URL, timeout, opener)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        return CheckOutcome(None, _reason_for(exc))
+    except Exception as exc:  # a check may never take the window down
+        return CheckOutcome(None, _reason_for(exc))
+    release = parse_release(payload, platform or sys.platform)
+    if release is None or not is_newer(release.version, current_version):
+        return CheckOutcome()
+    return CheckOutcome(release)
 
 
 def declined_today(declined: Any, release: Release, today: date | None = None) -> bool:
