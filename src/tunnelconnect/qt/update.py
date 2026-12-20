@@ -321,8 +321,14 @@ class UpdatePrompt(QObject):
 
     def _ask(self, release: update.Release) -> None:
         self._asked = True
-        dialog = UpdateDialog(release, self.window)
-        answer = dialog.exec()
+        try:
+            dialog = UpdateDialog(release, self.window)
+            answer = dialog.exec()
+        finally:
+            # Answered, one way or the other. Left set, the second check in a
+            # session - the menu's - closed its progress dialog and then did
+            # nothing at all, because this guard was still up from the first.
+            self._asked = False
         if answer != QDialog.DialogCode.Accepted:
             self.controller.set_setting(update.SETTING_DECLINED, update.remember_declined(release))
             self.controller.log_line(f"update to {release.version} declined for today")
