@@ -274,7 +274,18 @@ jobs:
               ;;
           esac
           if [ "${{ steps.decide.outputs.kind }}" = "release" ]; then
-            [ "${latest}" = "${tag}" ] || { echo "::error::published ${tag} but latest is ${latest}"; exit 1; }
+            if [ "${latest}" != "${tag}" ]; then
+              echo "::error::published ${tag} as a release but releases/latest is ${latest}"
+              exit 1
+            fi
+            echo "releases/latest is now ${tag}, which is what users are offered"
           else
-            [ "${latest}" = "${tag}" ] && { echo "::error::${tag} is a pre-release but became latest"; exit 1; }
+            # Written as an if, not `[ ... ] && ...`: under `set -e` the test
+            # being false would end the step, which is the opposite of what a
+            # passing check means.
+            if [ "${latest}" = "${tag}" ]; then
+              echo "::error::${tag} is a pre-release but became the latest release"
+              exit 1
+            fi
+            echo "no build is the latest release; users are still offered ${latest}"
           fi
