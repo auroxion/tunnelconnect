@@ -3,10 +3,16 @@
 Supported formats: HTTP Custom (.hc), HTTP Injector / EHI (.ehi),
 NPV Tunnel (.npvt, plus .npvs export containers, open or passphrase-protected,
 and app-key ones only where this build carries the matching key tables),
-SSC (.ssc), Dark Tunnel (.dark / darktunnel:// links), TLS Tunnel (.tls),
-HA Tunnel Plus (.hat / .ha), SlipNet (.slip / slipnet:// links) and Soar
-(soar:// links). The legacy .npv4 one-liners are recognised as NPV Tunnel and
-refused as not opened.
+Dark Tunnel (.dark / darktunnel:// links), TLS Tunnel (.tls), HA Tunnel Plus
+(.hat / .ha), SlipNet (.slip / slipnet:// links) and Soar (soar:// links). The
+legacy .npv4 one-liners are recognised as NPV Tunnel and refused as not opened.
+
+Two are carried but not proven. SSC (.ssc) decodes only files this library
+builds itself, so it is not listed above as supported. HTTP Injector .ehi is
+implemented for plain and password-protected exports, but no real export has
+opened yet: the ones found are from version 4.5.8, whose outer layer this build
+does not carry. HA Tunnel Plus files in the app's newer v5 profile shape decrypt
+and are then refused, because the v5 payload encoding is not known.
 
 Typical usage::
 

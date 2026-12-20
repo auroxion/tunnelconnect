@@ -9,11 +9,10 @@ no network access is involved.
 | Format | Inputs |
 | --- | --- |
 | HTTP Custom | `.hc` and compatible binary profiles |
-| HTTP Injector / EHI | `.ehi`, plain and locked |
+| HTTP Injector / EHI | `.ehi`, plain and locked — implemented; no real export has opened yet, and 4.5.8 files fail on the outer layer |
 | NPV Tunnel | `.npvt` and `.npvs` export containers, open or passphrase-protected; app-key locked ones only where this build carries the matching key tables |
 | HA Tunnel Plus | `.hat`, `.ha` |
 | SlipNet | `.slip`, `slipnet://` links |
-| SSC | binary and hexadecimal `.ssc` profiles |
 | Dark Tunnel | `.dark`, `.darkcloud`, `darktunnel://` links |
 | TLS Tunnel | `.tls` |
 | Soar | `soar://` links |
@@ -24,6 +23,11 @@ extension claims. The legacy `.npv4` one-liners are the one exception: they are
 recognised as NPV Tunnel and refused as not opened, rather than read. Nothing is
 guessed at, and a decoder is never widened to cover a file it does not actually
 understand.
+
+Two more are carried but not proven. SSC (`.ssc`) is not in the list above: it
+decodes only files this library builds itself, so it is not claimed as supported.
+HA Tunnel Plus files in the app's newer v5 profile shape decrypt and are then
+refused, because the v5 payload encoding is not known; only the Xray shape reads.
 
 ## Python
 
