@@ -129,7 +129,9 @@ def session_directory() -> Path:
         # made would inherit whatever the parent allows, which is the hole the
         # audit found. Per-user parent, so two users on one machine never fight
         # over the same ACL.
-        base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "TunnelConnect" / _windows_user_key()
+        from tunnelconnect import winsession  # noqa: PLC0415
+
+        base = winsession.app_directory() / _windows_user_key()
         return base / f"TunnelConnect-session-{os.getpid()}-{secrets.token_hex(16)}"
     else:
         base = Path(tempfile.gettempdir())
@@ -468,7 +470,10 @@ class PrivilegedSession:
     # -- plumbing ------------------------------------------------------------
 
     def _write_job(self, job: dict) -> None:
-        self.directory.mkdir(parents=True, exist_ok=True)
+        if sys.platform != "win32":
+            # On Windows the helper makes the session directory with its own
+            # DACL; making it here would put inherited permissions back on it.
+            self.directory.mkdir(parents=True, exist_ok=True)
         target = self.directory / _JOB
         temporary = self.directory / (job.get("action", "job") + ".tmp")
         temporary.write_text(json.dumps(job), encoding="utf-8")
