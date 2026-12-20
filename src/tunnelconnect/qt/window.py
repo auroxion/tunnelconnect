@@ -50,11 +50,13 @@ from tunnelconnect.qt.widgets import (
     RowButton,
     StatusBlock,
     TrafficReadout,
+    tray_tooltip,
 )
 
 #: The credit line and where it links. No personal name is stored here: the
 #: handle is what he publishes under.
-ABOUT_CREDIT = "Made by: AUROXION"
+ABOUT_CREDIT_NAME = "AUROXION"
+ABOUT_CREDIT = f"Made by: {ABOUT_CREDIT_NAME}"
 ABOUT_CREDIT_URL = "https://github.com/auroxion"
 
 
@@ -117,6 +119,12 @@ class AboutPage(QWidget):
         self.legal_row = RowButton(i18n.tr("Legal"), self)
         self.legal_row.move(20, 358 - theme.HEADER_H)
 
+    def relabel(self) -> None:
+        """Say the rows in the language the window is using now."""
+        self.details_row.set_title(i18n.tr("Details"))
+        self.legal_row.set_title(i18n.tr("Legal"))
+        self.update()
+
     #: The credit line's box in page coordinates, so a click can be matched to it.
     CREDIT_RECT = QRectF(20, 216 - theme.HEADER_H, 300, 16)
 
@@ -141,7 +149,9 @@ class AboutPage(QWidget):
         paint.draw_text(painter, "TunnelConnect", QRectF(20, 184 - theme.HEADER_H, 300, 26),
                         theme.font(21, 700), theme.color(theme.TEXT))
         # A link, so it is drawn in the accent colour and is clickable below.
-        paint.draw_text(painter, ABOUT_CREDIT, QRectF(20, 216 - theme.HEADER_H, 300, 16),
+        # The handle stays as it is published; the words around it do not.
+        credit = i18n.tr("Made by: {name}").format(name=ABOUT_CREDIT_NAME)
+        paint.draw_text(painter, credit, QRectF(20, 216 - theme.HEADER_H, 300, 16),
                         theme.font(11.5, 400), theme.color(theme.ACCENT))
 
         painter.setPen(Qt.PenStyle.NoPen)
@@ -393,7 +403,7 @@ class MainWindow(QWidget):
             self._render(
                 "connecting",
                 f"{i18n.tr('Still reconnecting')} · {attempt}",
-                "internet stays blocked until it connects or you disconnect · " + reason,
+                i18n.tr("internet stays blocked until it connects or you disconnect") + " · " + reason,
                 theme.FAIL_DETAIL,
             )
             return
@@ -406,7 +416,10 @@ class MainWindow(QWidget):
             self.show()
             self.raise_()
             self.activateWindow()
-        self._render("failed", f"{i18n.tr('Failed')} · {short}", reason, theme.FAIL_DETAIL)
+        # The short label is one of a fixed set the session layer produces, so it
+        # is translated for display here rather than inside the failure logic,
+        # which also matches on it.
+        self._render("failed", f"{i18n.tr('Failed')} · {i18n.tr(short)}", reason, theme.FAIL_DETAIL)
 
     def _on_log(self, line: str) -> None:
         if self._log_window is not None:
@@ -449,17 +462,17 @@ class MainWindow(QWidget):
         menu.addSeparator()
 
         if self.controller.is_active():
-            disconnect_action = QAction("Disconnect", menu)
+            disconnect_action = QAction(i18n.tr("Disconnect"), menu)
             disconnect_action.triggered.connect(self.controller.disconnect)
             menu.addAction(disconnect_action)
         else:
-            connect_action = QAction("Connect", menu)
+            connect_action = QAction(i18n.tr("Connect"), menu)
             connect_action.triggered.connect(self.controller.connect)
             menu.addAction(connect_action)
         copy_action = QAction(i18n.tr("Copy logs"), menu)
         copy_action.triggered.connect(self._copy_logs)
         menu.addAction(copy_action)
-        minimize_action = QAction("Minimize", menu)
+        minimize_action = QAction(i18n.tr("Minimize"), menu)
         minimize_action.triggered.connect(self.showMinimized)
         menu.addAction(minimize_action)
         menu.addSeparator()
@@ -507,6 +520,18 @@ class MainWindow(QWidget):
         if self._profiles_window is not None:
             self._profiles_window.close()
             self._profiles_window = None
+        # The log window was built in the old language too, and it is cheap to
+        # reopen: closing it here means the next open speaks the new one.
+        if self._log_window is not None:
+            self._log_window.close()
+            self._log_window = None
+        # Tooltips are set when a widget is built, so they do not follow a
+        # language change on their own.
+        self.disc.setToolTip(i18n.tr("Connect / disconnect"))
+        self.about_page.relabel()
+        tray = getattr(self, "_tray", None)
+        if tray is not None:
+            tray.setToolTip(tray_tooltip(self._state))
         self._relabel()
         self.update()
 
@@ -519,7 +544,7 @@ class MainWindow(QWidget):
             self._on_ready(self._facts)
             return
         if self._state == "failed":
-            self._render("failed", f"{i18n.tr('Failed')} · {self._last_short}",
+            self._render("failed", f"{i18n.tr('Failed')} · {i18n.tr(self._last_short)}",
                          self._last_detail, theme.FAIL_DETAIL)
             return
         self._render("connecting", i18n.tr("Connecting"), self._last_detail)
@@ -581,7 +606,9 @@ class MainWindow(QWidget):
         QGuiApplication.clipboard().setText("\n".join(self.controller.log_history))
 
     def _import_config(self) -> None:
-        paths, _filter = QFileDialog.getOpenFileNames(self, i18n.tr("Import config"), "", opening.FILE_DIALOG_FILTER)
+        paths, _filter = QFileDialog.getOpenFileNames(
+            self, i18n.tr("Import config"), "", opening.file_dialog_filter()
+        )
         if paths:
             self.controller.load_files(paths)
 
@@ -608,12 +635,14 @@ class MainWindow(QWidget):
         if accepted:
             self.controller.load_files(accepted)
         if problems:
-            self._message("Cannot open that file" if len(problems) == 1 else "Cannot open those files",
-                          "\n\n".join(problems))
+            self._message(
+                i18n.tr("Cannot open that file" if len(problems) == 1 else "Cannot open those files"),
+                "\n\n".join(problems),
+            )
 
     def _on_load_failed(self, reason: str) -> None:
         """Nothing usable came out of the file that was opened: say so, don't just log."""
-        self._message("Cannot open that file", reason)
+        self._message(i18n.tr("Cannot open that file"), reason)
 
     def _paste_config(self) -> None:
         text = QGuiApplication.clipboard().text()
@@ -630,10 +659,13 @@ class MainWindow(QWidget):
             return
         answer = QMessageBox.question(
             self,
-            "Delete config",
-            f'Delete "{profile.name}" ({kind_label(profile)} · {endpoint_label(profile)})?\n\n'
-            "It is removed from TunnelConnect. The file it was imported from stays where it is, "
-            "so you can import it again.",
+            i18n.tr("Delete config"),
+            i18n.tr('Delete "{name}" ({kind} · {endpoint})?').format(
+                name=profile.name, kind=kind_label(profile), endpoint=endpoint_label(profile)
+            )
+            + "\n\n"
+            + i18n.tr("It is removed from TunnelConnect. The file it was imported from stays where "
+                      "it is, so you can import it again."),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -644,7 +676,7 @@ class MainWindow(QWidget):
     # -- pages ----------------------------------------------------------------
 
     def _show_about(self) -> None:
-        self.header.set_title("About")
+        self.header.set_title(i18n.tr("About"))
         self.header.set_back(True)
         self.stack.setCurrentIndex(1)
 
@@ -673,14 +705,19 @@ class MainWindow(QWidget):
 
     def _show_details(self) -> None:
         profile = self.controller.current()
+        def row(label: str, value: str) -> str:
+            # A monospace block: the column is padded, so a longer word in another
+            # language still lines up under the one above it.
+            return f"{i18n.tr(label).ljust(10)}{value}"
+
         lines = [
-            f"version   {app_version}",
-            f"platform  {sys.platform}",
-            f"profile   {profile.name if profile else '-'}",
-            f"kind      {kind_label(profile) if profile else '-'}",
-            f"endpoint  {profile.connect_host + ':' + str(profile.connect_port) if profile else '-'}",
+            row("version", app_version),
+            row("platform", sys.platform),
+            row("profile", profile.name if profile else "-"),
+            row("kind", kind_label(profile) if profile else "-"),
+            row("endpoint", profile.connect_host + ":" + str(profile.connect_port) if profile else "-"),
             "",
-            "full device needs:",
+            i18n.tr("full device needs:"),
             describe_prerequisites(),
         ]
         self._message(i18n.tr("Details"), "\n".join(lines))
@@ -700,6 +737,9 @@ class MainWindow(QWidget):
         layout.setContentsMargins(16, 16, 16, 16)
         label = QLabel(body, dialog)
         label.setWordWrap(True)
+        label.setAlignment(
+            Qt.AlignmentFlag.AlignRight if i18n.is_rtl() else Qt.AlignmentFlag.AlignLeft
+        )
         label.setFont(theme.font(11.5, 400, mono=True))
         label.setStyleSheet(f"color: {theme.DIM};")
         layout.addWidget(label)

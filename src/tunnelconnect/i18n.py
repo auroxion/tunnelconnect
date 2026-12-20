@@ -50,7 +50,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "Copy logs": "نسخ السجلات",
         "About": "حول",
         "Details": "التفاصيل",
-        "Legal": "قانوني",
+        "Legal": "المعلومات القانونية",
         "Check for updates": "التحقق من التحديثات",
         "Language": "اللغة",
         "Copy": "نسخ",
@@ -103,6 +103,57 @@ CATALOG: dict[str, dict[str, str]] = {
         "alive": "يعمل",
         "untested": "لم يُختبر",
         "Disconnect first: the tunnel is running on a config.": "اقطع الاتصال أولًا: النفق يعمل على أحد الإعدادات.",
+        # the disc, the tray and the menu items that were still English
+        "Connect / disconnect": "اتصال / قطع الاتصال",
+        "Open app": "فتح التطبيق",
+        # the update prompt
+        "TunnelConnect {version} is available": "TunnelConnect {version} متوفر الآن",
+        "You have {version}": "لديك {version}",
+        "No release notes were published for this version.": "لم تُنشر ملاحظات إصدار لهذه النسخة.",
+        "Downloads {asset} and opens it. Nothing is installed for you.":
+            "ينزّل {asset} ويفتحه. لا شيء يُثبَّت نيابةً عنك.",
+        "Downloaded": "تم التنزيل",
+        "TunnelConnect {version} is saved to\n{path}\n\nThe installer is open.":
+            "حُفظ TunnelConnect {version} في\n{path}\n\nالمثبّت مفتوح.",
+        "TunnelConnect {version} is saved to\n{path}\n\nNothing was installed.":
+            "حُفظ TunnelConnect {version} في\n{path}\n\nلم يُثبَّت شيء.",
+        "Update not downloaded": "لم يُنزَّل التحديث",
+        # deleting a config
+        "Delete config": "حذف الإعداد",
+        'Delete "{name}" ({kind} · {endpoint})?': 'حذف "{name}" ({kind} · {endpoint})؟',
+        "It is removed from TunnelConnect. The file it was imported from stays where it is, so you can import it again.":
+            "سيُحذف من TunnelConnect. الملف الذي استُورد منه يبقى في مكانه، فيمكنك استيراده مرة أخرى.",
+        # the details sheet
+        "version": "الإصدار",
+        "platform": "النظام",
+        "profile": "الإعداد",
+        "kind": "النوع",
+        "endpoint": "العنوان",
+        "full device needs:": "الجهاز الكامل يحتاج:",
+        # the licences screen
+        "Licences": "التراخيص",
+        "TunnelConnect is licensed under Apache-2.0. The cores it carries keep their own licences, and each text is below.":
+            "TunnelConnect مرخّص بموجب Apache-2.0. النوى التي يحملها تحتفظ بتراخيصها الخاصة، وكل نص منها أدناه.",
+        "This build carries no licence files.": "هذه النسخة لا تحمل ملفات تراخيص.",
+        # reconnecting, and the file dialog
+        "internet stays blocked until it connects or you disconnect":
+            "يبقى الإنترنت محجوبًا حتى يتصل أو تقطع الاتصال",
+        "needs a core": "يحتاج نواة",
+        "bad config": "إعداد غير صالح",
+        "password rejected": "رُفضت كلمة المرور",
+        "kill switch": "مفتاح الإيقاف",
+        "needs wintun": "يحتاج Wintun",
+        "no TUN device": "لا يوجد جهاز TUN",
+        "tunnel not passing traffic": "النفق لا يمرر البيانات",
+        "DNS did not answer": "لم يستجب DNS",
+        "timed out": "انتهت المهلة",
+        "connection refused": "رُفض الاتصال",
+        "cannot resolve": "تعذّر تحليل الاسم",
+        "no endpoint": "لا يوجد عنوان",
+        "connect error": "خطأ في الاتصال",
+        "Made by: {name}": "صنعه: {name}",
+        "Tunnel configs": "إعدادات Tunnel",
+        "All files": "كل الملفات",
     },
     "fr": {
         "Menu": "Menu",
@@ -166,6 +217,58 @@ CATALOG: dict[str, dict[str, str]] = {
         "untested": "non testé",
         "Disconnect first: the tunnel is running on a config.":
             "Déconnectez d'abord : le tunnel tourne sur un profil.",
+        # the disc, the tray and the menu items that were still English
+        "Connect / disconnect": "Connecter / déconnecter",
+        "Open app": "Ouvrir l'application",
+        # the update prompt
+        "TunnelConnect {version} is available": "TunnelConnect {version} est disponible",
+        "You have {version}": "Vous avez {version}",
+        "No release notes were published for this version.":
+            "Aucune note de version n'a été publiée pour cette version.",
+        "Downloads {asset} and opens it. Nothing is installed for you.":
+            "Télécharge {asset} et l'ouvre. Rien n'est installé à votre place.",
+        "Downloaded": "Téléchargé",
+        "TunnelConnect {version} is saved to\n{path}\n\nThe installer is open.":
+            "TunnelConnect {version} est enregistré dans\n{path}\n\nL'installateur est ouvert.",
+        "TunnelConnect {version} is saved to\n{path}\n\nNothing was installed.":
+            "TunnelConnect {version} est enregistré dans\n{path}\n\nRien n'a été installé.",
+        "Update not downloaded": "Mise à jour non téléchargée",
+        # deleting a config
+        "Delete config": "Supprimer la config",
+        'Delete "{name}" ({kind} · {endpoint})?': 'Supprimer « {name} » ({kind} · {endpoint}) ?',
+        "It is removed from TunnelConnect. The file it was imported from stays where it is, so you can import it again.":
+            "Il est retiré de TunnelConnect. Le fichier d'origine reste où il est, vous pouvez donc l'importer à nouveau.",
+        # the details sheet
+        "version": "version",
+        "platform": "système",
+        "profile": "profil",
+        "kind": "type",
+        "endpoint": "adresse",
+        "full device needs:": "le mode complet demande :",
+        # the licences screen
+        "Licences": "Licences",
+        "TunnelConnect is licensed under Apache-2.0. The cores it carries keep their own licences, and each text is below.":
+            "TunnelConnect est sous licence Apache-2.0. Les cœurs qu'il embarque gardent leurs propres licences, et chaque texte est ci-dessous.",
+        "This build carries no licence files.": "Cette version ne contient aucun fichier de licence.",
+        # reconnecting, and the file dialog
+        "internet stays blocked until it connects or you disconnect":
+            "internet reste bloqué jusqu'à la connexion ou votre déconnexion",
+        "needs a core": "cœur manquant",
+        "bad config": "config invalide",
+        "password rejected": "mot de passe refusé",
+        "kill switch": "kill switch",
+        "needs wintun": "Wintun manquant",
+        "no TUN device": "pas de périphérique TUN",
+        "tunnel not passing traffic": "le tunnel ne fait pas passer le trafic",
+        "DNS did not answer": "le DNS n'a pas répondu",
+        "timed out": "délai dépassé",
+        "connection refused": "connexion refusée",
+        "cannot resolve": "nom introuvable",
+        "no endpoint": "pas d'adresse",
+        "connect error": "erreur de connexion",
+        "Made by: {name}": "Réalisé par : {name}",
+        "Tunnel configs": "Configs Tunnel",
+        "All files": "Tous les fichiers",
     },
     "es": {
         "Menu": "Menú",
@@ -229,6 +332,58 @@ CATALOG: dict[str, dict[str, str]] = {
         "untested": "sin probar",
         "Disconnect first: the tunnel is running on a config.":
             "Desconecta primero: el túnel está usando un perfil.",
+        # the disc, the tray and the menu items that were still English
+        "Connect / disconnect": "Conectar / desconectar",
+        "Open app": "Abrir la aplicación",
+        # the update prompt
+        "TunnelConnect {version} is available": "TunnelConnect {version} ya está disponible",
+        "You have {version}": "Tienes {version}",
+        "No release notes were published for this version.":
+            "No se publicaron notas para esta versión.",
+        "Downloads {asset} and opens it. Nothing is installed for you.":
+            "Descarga {asset} y lo abre. No se instala nada por ti.",
+        "Downloaded": "Descargado",
+        "TunnelConnect {version} is saved to\n{path}\n\nThe installer is open.":
+            "TunnelConnect {version} se guardó en\n{path}\n\nEl instalador está abierto.",
+        "TunnelConnect {version} is saved to\n{path}\n\nNothing was installed.":
+            "TunnelConnect {version} se guardó en\n{path}\n\nNo se instaló nada.",
+        "Update not downloaded": "Actualización no descargada",
+        # deleting a config
+        "Delete config": "Eliminar la configuración",
+        'Delete "{name}" ({kind} · {endpoint})?': '¿Eliminar "{name}" ({kind} · {endpoint})?',
+        "It is removed from TunnelConnect. The file it was imported from stays where it is, so you can import it again.":
+            "Se quita de TunnelConnect. El archivo del que se importó se queda donde está, así que puedes volver a importarlo.",
+        # the details sheet
+        "version": "versión",
+        "platform": "sistema",
+        "profile": "perfil",
+        "kind": "tipo",
+        "endpoint": "dirección",
+        "full device needs:": "el modo completo necesita:",
+        # the licences screen
+        "Licences": "Licencias",
+        "TunnelConnect is licensed under Apache-2.0. The cores it carries keep their own licences, and each text is below.":
+            "TunnelConnect tiene licencia Apache-2.0. Los núcleos que incluye conservan sus propias licencias, y cada texto está abajo.",
+        "This build carries no licence files.": "Esta versión no incluye archivos de licencia.",
+        # reconnecting, and the file dialog
+        "internet stays blocked until it connects or you disconnect":
+            "internet sigue bloqueado hasta que conecte o desconectes",
+        "needs a core": "falta el núcleo",
+        "bad config": "configuración no válida",
+        "password rejected": "contraseña rechazada",
+        "kill switch": "kill switch",
+        "needs wintun": "falta Wintun",
+        "no TUN device": "no hay dispositivo TUN",
+        "tunnel not passing traffic": "el túnel no pasa tráfico",
+        "DNS did not answer": "el DNS no respondió",
+        "timed out": "se agotó el tiempo",
+        "connection refused": "conexión rechazada",
+        "cannot resolve": "no se pudo resolver",
+        "no endpoint": "sin dirección",
+        "connect error": "error de conexión",
+        "Made by: {name}": "Hecho por: {name}",
+        "Tunnel configs": "Configs de Tunnel",
+        "All files": "Todos los archivos",
     },
 }
 

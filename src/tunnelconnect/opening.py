@@ -35,6 +35,21 @@ FILE_DIALOG_FILTER = (
 )
 
 
+def file_dialog_filter() -> str:
+    """The Open dialog's filter, in the language the window is using.
+
+    Built when the dialog opens, not at import: the module is imported before
+    anybody has chosen a language.
+    """
+    from tunnelconnect import i18n
+
+    patterns = " ".join(f"*{suffix}" for suffix in CONFIG_SUFFIXES)
+    return (
+        f"{i18n.tr('Tunnel configs')} ({patterns} *.json *.txt)"
+        f";;{i18n.tr('All files')} (*)"
+    )
+
+
 def config_paths(arguments: Sequence[str]) -> list[str]:
     """The arguments that name a file, made absolute, in the order given.
 

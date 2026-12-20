@@ -181,6 +181,21 @@ class GlyphButton(FocusRingMixin, QWidget):
         super().keyPressEvent(event)
 
 
+#: What the tray's tooltip calls each state. The tray speaks the same words as
+#: the window, so a person does not have to learn a second set.
+TRAY_WORDS = {
+    "idle": "Ready",
+    "connecting": "Connecting",
+    "connected": "Connected",
+    "failed": "Failed",
+}
+
+
+def tray_tooltip(state: str) -> str:
+    """The tray's tooltip, in the window's language."""
+    return f"TunnelConnect — {i18n.tr(TRAY_WORDS.get(state, 'Ready'))}"
+
+
 class HeaderBar(QWidget):
     """52 px header: menu/back, title, logs, close. Drags the window."""
 
@@ -561,7 +576,7 @@ class DiscButton(FocusRingMixin, QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
-        self.setToolTip("Connect / disconnect")
+        self.setToolTip(i18n.tr("Connect / disconnect"))
         self._state = "ready"
         self._hover = False
         self._pressed = False
@@ -852,6 +867,11 @@ class RowButton(FocusRingMixin, QWidget):
         self._hover = False
         self._pressed = False
 
+    def set_title(self, title: str) -> None:
+        """Say the row's name again, for a language that changed under it."""
+        self._title = title
+        self.update()
+
     def enterEvent(self, event) -> None:  # noqa: N802 - Qt API
         self._hover = True
         self.update()
@@ -874,7 +894,12 @@ class RowButton(FocusRingMixin, QWidget):
             painter.drawRoundedRect(QRectF(1.5, 1.5, self.width() - 3, self.height() - 3), 9, 9)
         paint.draw_text(painter, self._title, QRectF(16, 16, 240, 18), theme.font(12.5, 600),
                         theme.color(theme.TEXT), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        paint.draw_icon(painter, "chevron_right", 271, 19, 11, theme.color(theme.FAINT), 1.5)
+        # The chevron points the way the language reads: out of the row, towards
+        # the page it opens.
+        if i18n.is_rtl():
+            paint.draw_icon(painter, "chevron_left", 16, 19, 11, theme.color(theme.FAINT), 1.5)
+        else:
+            paint.draw_icon(painter, "chevron_right", 271, 19, 11, theme.color(theme.FAINT), 1.5)
         painter.end()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt API

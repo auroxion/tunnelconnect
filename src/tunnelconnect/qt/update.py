@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from tunnelconnect import __version__, update
+from tunnelconnect import __version__, i18n, update
 from tunnelconnect.qt import theme
 
 #: How long after the window appears before the check starts. Long enough that
@@ -39,7 +39,7 @@ class UpdateDialog(QDialog):
 
     def __init__(self, release: update.Release, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Update available")
+        self.setWindowTitle(i18n.tr("Update available"))
         self.setFixedSize(340, 300)
         self.setStyleSheet(f"QDialog {{ background: {theme.BODY}; }}")
 
@@ -47,20 +47,25 @@ class UpdateDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(10)
 
-        headline = QLabel(f"TunnelConnect {release.version} is available", self)
+        headline = QLabel(
+            i18n.tr("TunnelConnect {version} is available").format(version=release.version), self
+        )
         headline.setFont(theme.font(13, 600))
         headline.setStyleSheet(f"color: {theme.TEXT};")
         headline.setWordWrap(True)
         layout.addWidget(headline)
 
-        current = QLabel(f"You have {__version__}", self)
+        current = QLabel(i18n.tr("You have {version}").format(version=__version__), self)
         current.setFont(theme.font(10.5, 400))
         current.setStyleSheet(f"color: {theme.SUB};")
         layout.addWidget(current)
 
         notes = QPlainTextEdit(self)
         notes.setReadOnly(True)
-        notes.setPlainText(release.notes.strip() or "No release notes were published for this version.")
+        notes.setPlainText(
+            release.notes.strip()
+            or i18n.tr("No release notes were published for this version.")
+        )
         notes.setFont(theme.font(10.5, 400, mono=True))
         notes.setStyleSheet(
             f"QPlainTextEdit {{ background: {theme.BTN}; color: {theme.DIM};"
@@ -68,8 +73,11 @@ class UpdateDialog(QDialog):
         )
         layout.addWidget(notes, 1)
 
-        where = QLabel(f"Downloads {release.asset_name} and opens it. Nothing is installed for you.",
-                       self)
+        where = QLabel(
+            i18n.tr("Downloads {asset} and opens it. Nothing is installed for you.").format(
+                asset=release.asset_name),
+            self,
+        )
         where.setFont(theme.font(10, 400))
         where.setStyleSheet(f"color: {theme.SUB};")
         where.setWordWrap(True)
@@ -77,14 +85,14 @@ class UpdateDialog(QDialog):
 
         buttons = QVBoxLayout()
         buttons.setSpacing(6)
-        self.download_button = QPushButton("Download", self)
+        self.download_button = QPushButton(i18n.tr("Download"), self)
         self.download_button.setDefault(True)
         self.download_button.clicked.connect(self.accept)
         self.download_button.setStyleSheet(
             f"QPushButton {{ background: {theme.ACCENT}; color: #0B0D10; border: none;"
             f" border-radius: 8px; padding: 7px 16px; font-weight: 600; }}"
         )
-        later = QPushButton("Not now", self)
+        later = QPushButton(i18n.tr("Later"), self)
         later.clicked.connect(self.reject)
         later.setStyleSheet(
             f"QPushButton {{ background: {theme.BTN}; color: {theme.TEXT};"
@@ -94,6 +102,12 @@ class UpdateDialog(QDialog):
         buttons.addWidget(self.download_button)
         buttons.addWidget(later)
         layout.addLayout(buttons)
+
+        # A right-to-left language reads from the right edge, so the three lines
+        # of text are aligned there rather than left where the box begins.
+        edge = Qt.AlignmentFlag.AlignRight if i18n.is_rtl() else Qt.AlignmentFlag.AlignLeft
+        for label in (headline, current, where):
+            label.setAlignment(edge)
 
 
 class UpdatePrompt(QObject):
@@ -185,8 +199,11 @@ class UpdatePrompt(QObject):
         if sys.platform == "win32":
             try:
                 os.startfile(str(path))  # the installer the person just said yes to
-                self.window._message("Downloaded", f"TunnelConnect {release.version} is saved to\n{path}\n\n"
-                                                   "The installer is open.")
+                self.window._message(
+                    i18n.tr("Downloaded"),
+                    i18n.tr("TunnelConnect {version} is saved to\n{path}\n\nThe installer is open.").format(
+                        version=release.version, path=path),
+                )
                 return
             except OSError:
                 pass
@@ -195,10 +212,15 @@ class UpdatePrompt(QObject):
                 path.chmod(0o755)
             except OSError:
                 pass
-        self.window._message("Downloaded", f"TunnelConnect {release.version} is saved to\n{path}\n\n"
-                                           "Nothing was installed.")
+        self.window._message(
+            i18n.tr("Downloaded"),
+            i18n.tr("TunnelConnect {version} is saved to\n{path}\n\nNothing was installed.").format(
+                version=release.version, path=path),
+        )
         QDesktopServices.openUrl(Path(path).parent.as_uri())
 
     def _tell_failed(self, release: update.Release, reason: str) -> None:
-        self.window._message("Update not downloaded", f"{release.summary()}\n\n{reason}\n\n"
-                                                      f"The release page is {release.page_url}")
+        self.window._message(
+            i18n.tr("Update not downloaded"),
+            f"{release.summary()}\n\n{reason}\n\nThe release page is {release.page_url}",
+        )

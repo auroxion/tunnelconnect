@@ -13,7 +13,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from tunnelconnect import __version__, bundled, codec_cli, lifetime, opening
+from tunnelconnect import __version__, bundled, codec_cli, i18n, lifetime, opening
 from tunnelconnect.qt.icons import (  # noqa: F401 - re-exported for callers and tests
     TRAY_SIZES,
     TRAY_STATE_COLOURS,
@@ -27,6 +27,7 @@ from tunnelconnect.qt.icons import (  # noqa: F401 - re-exported for callers and
 from tunnelconnect.qt.privilege import StartupPrivileges
 from tunnelconnect.qt.session import SessionController
 from tunnelconnect.qt.update import UpdatePrompt
+from tunnelconnect.qt.widgets import tray_tooltip
 from tunnelconnect.qt.window import MainWindow
 
 
@@ -196,11 +197,11 @@ def install_tray(app: QApplication, window, controller, bring_to_front) -> QSyst
     a connect failed.
     """
     tray = QSystemTrayIcon(tray_icon("idle"), app)
-    tray.setToolTip("TunnelConnect — idle")
+    tray.setToolTip(tray_tooltip("idle"))
     menu = QMenu()
-    open_action = QAction("Open app", menu)
+    open_action = QAction(i18n.tr("Open app"), menu)
     open_action.triggered.connect(bring_to_front)
-    quit_action = QAction("Quit", menu)
+    quit_action = QAction(i18n.tr("Quit"), menu)
     quit_action.triggered.connect(window.quit_app)
     menu.addAction(open_action)
     menu.addSeparator()
@@ -211,7 +212,7 @@ def install_tray(app: QApplication, window, controller, bring_to_front) -> QSyst
 
     def show_state(state: str) -> None:
         tray.setIcon(tray_icon(state))
-        tray.setToolTip(f"TunnelConnect — {state}")
+        tray.setToolTip(tray_tooltip(state))
 
     controller.stage.connect(lambda _step: show_state("connecting"))
     # A retry looks like connecting in the tray: amber, not red, because the app

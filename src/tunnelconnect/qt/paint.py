@@ -31,6 +31,7 @@ ICONS = {
     "close": "M18 6L6 18M6 6l12 12",
     "chevron": "M6 9l6 6 6-6",
     "chevron_right": "M9 6l6 6-6 6",
+    "chevron_left": "M15 6l-6 6 6 6",
     "back": "M15 6l-6 6 6 6",
 }
 

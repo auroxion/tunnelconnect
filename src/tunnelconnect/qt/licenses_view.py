@@ -47,8 +47,8 @@ class LicensesDialog(QDialog):
         layout.addWidget(headline)
 
         line = QLabel(
-            "TunnelConnect is licensed under Apache-2.0. The cores it carries keep their own "
-            "licences, and each text is below.",
+            i18n.tr("TunnelConnect is licensed under Apache-2.0. The cores it carries keep their own "
+                    "licences, and each text is below."),
             self,
         )
         line.setWordWrap(True)
@@ -89,7 +89,7 @@ class LicensesDialog(QDialog):
         if self._texts:
             self.list.setCurrentRow(0)
         else:
-            self.view.setPlainText("This build carries no licence files.")
+            self.view.setPlainText(i18n.tr("This build carries no licence files."))
 
         close = QPushButton(i18n.tr("Close"), self)
         close.clicked.connect(self.accept)
