@@ -2,15 +2,34 @@ name: Build
 
 # Builds the two release artefacts on the hosts that can build them.
 #
-# On a dev branch every successful run also publishes what it built as a
-# pre-release (see the publish job), so a green build leaves a downloadable file
-# behind instead of an artifact that expires. A real release is still made by
-# hand with scripts/release.py: it runs this workflow, collects what it
-# produced, writes the checksums and drafts the notes, and publishes a normal
-# release. There is no tag trigger, because a release is not made by pushing a
-# tag.
+# A successful run can also publish what it built, so a green build leaves a
+# downloadable file behind instead of an artifact that expires. That is what the
+# two dispatch inputs decide:
+#
+#   publish       on by default: publish the artifacts as a GitHub release.
+#                 Unchecked, the run leaves artifacts only, and nothing appears
+#                 on the releases page.
+#   release_type  "prerelease" (default) keeps the build out of "latest", so the
+#                 app's update check never offers it. "release" makes it the
+#                 latest version, which every user is then offered: it is only
+#                 accepted on main, because that is the release path.
+#
+# A real release can still be made by hand with scripts/release.py. There is no
+# tag trigger, because a release is not made by pushing a tag.
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the built artifacts as a GitHub release (uncheck for artifacts only)'
+        type: boolean
+        default: true
+      release_type:
+        description: 'prerelease: not offered to users. release: becomes the latest version, main only'
+        type: choice
+        options:
+          - prerelease
+          - release
+        default: prerelease
 
 permissions:
   contents: read
@@ -101,26 +120,51 @@ jobs:
           if-no-files-found: error
 
   publish:
-    # Every successful build leaves a downloadable pre-release behind, so a green
-    # run is something that can be handed to someone instead of an artifact that
-    # expires. It is a pre-release on purpose: GitHub's "latest release" endpoint
-    # skips pre-releases, so the app's own update check keeps pointing at the
-    # last real release rather than offering a build to every user.
-    #
-    # Not on main and not on a tag: those are the release path, where a real
-    # release is published by hand from the same artifacts, and a pre-release
-    # next to it would only be noise.
+    # Publishes what the two build jobs produced, when the run was asked to.
+    # Both inputs are read once, in the first step, so every later step and the
+    # report agree on what this run decided.
     needs: [appimage, windows]
-    if: github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/')
+    if: |
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'workflow_dispatch' || github.event.inputs.publish != 'false')
     runs-on: ubuntu-24.04
     permissions:
       # The build jobs read the repository; only this one may write a release.
       contents: write
     steps:
-      - uses: actions/download-artifact@v7
+      - name: Decide what this run publishes
+        id: decide
+        env:
+          # Passed through the environment, never interpolated into the script:
+          # an input is a value here, not something that can become code.
+          INPUT_PUBLISH: ${{ github.event.inputs.publish }}
+          INPUT_TYPE: ${{ github.event.inputs.release_type }}
+        run: |
+          set -eu
+          publish="${INPUT_PUBLISH:-true}"
+          kind="${INPUT_TYPE:-prerelease}"
+          if [ "${publish}" != "true" ]; then
+            echo "publish is off for this run: artifacts only, nothing on the releases page"
+            echo "publish=no" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          case "${kind}" in
+            prerelease|release) ;;
+            *) echo "::error::unknown release_type '${kind}'"; exit 1 ;;
+          esac
+          if [ "${kind}" = "release" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::release_type=release is only allowed on main, and this run is on ${GITHUB_REF_NAME}. A full release becomes 'latest', which every user's update check offers, so it is not published from a branch. Run it on main, or choose prerelease."
+            exit 1
+          fi
+          echo "publish=yes" >> "${GITHUB_OUTPUT}"
+          echo "kind=${kind}" >> "${GITHUB_OUTPUT}"
+          echo "this run publishes a ${kind}"
+      - if: steps.decide.outputs.publish == 'yes'
+        uses: actions/download-artifact@v7
         with:
           path: artefacts
       - name: Collect the builds and write their checksums
+        if: steps.decide.outputs.publish == 'yes'
         run: |
           set -eu
           mkdir -p release
@@ -130,21 +174,46 @@ jobs:
           ls -l
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
-      - name: Write the notes
-        env:
-          SHORT_SHA: ${{ github.sha }}
+      - name: Work out the tag
+        id: tag
+        if: steps.decide.outputs.publish == 'yes'
         run: |
           set -eu
-          short="$(printf '%s' "${SHORT_SHA}" | cut -c1-7)"
+          appimage="$(ls release/*.AppImage | head -1)"
+          version="$(basename "${appimage}" | sed -e 's/^TunnelConnect-//' -e 's/-x86_64\.AppImage$//')"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          if [ "${{ steps.decide.outputs.kind }}" = "release" ]; then
+            # The same tag and title scripts/release.py uses, so the two ways of
+            # making a release cannot produce two different shapes.
+            echo "tag=v${version}" >> "${GITHUB_OUTPUT}"
+            echo "title=TunnelConnect ${version}" >> "${GITHUB_OUTPUT}"
+          else
+            # A run number alone is reused when a run is re-run; the attempt
+            # makes the tag unique, and no tag can look like a version.
+            echo "tag=build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
+            echo "title=Build ${GITHUB_RUN_NUMBER} · $(printf '%s' "${GITHUB_SHA}" | cut -c1-7) · ${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "resolved: $(cat "${GITHUB_OUTPUT}" | tail -3)"
+      - name: Write the notes
+        if: steps.decide.outputs.publish == 'yes'
+        run: |
+          set -eu
+          short="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
           {
-            echo "Automated build ${GITHUB_RUN_NUMBER} of \`${GITHUB_REF_NAME}\` at \`${short}\`."
+            if [ "${{ steps.decide.outputs.kind }}" = "release" ]; then
+              echo "TunnelConnect ${{ steps.tag.outputs.version }}."
+            else
+              echo "Automated build ${GITHUB_RUN_NUMBER} of \`${GITHUB_REF_NAME}\` at \`${short}\`."
+            fi
             echo
             echo "Commit: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}"
             echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
             echo
-            echo "**This is a build, not a release.** It is published as a pre-release so it is"
-            echo "never offered as the latest version: the app's update check skips pre-releases."
-            echo
+            if [ "${{ steps.decide.outputs.kind }}" != "release" ]; then
+              echo "**This is a build, not a release.** It is a pre-release, so it is never"
+              echo "offered as the latest version: the app's update check skips pre-releases."
+              echo
+            fi
             echo "Assets:"
             echo "- \`TunnelConnect-<version>-x86_64.AppImage\` - Linux, chmod +x and run it."
             echo "- \`TunnelConnect-<version>-windows-x64-setup.exe\` - Windows installer."
@@ -153,21 +222,31 @@ jobs:
             echo "The Windows installer is not code-signed, so SmartScreen asks before it runs."
           } > notes.md
           cat notes.md
-      - name: Publish the pre-release
+      - name: Publish
+        if: steps.decide.outputs.publish == 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
-          SHORT_SHA: ${{ github.sha }}
         run: |
           set -eu
-          short="$(printf '%s' "${SHORT_SHA}" | cut -c1-7)"
-          # The run number alone is reused when a run is re-run; the attempt
-          # makes the tag unique so a retry can never collide with the first.
-          tag="build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          gh release create "${tag}" release/* \
-            --repo "${GITHUB_REPOSITORY}" \
-            --target "${GITHUB_SHA}" \
-            --title "Build ${GITHUB_RUN_NUMBER} · ${short} · ${GITHUB_REF_NAME}" \
-            --notes-file notes.md \
-            --prerelease
+          tag="${{ steps.tag.outputs.tag }}"
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::a release tagged ${tag} already exists; nothing was overwritten"
+            exit 1
+          fi
+          if [ "${{ steps.decide.outputs.kind }}" = "release" ]; then
+            gh release create "${tag}" release/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${{ steps.tag.outputs.title }}" \
+              --notes-file notes.md \
+              --latest
+          else
+            gh release create "${tag}" release/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${{ steps.tag.outputs.title }}" \
+              --notes-file notes.md \
+              --prerelease
+          fi
           gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json url,tagName,isPrerelease,assets \
             --jq '{url, tag: .tagName, prerelease: .isPrerelease, assets: [.assets[].name]}'
