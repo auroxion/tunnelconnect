@@ -125,6 +125,15 @@ class ProfileManager(QDialog):
         self.setMinimumWidth(760)
 
         self._controller.profiles_changed.connect(self.refresh)
+        # Every way a row can become selected - a click, Ctrl+A, an arrow key,
+        # or the selectRow() that puts the selection back after a refresh -
+        # arrives as this one signal. Without it the buttons only followed the
+        # selection when something else happened to refresh the list, so
+        # "Delete selected" sat disabled with rows plainly selected.
+        self.table.itemSelectionChanged.connect(self._update_buttons)
+        # The tunnel starting or stopping changes whether deleting is allowed,
+        # and that can happen while this window is open.
+        self._controller.busy_changed.connect(self._update_buttons)
         self.refresh()
 
     # -- plumbing -------------------------------------------------------------
