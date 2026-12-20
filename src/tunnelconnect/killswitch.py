@@ -248,6 +248,12 @@ def table_state() -> str:
     code, output = _run_nft(["list", "table", TABLE_FAMILY, TABLE_NAME])
     if code == 0:
         return "present"
+    if code == 127:
+        # nft could not be started: a missing binary, or an exec that failed.
+        # Its error text is "No such file or directory", which used to match the
+        # absent test below - a machine with no nftables claimed it had nothing
+        # to remove, which is exactly the wrong answer for a recovery command.
+        return "unknown"
     lowered = output.lower()
     if "no such file or directory" in lowered or "does not exist" in lowered:
         return "absent"
