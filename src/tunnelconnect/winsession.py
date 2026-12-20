@@ -321,15 +321,19 @@ def _private_acl(api, owner_sid: str, *, shared: bool = False):
 
 
 def _apply(path: Path, owner_sid: str, *, shared: bool = False) -> None:
-    """Set the owner and the protected DACL, taking ownership if it is not ours."""
+    """Set the owner, then the protected DACL, taking ownership if it is not ours.
+
+    The owner is set on its own, without the DACL flag: DACL_SECURITY_INFORMATION
+    with no ACL in hand assigns a NULL DACL, which grants everyone full access.
+    It would be replaced microseconds later, but a directory left that way when
+    the next call fails is open for the rest of the session, so it is never set.
+    """
     api = _api()
     ctypes = api["ctypes"]
     owner = _sid(api, owner_sid)
     try:
         code = api["advapi32"].SetNamedSecurityInfoW(
-            str(path), SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            owner, None, None, None,
+            str(path), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, None, None, None,
         )
         if code == ERROR_ACCESS_DENIED:
             # Not ours yet. The elevated helper can take it.
@@ -338,14 +342,8 @@ def _apply(path: Path, owner_sid: str, *, shared: bool = False) -> None:
             code = api["advapi32"].SetNamedSecurityInfoW(
                 str(path), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, None, None, None
             )
-            if code == 0:
-                code = api["advapi32"].SetNamedSecurityInfoW(
-                    str(path), SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    None, None, None, None,
-                )
         if code != 0:
-            raise SessionDirectoryError(f"cannot set the permissions on {path} (error {code})")
+            raise SessionDirectoryError(f"cannot set the owner of {path} (error {code})")
         acl, _buffer = _private_acl(api, owner_sid, shared=shared)
         code = api["advapi32"].SetNamedSecurityInfoW(
             str(path), SE_FILE_OBJECT,
