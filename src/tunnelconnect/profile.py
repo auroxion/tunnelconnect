@@ -925,6 +925,11 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
             profiles.append(profile)
 
     if not profiles:
+        if data.get("text_shape"):
+            raise ProfileError(
+                "This .hc is a text config. It carries a payload but no server, port and login "
+                "together, so there is nothing in it to connect to."
+            )
         raise ProfileError("HTTP Custom config has no usable SSH, proxy, or V2Ray fields.")
     return profiles
 
