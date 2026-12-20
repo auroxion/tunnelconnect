@@ -827,9 +827,26 @@ def main(argv: list[str] | None = None) -> int:
         "--owner-uid", type=int, default=0,
         help="the uid of the window that asked; the session directory must belong to it",
     )
+    parser.add_argument(
+        "--owner-sid", default="",
+        help="the Windows SID of the window that asked; the session directory is made private to it",
+    )
     args = parser.parse_args(argv)
 
     directory = Path(args.session_dir)
+    if sys.platform == "win32":
+        # The helper makes the directory, and makes it private, because only the
+        # elevated side can take ownership of one that already exists. It is
+        # created here rather than by the window so its permissions are set
+        # explicitly instead of inherited from whatever is above it.
+        from tunnelconnect import winsession  # noqa: PLC0415
+
+        try:
+            detail = winsession.ensure_private_directory(directory, owner_sid=args.owner_sid or None)
+        except winsession.SessionDirectoryError as exc:
+            print(json.dumps({"ok": False, "detail": str(exc), "platform": sys.platform}))
+            return 2
+        print(json.dumps({"ok": True, "detail": detail, "platform": sys.platform}))
     problem = _session_directory_problem(directory, args.owner_uid)
     if problem:
         print(json.dumps({"ok": False, "detail": problem, "platform": sys.platform}))
