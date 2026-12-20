@@ -73,6 +73,11 @@ CATALOG: dict[str, dict[str, str]] = {
         # files and messages
         "Cannot open that file": "لا يمكن فتح هذا الملف",
         "Cannot open those files": "لا يمكن فتح هذه الملفات",
+        # a locked config and the passphrase it needs
+        "This config is locked": "هذا الإعداد مقفل",
+        "Enter the passphrase this config was exported with.": "أدخل عبارة المرور التي صُدِّر بها هذا الإعداد.",
+        "Unlock": "فتح",
+        "That passphrase did not open this config. Try again.": "عبارة المرور هذه لم تفتح الإعداد. حاول مرة أخرى.",
         "TunnelConnect logs": "سجلات TunnelConnect",
         "TunnelConnect does not import this kind of config file.":
             "TunnelConnect لا يستورد هذا النوع من ملفات الإعداد.",
@@ -201,6 +206,11 @@ CATALOG: dict[str, dict[str, str]] = {
         "drag a config file here to load a profile": "glissez un fichier de config ici pour charger un profil",
         "Cannot open that file": "Impossible d'ouvrir ce fichier",
         "Cannot open those files": "Impossible d'ouvrir ces fichiers",
+        # a locked config and the passphrase it needs
+        "This config is locked": "Cette configuration est verrouillée",
+        "Enter the passphrase this config was exported with.": "Saisissez la phrase secrète avec laquelle cette configuration a été exportée.",
+        "Unlock": "Déverrouiller",
+        "That passphrase did not open this config. Try again.": "Cette phrase secrète n'a pas ouvert cette configuration. Réessayez.",
         "TunnelConnect logs": "Journaux de TunnelConnect",
         "TunnelConnect does not import this kind of config file.":
             "TunnelConnect n'importe pas ce type de fichier de configuration.",
@@ -328,6 +338,11 @@ CATALOG: dict[str, dict[str, str]] = {
         "drag a config file here to load a profile": "arrastra un archivo de configuración aquí para cargar un perfil",
         "Cannot open that file": "No se puede abrir ese archivo",
         "Cannot open those files": "No se pueden abrir esos archivos",
+        # a locked config and the passphrase it needs
+        "This config is locked": "Esta configuración está bloqueada",
+        "Enter the passphrase this config was exported with.": "Escribe la frase de paso con la que se exportó esta configuración.",
+        "Unlock": "Desbloquear",
+        "That passphrase did not open this config. Try again.": "Esa frase de paso no abrió esta configuración. Inténtalo de nuevo.",
         "TunnelConnect logs": "Registros de TunnelConnect",
         "TunnelConnect does not import this kind of config file.":
             "TunnelConnect no importa este tipo de archivo de configuración.",

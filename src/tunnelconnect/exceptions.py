@@ -11,6 +11,18 @@ class ProfileError(TunnelConnectError):
     """Raised when a decoded config could not be turned into a usable connection profile."""
 
 
+class PassphraseRequired(ProfileError):
+    """Raised when a config is locked and its passphrase is what is missing.
+
+    Separate from :class:`ProfileError` so the window can ask for the
+    passphrase and try again, instead of showing a dead end.
+    """
+
+
+class PassphraseRejected(ProfileError):
+    """Raised when the passphrase offered did not open the config."""
+
+
 class ConnectorError(TunnelConnectError):
     """Raised when a connection attempt fails."""
 
