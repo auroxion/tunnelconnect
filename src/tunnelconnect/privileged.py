@@ -72,6 +72,40 @@ _PID = "helper.pid"
 _LOG = "helper.log"
 
 
+def _open_owned(path: Path, flags: int) -> int:
+    """Open one of the helper's own files without following a planted link.
+
+    The session directory belongs to the unprivileged user, who can replace any
+    file in it with a symlink to something root would not otherwise write. The
+    link is refused rather than followed, and so is anything that is not a plain
+    file with a single link that this process's own user owns.
+    """
+    fd = os.open(
+        path,
+        flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+        0o600,
+    )
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        if info.st_nlink != 1:
+            raise OSError(f"{path} has {info.st_nlink} hard links, so it is not ours alone")
+        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+            raise OSError(f"{path} belongs to uid {info.st_uid}, not to this process")
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _read_owned(path: Path) -> str:
+    """Read one of the helper's own files, refusing a link to somebody else's."""
+    fd = _open_owned(path, os.O_RDONLY)
+    with os.fdopen(fd, "r", encoding="utf-8") as handle:
+        return handle.read()
+
+
 class _Abandoned(RuntimeError):
     """Startup was told to stop part-way through; the caller tears down."""
 
@@ -85,14 +119,18 @@ class _Status:
 
     def emit(self, event: str, **fields: Any) -> None:
         line = json.dumps({"event": event, "ts": time.time(), **fields}, ensure_ascii=False)
-        with self.path.open("a", encoding="utf-8") as handle:
+        with os.fdopen(
+            _open_owned(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a", encoding="utf-8"
+        ) as handle:
             handle.write(line + "\n")
             handle.flush()
             os.fsync(handle.fileno())
 
     def log(self, message: str) -> None:
         try:
-            with self.log_path.open("a", encoding="utf-8") as handle:
+            with os.fdopen(
+                _open_owned(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a", encoding="utf-8"
+            ) as handle:
                 handle.write(f"{time.strftime('%H:%M:%S')}  {message}\n")
         except OSError:
             pass
@@ -513,7 +551,10 @@ class _Helper:
 
     def serve(self) -> int:
         self.directory.mkdir(parents=True, exist_ok=True)
-        (self.directory / _PID).write_text(str(os.getpid()), encoding="utf-8")
+        with os.fdopen(
+            _open_owned(self.directory / _PID, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(str(os.getpid()))
         self.status.emit("helper", pid=os.getpid(), platform=sys.platform, parent_pid=self._parent_pid)
         self.status.log(f"helper started as uid {getattr(os, 'geteuid', lambda: 'n/a')()} on {sys.platform}")
         # Before anything can be installed: from here on every way out of this
@@ -641,7 +682,7 @@ class _Helper:
         except OSError:
             return None
         try:
-            payload = json.loads((self.directory / _JOB_TAKEN).read_text(encoding="utf-8"))
+            payload = json.loads(_read_owned(self.directory / _JOB_TAKEN))
         except (OSError, ValueError) as exc:
             self.status.emit("error", reason=f"could not read the job: {exc}")
             return None
@@ -800,6 +841,11 @@ class _Helper:
         # and the exit path must still run their own teardown.
         self._torn_down = not self._kill_switch
 
+        # DNS last, after the rules are off: handing DNS back while the kill
+        # switch is still up would point the machine at resolvers it is not
+        # allowed to use. The device the per-link resolvers were set on is gone
+        # by now, so resolvectl answers "No such device"; the resolver treats
+        # that as already handed back rather than as a failure to retry for ever.
         dns_ok, dns_message = resolver.restore()
         if dns_message:
             # A platform with nothing to undo says nothing: the line used to read
