@@ -69,7 +69,7 @@ def on_windows() -> bool:
 
 
 def app_directory() -> Path:
-    """``%ProgramData%\TunnelConnect``: the directory every session hangs from.
+    r"""``%ProgramData%\TunnelConnect``: the directory every session hangs from.
 
     It is made by the elevated helper with its own DACL, because only that side
     can take ownership of one that already exists.
