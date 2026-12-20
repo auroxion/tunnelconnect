@@ -26,7 +26,7 @@ TunnelConnect requires:
 
 ### From a wheel or source checkout
 
-Install into a virtual environment (the GTK dependencies are only needed for the old GTK window):
+Install into a virtual environment:
 
 ```bash
 python3 -m venv .venv

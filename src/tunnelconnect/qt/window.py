@@ -56,7 +56,6 @@ from tunnelconnect.qt.widgets import (
 #: The credit line and where it links. No personal name is stored here: the
 #: handle is what he publishes under.
 ABOUT_CREDIT_NAME = "AUROXION"
-ABOUT_CREDIT = f"Made by: {ABOUT_CREDIT_NAME}"
 ABOUT_CREDIT_URL = "https://github.com/auroxion"
 
 

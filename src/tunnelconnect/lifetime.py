@@ -182,22 +182,6 @@ def _windows_alive(pid: int) -> bool:  # pragma: no cover - needs Windows
 # -- signals ----------------------------------------------------------------
 
 
-def available_signals(names: tuple[str, ...] = QUIT_SIGNALS) -> tuple[int, ...]:
-    """The signals this interpreter actually has, in the order given.
-
-    Everything is looked up by name and kept only when it resolves to a real
-    signal number, so a caller can never end up handing ``None`` to
-    :func:`signal.signal`. Windows and POSIX differ in both directions: no
-    SIGHUP and no SIGQUIT on Windows, no SIGBREAK anywhere else.
-    """
-    found: list[int] = []
-    for name in names:
-        value = getattr(signal, name, None)
-        if isinstance(value, int) and value not in found:
-            found.append(value)
-    return tuple(found)
-
-
 def install_handlers(
     handler: Callable[[str], None],
     names: tuple[str, ...] = QUIT_SIGNALS,

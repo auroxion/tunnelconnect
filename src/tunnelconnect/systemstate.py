@@ -211,6 +211,16 @@ def recover(*, boot: bool = False, dry_run: bool = False, system: bool = True) -
     record = load()
     needs_root = system and not has_root()
     reasons = root_only_evidence() if needs_root else []
+    if needs_root and not reasons:
+        # Neither file is there. That is "nothing to undo" only when the table can
+        # be shown to be absent, and nft cannot be asked without root: anything
+        # other than a clean "absent" is unknown, and unknown is not empty.
+        state = killswitch.table_state()
+        if state != "absent":
+            reasons.append(
+                "the kill-switch table could not be checked without root"
+                if state == "unknown" else "the kill-switch table is still present"
+            )
 
     if not system:
         steps.append(Step("kill switch", True, "left to the elevated helper", False))
@@ -426,11 +436,22 @@ def uninstall(*, dry_run: bool = False) -> list[Step]:
 
     # The marker is in /run, which belongs to root. Not being allowed to remove it
     # is not a reason to stop with a traceback after everything else ran.
+    #
+    # It is also the only thing that tells an unprivileged --recover that a table
+    # may still be there, so it goes only once the table is confirmed gone. A root
+    # uninstall that deleted it while the kill-switch step had failed left a
+    # machine blocked with nothing left to identify what was blocking it.
     if has_root():
-        try:
-            killswitch.MARKER_PATH.unlink(missing_ok=True)
-        except OSError as exc:
-            steps.append(Step("kill-switch marker", False, f"cannot remove {killswitch.MARKER_PATH}: {exc}"))
+        state = killswitch.table_state()
+        if state != "absent":
+            steps.append(Step("kill-switch marker", False, (
+                f"kept {killswitch.MARKER_PATH}: the kill-switch table is {state}, "
+                "so the marker is the only thing that still identifies it")))
+        else:
+            try:
+                killswitch.MARKER_PATH.unlink(missing_ok=True)
+            except OSError as exc:
+                steps.append(Step("kill-switch marker", False, f"cannot remove {killswitch.MARKER_PATH}: {exc}"))
 
     # The record is the only thing that remembers the proxy values. Deleting it
     # while a restore failed would lose them for good, so it only goes when

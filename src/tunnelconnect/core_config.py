@@ -58,22 +58,6 @@ def effective_fields(rule: dict[str, Any]) -> list[str]:
     return [field for field in MATCHER_FIELDS if _carries_value(rule.get(field))]
 
 
-def field_rule(*, outbound_tag: str, matcher: dict[str, Any]) -> dict[str, Any]:
-    """Build one routing rule, or refuse to build a rule that matches nothing."""
-    if not isinstance(outbound_tag, str) or not outbound_tag.strip():
-        raise CoreConfigError("a routing rule needs a non-empty outboundTag")
-    unknown = sorted(set(matcher) - set(MATCHER_FIELDS) - {"type", "outboundTag", "ruleTag"})
-    if unknown:
-        raise CoreConfigError(f"not routing matchers: {', '.join(unknown)}")
-    clean = {key: value for key, value in matcher.items() if key in MATCHER_FIELDS and _carries_value(value)}
-    if not clean:
-        raise CoreConfigError(
-            f"routing rule for {outbound_tag!r} would match nothing; it needs at least one of "
-            f"{', '.join(MATCHER_FIELDS)}"
-        )
-    return {"type": "field", **clean, "outboundTag": outbound_tag}
-
-
 def rule_problem(rule: Any, *, tags: Iterable[str] | None = None) -> str:
     """Why the core would reject this rule, or ``""`` when it is usable."""
     if not isinstance(rule, dict):

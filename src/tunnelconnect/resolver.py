@@ -381,6 +381,20 @@ def _set_windows_dns_by_netsh(
     return True, f"{interface} now uses {', '.join(servers)}, answered through the tunnel (netsh)"
 
 
+def _link_is_gone(output: str) -> bool:
+    """Whether resolvectl said the link it was asked about does not exist.
+
+    systemd answers "Could not resolve link \"tun0\": No such device" (or "No
+    such device or address") once the interface is gone, which is the normal
+    result of reverting after a teardown rather than a failure.
+    """
+    lowered = (output or "").lower()
+    return any(
+        phrase in lowered
+        for phrase in ("no such device", "does not exist", "could not resolve link", "unknown link")
+    )
+
+
 def _restore_posix(*, state_dir: Path | None = None) -> tuple[bool, str]:
     """Put DNS back the way it was. Safe to call when nothing was changed."""
     state = _pending_state(state_dir)
@@ -389,6 +403,14 @@ def _restore_posix(*, state_dir: Path | None = None) -> tuple[bool, str]:
 
     if state.mode == MODE_RESOLVED:
         code, output = _run(["resolvectl", "revert", state.interface])
+        if code != 0 and _link_is_gone(output):
+            # The device the resolvers were set on is already gone, so there is
+            # nothing left to revert and nothing left to keep the record for.
+            # Without this the state file survived every disconnect that raced
+            # the teardown, and every later launch warned about DNS that was
+            # already back.
+            _state_path(state_dir).unlink(missing_ok=True)
+            return True, f"DNS on {state.interface} was already handed back (the link is gone)"
         if code != 0:
             # Keep the record. It is the only note that DNS was moved at all, and
             # deleting it here would stop every later run from trying again: the

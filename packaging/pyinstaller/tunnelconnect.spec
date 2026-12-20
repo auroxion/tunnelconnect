@@ -39,8 +39,8 @@ VERSION = read_version(ROOT)
 # stylesheet. Without these the frozen app starts and then cannot open a config.
 datas = collect_data_files("tunnelcodec") + collect_data_files("tunnelconnect")
 
-# The GTK window is still in the tree and still runs from source, but a Qt
-# release does not carry it (it would pull in PyGObject, typelibs and schemas).
+# Nothing in a release is GTK any more; these stay out so a stray import in a
+# dependency cannot pull PyGObject, typelibs and schemas into the artefact.
 excludes = [
     "gi", "PyGObject", "tkinter", "pytest", "setuptools", "pip", "wheel",
     "mypy", "ruff", "unittest", "pydoc_data",

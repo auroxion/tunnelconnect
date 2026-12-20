@@ -287,18 +287,6 @@ def https_round_trip(sock: socket.socket, host: str, *, timeout: float) -> tuple
     return True, f"{host} answered {PROBE_EXPECTED_STATUS} to {PROBE_HTTP_PATH}"
 
 
-def http_round_trip(sock: socket.socket, host: str, *, timeout: float) -> tuple[bool, str]:
-    """Send one plain HTTP request over an open socket and read the reply."""
-    sock.settimeout(timeout)
-    sock.sendall(f"HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode("ascii"))
-    reply = sock.recv(32)
-    if not reply:
-        return False, f"{host} closed the connection without answering"
-    if not reply.startswith(b"HTTP/"):
-        return False, f"{host} answered, but not with an HTTP reply"
-    return True, f"{host} answered an HTTP request"
-
-
 def tls_round_trip(sock: socket.socket, host: str, *, timeout: float) -> tuple[bool, str]:
     """Complete a TLS handshake over an open socket, which needs bytes both ways."""
     import ssl

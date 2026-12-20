@@ -330,9 +330,6 @@ class ProfilePopup(QWidget):
         self.setFixedSize(theme.DD_W, height)
         self.setMouseTracking(True)
 
-    def _rows_visible(self) -> int:
-        return self._visible
-
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -583,7 +580,6 @@ class DiscButton(FocusRingMixin, QWidget):
         self._base = QColor(theme.ACCENT)
         self._sweep = 0.0
         self._ring_opacity = 0.0
-        self._ring_fade = 0.0
 
         self._sweep_anim = QVariantAnimation(self)
         self._sweep_anim.setStartValue(0.0)
@@ -620,7 +616,6 @@ class DiscButton(FocusRingMixin, QWidget):
         }.get(state, theme.ACCENT))
 
         if state == "connecting":
-            self._ring_fade = 1.0
             self._ring_anim.stop()
             self._ring_opacity = 1.0
             if not self._sweep_anim.state() == QVariantAnimation.State.Running:

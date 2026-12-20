@@ -41,6 +41,13 @@ class LoadResult:
     warnings: tuple[str, ...] = ()
 
 
+def _too_deep() -> ProfileError:
+    """What a file nested past the parser's limit is told: not a config."""
+    return ProfileError(
+        "This file is nested too deeply to be a config. Nothing in it was imported."
+    )
+
+
 def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
     """Load profiles from file bytes, trying encrypted-config decoding first.
 
@@ -81,7 +88,7 @@ def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
     # app's own shape, not a share link, and it round-trips what it holds.
     try:
         bundle = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         bundle = None
     if isinstance(bundle, dict):
         restored = storage.profiles_from_bundle(bundle)
@@ -95,6 +102,8 @@ def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
             f"Could not decrypt this as a known tunnel config ({decode_error}), "
             f"and it isn't a recognizable share link or JSON either ({text_error})."
         ) from text_error
+    except RecursionError:
+        raise _too_deep() from None
 
     return LoadResult(profiles=profiles, source_label="imported text/JSON")
 
@@ -121,5 +130,8 @@ def load_from_text(text: str) -> LoadResult:
         profiles = build_profiles(decoded)
         return LoadResult(profiles=profiles, source_label=decoded.format_label, warnings=decoded.warnings)
 
-    profiles = build_profiles_from_text(stripped)
+    try:
+        profiles = build_profiles_from_text(stripped)
+    except RecursionError:
+        raise _too_deep() from None
     return LoadResult(profiles=profiles, source_label="pasted text")

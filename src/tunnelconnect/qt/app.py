@@ -6,10 +6,9 @@ import logging
 import sys
 
 from collections.abc import Sequence
-from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, QTimer
+from PySide6.QtGui import QAction
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -135,56 +134,6 @@ class SingleInstance(QObject):
         QLocalServer.removeServer(self.key)
 
 
-def _icon_candidates() -> list[Path]:
-    """Where the app's own icon may live, best first.
-
-    A frozen build carries the icons beside the executable (``icons/``), because
-    the source tree is not there; a source checkout reads them from
-    ``packaging/icons``. Without one of these the app falls back to a drawn
-    stand-in, which is what a packaged build used to show in the taskbar.
-    """
-    roots: list[Path] = []
-    try:
-        roots.append(Path(sys.executable).resolve().parent)
-    except OSError:  # pragma: no cover - a deleted interpreter
-        pass
-    frozen_root = getattr(sys, "_MEIPASS", None)
-    if frozen_root:
-        roots.append(Path(frozen_root))
-    roots.append(Path(__file__).resolve().parents[3] / "packaging")
-    candidates: list[Path] = []
-    for root in roots:
-        for base in (root / "icons", root / "packaging" / "icons"):
-            for size in ("256x256", "128x128", "512x512", "64x64"):
-                candidates.append(base / "hicolor" / size / "apps" / "dev.tunnelconnect.App.png")
-            candidates.append(base / "dev.tunnelconnect.App.png")
-    return candidates
-
-
-def app_icon() -> QIcon:
-    """The app's own icon: the tunnel portal the designer made.
-
-    There is no drawn stand-in any more. If the files are missing the icon is
-    empty, which shows the desktop's default rather than a mark the app invented.
-    """
-    for candidate in _icon_candidates():
-        if candidate.is_file():
-            icon = QIcon(str(candidate))
-            if not icon.isNull():
-                return icon
-    return QIcon()
-
-
-#: The tray mark per state. The designer baked the colour into each exported
-#: file, so the state is the folder name and the app only picks one: nothing is
-#: tinted or drawn at run time.
-TRAY_STATE_COLOURS = {
-    "idle": "#9AA3AE",
-    "connecting": "#F0A32A",
-    "connected": "#2FBF71",
-    "failed": "#E5484D",
-}
-TRAY_SIZES = (16, 24, 32)
 
 
 def install_tray(app: QApplication, window, controller, bring_to_front) -> QSystemTrayIcon | None:

@@ -40,6 +40,3 @@ def ping(host: str, port: int, *, timeout: float = DEFAULT_TIMEOUT) -> float | N
         return None
 
 
-def ping_profile(profile: ConnectionProfile, *, timeout: float = DEFAULT_TIMEOUT) -> float | None:
-    host, port = target(profile)
-    return ping(host, port, timeout=timeout)
