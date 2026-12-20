@@ -145,10 +145,11 @@ sudo rm -f /run/tunnelconnect/killswitch
 ```
 
 The kill switch is not the only thing a crash can leave behind. The system proxy
-and the resolver are written outside the app's own directory, so a power cut can
+and the resolver are written outside the app's own directory, so a crash can
 leave the machine with a proxy pointing at a port nothing is listening on, or
-with no DNS at all. The app puts both back the next time it starts. If it never
-starts again, the command line does it without the window:
+with DNS pointing somewhere it cannot reach. The app puts both back the next
+time it starts. To do it without the window, or to undo everything the app has
+ever changed on the machine:
 
 ```bash
 tunnelconnect --recover                # put back what a crash left behind
@@ -159,17 +160,17 @@ tunnelconnect --uninstall              # remove them, and nothing of yours
 `--recover` restores the proxy values that were there before the app changed
 them, hands DNS back, and removes the kill-switch table if it is ours. It is
 idempotent: running it twice does nothing the second time. `--uninstall` also
-removes the boot job below and the record of all of this; your profiles and
-settings are left where they are.
+removes the record of all of this and any boot job an earlier build installed;
+your profiles and settings are left where they are.
 
-```bash
-sudo tunnelconnect --install-boot      # recover automatically, before the network
-```
+Both need root for the two steps that touch the machine's own files - the
+resolver and the firewall table - so run them with `sudo`. Without it they do
+the proxy and report the rest as left to the elevated helper.
 
-That installs a oneshot systemd unit ordered before `network-pre.target`, so a
-machine that never runs the app again still comes back to normal networking by
-itself. It needs root because it writes a unit into `/etc/systemd/system`. On
-Windows the same command registers a logon task instead, and needs no elevation.
+There is no boot-time job, on purpose: an AppImage is meant to be movable, and a
+systemd unit naming a path you may have moved is worse than no unit. Nothing is
+left behind that breaks a machine at boot. What a crash can leave is the kill
+switch, and only until the next connect.
 
 ## Usage
 

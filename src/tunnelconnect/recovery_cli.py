@@ -18,7 +18,6 @@ USAGE = """\
 TunnelConnect, without the window:
 
   tunnelconnect --recover             put back what a crash left behind
-  tunnelconnect --install-boot        install the job that does it at boot
   tunnelconnect --uninstall           remove every system change this app made
   tunnelconnect --uninstall --dry-run list what would be removed, change nothing
 
@@ -26,7 +25,7 @@ TunnelConnect, without the window:
 """
 
 #: The flags that make this a command-line run rather than a window.
-COMMANDS = ("--recover", "--install-boot", "--uninstall")
+COMMANDS = ("--recover", "--uninstall")
 
 
 def wanted(argv: list[str]) -> bool:
@@ -54,13 +53,6 @@ def main(argv: list[str]) -> int:
     if "--help" in args or "-h" in args:
         print(USAGE)
         return 0
-
-    if "--install-boot" in args:
-        steps = systemstate.install_boot()
-        code = _print(steps, as_json=as_json)
-        if not as_json:
-            print("\nThe boot job runs 'tunnelconnect --recover' before the network comes up.")
-        return code
 
     if "--uninstall" in args:
         if dry_run:

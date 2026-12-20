@@ -25,7 +25,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from tunnelconnect import bundled, i18n, retry, storage
+from tunnelconnect import bundled, i18n, killswitch, retry, storage
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
 from tunnelconnect.dependencies import check_profile_dependencies
 from tunnelconnect.health import check_through_tun
@@ -593,6 +593,15 @@ class SessionController(QObject):
             for step in systemstate.recover(system=False):
                 if step.changed:
                     self.log_line(f"recovered: {step.name}: {step.detail}")
+            # The one thing the app cannot undo from here is a kill switch left
+            # by a previous run: removing it needs root, and the elevated helper
+            # only starts at connect. Saying so turns "no internet" into a
+            # sentence with the way out in it.
+            if killswitch.table_exists() and killswitch.table_is_ours():
+                self.log_line(
+                    "a kill switch from a previous run is still blocking the network: "
+                    "connect once, or run: sudo tunnelconnect --recover"
+                )
             missing = missing_prerequisites()
             if missing:
                 self.log_line("routing: full device is not ready here — "

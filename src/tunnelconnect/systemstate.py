@@ -41,7 +41,8 @@ STATE_FILE = "system.json"
 RECORD_VERSION = 1
 APP_DIRECTORY = "tunnelconnect"
 
-#: The Linux unit that runs at boot, and the Windows task that runs at logon.
+#: The unit and the task an earlier build of this version installed. Nothing
+#: creates them any more; :func:`remove_boot` only takes them away.
 LINUX_UNIT = "tunnelconnect-recover.service"
 LINUX_UNIT_DIR = Path("/etc/systemd/system")
 WINDOWS_TASK = "TunnelConnect-Recover"
@@ -164,20 +165,61 @@ def clear_proxy() -> tuple[bool, str]:
 # -- recovery -----------------------------------------------------------------
 
 
+#: Where the resolver keeps its backup when the elevated helper wrote it.
+ROOT_RESOLVER_STATE = Path("/var/lib/tunnelconnect") / resolver.STATE_FILE
+
+
+def has_root() -> bool:
+    """Whether this process can do the two steps that touch the machine itself."""
+    if not hasattr(os, "geteuid"):
+        return False          # Windows: those two steps do not exist there
+    return os.geteuid() == 0
+
+
+def root_only_evidence() -> list[str]:
+    """Signs, readable without root, that a root-only change may still be there.
+
+    Without this a non-root ``--recover`` asks nft a question it is not allowed
+    to answer and reads the wrong resolver directory, so both steps come back
+    "nothing to do" on a machine that is still blocked. These two files are what
+    the privileged side leaves behind, and both can be checked by anybody.
+    """
+    reasons: list[str] = []
+    try:
+        if ROOT_RESOLVER_STATE.exists():
+            reasons.append(f"the resolver state in {ROOT_RESOLVER_STATE.parent} is still there")
+    except OSError:
+        reasons.append("the resolver state could not be checked")
+    try:
+        if killswitch.MARKER_PATH.exists():
+            reasons.append(f"a kill-switch marker is still there ({killswitch.MARKER_PATH})")
+    except OSError:
+        pass
+    return reasons
+
+
 def recover(*, boot: bool = False, dry_run: bool = False, system: bool = True) -> list[Step]:
     """Put the machine back the way this app found it. Safe to run any time.
 
     Every step is idempotent and none of them needs the tunnel to exist, which is
-    what makes it usable from a boot job, from the app's own start and by hand.
+    what makes it usable from the app's own start and from the command line.
     ``system=False`` skips the two steps that need root - the kill-switch table
     and the resolver - because the unprivileged side cannot do them and the
     elevated helper already does.
     """
     steps: list[Step] = []
     record = load()
+    needs_root = system and not has_root()
+    reasons = root_only_evidence() if needs_root else []
 
     if not system:
         steps.append(Step("kill switch", True, "left to the elevated helper", False))
+    elif needs_root:
+        # Not "ok": the answer is unknown, and on a machine that is still blocked
+        # a cheerful "nothing to do" is the worst thing this command can say.
+        steps.append(Step("kill switch", not reasons, (
+            "needs root: run sudo tunnelconnect --recover (" + "; ".join(reasons) + ")"
+            if reasons else "nothing to undo (checked without root)")))
     elif killswitch.table_exists():
         if dry_run:
             steps.append(Step("kill switch", True, "would remove the table if it is ours", False))
@@ -189,6 +231,10 @@ def recover(*, boot: bool = False, dry_run: bool = False, system: bool = True) -
 
     if not system:
         steps.append(Step("DNS", True, "left to the elevated helper", False))
+    elif needs_root:
+        steps.append(Step("DNS", not reasons, (
+            "needs root: run sudo tunnelconnect --recover (" + "; ".join(reasons) + ")"
+            if reasons else "nothing to undo (checked without root)")))
     elif resolver.pending() is not None:
         if dry_run:
             steps.append(Step("DNS", True, "would restore the resolver from its saved state", False))
@@ -215,95 +261,41 @@ def recover(*, boot: bool = False, dry_run: bool = False, system: bool = True) -
 # -- the boot job -------------------------------------------------------------
 
 
-def exec_command() -> list[str]:
-    """How to run this app again, from a boot job.
+def boot_job_is_ours(unit: Path) -> bool:
+    """Whether a unit file is one this app wrote.
 
-    An AppImage is its own stable path, so that is what the unit names. A frozen
-    build runs its own executable, and a source checkout runs the module.
+    Deleting a same-named unit that somebody else wrote would be this app
+    breaking a machine it does not own, so the file has to say so itself.
     """
-    appimage = os.environ.get("APPIMAGE")
-    if appimage and Path(appimage).exists():
-        return [appimage]
-    if getattr(sys, "frozen", False):
-        return [sys.executable]
-    return [sys.executable, "-m", "tunnelconnect.qt"]
-
-
-def linux_unit_text() -> str:
-    """The unit that undoes a tunnel left behind, before anything needs the network.
-
-    Ordered before ``network-pre.target`` for the same reason Mullvad does it:
-    the window between the network coming up and the app starting is exactly the
-    window in which a leftover DNS setting does its damage.
-    """
-    command = " ".join(exec_command() + ["--recover", "--boot"])
-    return (
-        "[Unit]\n"
-        "Description=TunnelConnect: undo a tunnel left behind by a crash or a power cut\n"
-        "Documentation=https://github.com/auroxion/tunnelconnect\n"
-        "DefaultDependencies=no\n"
-        "After=local-fs.target\n"
-        "Before=network-pre.target shutdown.target\n"
-        "Wants=network-pre.target\n"
-        "Conflicts=shutdown.target\n"
-        "\n"
-        "[Service]\n"
-        "Type=oneshot\n"
-        f"ExecStart={command}\n"
-        "TimeoutStartSec=60\n"
-        "\n"
-        "[Install]\n"
-        "WantedBy=multi-user.target\n"
-    )
-
-
-def install_boot() -> list[Step]:
-    """Install the boot job, so a machine that never runs the app still recovers."""
-    steps: list[Step] = []
-    if os.name == "nt":
-        if shutil.which("schtasks") is None:
-            return [Step("boot job", False, "schtasks not found")]
-        command = " ".join(exec_command() + ["--recover"])
-        ok, message = _run([
-            "schtasks", "/Create", "/F", "/SC", "ONLOGON", "/TN", WINDOWS_TASK, "/TR", command,
-        ])
-        steps.append(Step("boot job", ok, message or f"scheduled task {WINDOWS_TASK}", ok))
-        if ok:
-            record = load()
-            record.boot = {"kind": "schtasks", "name": WINDOWS_TASK}
-            save(record)
-        return steps
-
-    if os.geteuid() != 0:
-        return [Step("boot job", False,
-                     "installing the boot job needs root: run it with sudo, or run "
-                     "'tunnelconnect --recover' yourself after a crash")]
-    unit = LINUX_UNIT_DIR / LINUX_UNIT
     try:
-        unit.write_text(linux_unit_text(), encoding="utf-8")
-    except OSError as exc:
-        return [Step("boot job", False, f"cannot write {unit}: {exc}")]
-    steps.append(Step("boot job", True, f"wrote {unit}", True))
-    for args in (["systemctl", "daemon-reload"], ["systemctl", "enable", LINUX_UNIT]):
-        ok, message = _run(args)
-        steps.append(Step(args[1] if len(args) > 1 else args[0], ok, message, ok))
-    record = load()
-    record.boot = {"kind": "systemd", "unit": LINUX_UNIT}
-    save(record)
-    return steps
+        text = unit.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "--recover" in text and "TunnelConnect" in text
 
 
 def remove_boot() -> list[Step]:
-    """Remove the boot job, wherever it was installed."""
+    """Remove a boot job, wherever one was installed.
+
+    This build does not install one: an AppImage is meant to be moved, and a
+    unit naming a path the user may have moved is worse than no unit. It stays
+    here because an earlier build of this same version did install one, and
+    uninstalling has to take it away.
+    """
     steps: list[Step] = []
     record = load()
     if os.name == "nt":
-        if record.boot.get("kind") == "schtasks" or shutil.which("schtasks"):
+        # Only the task this app recorded making. A task with the same name that
+        # somebody else registered is not ours to delete.
+        if record.boot.get("kind") == "schtasks":
             ok, message = _run(["schtasks", "/Delete", "/F", "/TN", WINDOWS_TASK])
             steps.append(Step("boot job", ok, message or f"deleted {WINDOWS_TASK}", ok))
     else:
         unit = LINUX_UNIT_DIR / LINUX_UNIT
-        if unit.exists():
+        if unit.exists() and not boot_job_is_ours(unit) and record.boot.get("kind") != "systemd":
+            steps.append(Step("boot job", True,
+                              f"{unit} exists but was not written by this app; left alone", False))
+        elif unit.exists():
             if os.geteuid() == 0:
                 for args in (["systemctl", "disable", "--now", LINUX_UNIT],
                              ["systemctl", "daemon-reload"]):
@@ -321,8 +313,11 @@ def remove_boot() -> list[Step]:
             steps.append(Step("boot job", True, "not installed", False))
     if not steps:
         steps.append(Step("boot job", True, "not installed", False))
-    record.boot = {}
-    save(record)
+    # Only forget where it was when it is actually gone: a run without root that
+    # could not remove it must leave the note for the run that can.
+    if all(step.ok for step in steps):
+        record.boot = {}
+        save(record)
     return steps
 
 
@@ -338,18 +333,42 @@ def autostart_paths() -> list[Path]:
 
 
 def stale_session_directories() -> list[Path]:
-    """Session directories from runs that never cleaned up after themselves."""
-    if os.name == "nt":
-        base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "TunnelConnect"
-    else:
-        import tempfile
+    """Session directories this app made and never cleaned up after.
 
-        base = Path(tempfile.gettempdir())
+    By ownership, not by name: a directory called tunnelconnect-session-anything
+    that belongs to somebody else is somebody else's, and an uninstall that
+    deletes it is a bug with a friendly name.
+    """
+    if os.name == "nt":
+        from tunnelconnect import winsession  # noqa: PLC0415 - Windows only
+
+        base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "TunnelConnect"
+        try:
+            mine = base / winsession.current_user_sid()
+        except winsession.SessionDirectoryError:
+            return []
+        if not mine.is_dir():
+            return []
+        return sorted(
+            path for path in mine.glob("TunnelConnect-session-*")
+            if path.is_dir() and not path.is_symlink()
+        )
+    import tempfile
+
+    base = Path(tempfile.gettempdir())
     if not base.is_dir():
         return []
-    if os.name == "nt":
-        return sorted(path for path in base.glob("*/*") if path.is_dir())
-    return sorted(path for path in base.glob("tunnelconnect-session-*") if path.is_dir())
+    uid = os.getuid() if hasattr(os, "getuid") else -1
+    stale: list[Path] = []
+    for path in base.glob("tunnelconnect-session-*"):
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if not path.is_dir() or path.is_symlink() or info.st_uid != uid:
+            continue
+        stale.append(path)
+    return sorted(stale)
 
 
 def uninstall(*, dry_run: bool = False) -> list[Step]:
@@ -398,9 +417,27 @@ def uninstall(*, dry_run: bool = False) -> list[Step]:
         except OSError as exc:
             steps.append(Step("session directory", False, f"cannot remove {path}: {exc}"))
 
-    killswitch.MARKER_PATH.unlink(missing_ok=True)
-    forget()
-    steps.append(Step("record", True, f"deleted {record_path()}", True))
+    # The marker is in /run, which belongs to root. Not being allowed to remove it
+    # is not a reason to stop with a traceback after everything else ran.
+    if has_root():
+        try:
+            killswitch.MARKER_PATH.unlink(missing_ok=True)
+        except OSError as exc:
+            steps.append(Step("kill-switch marker", False, f"cannot remove {killswitch.MARKER_PATH}: {exc}"))
+
+    # The record is the only thing that remembers the proxy values. Deleting it
+    # while a restore failed would lose them for good, so it only goes when
+    # everything that depends on it succeeded.
+    remaining = load()
+    blocked = [step.name for step in steps if not step.ok]
+    if remaining.proxy is None and not blocked:
+        forget()
+        steps.append(Step("record", True, f"deleted {record_path()}", True))
+    else:
+        steps.append(Step("record", False, (
+            f"kept {record_path()}: "
+            + ("the proxy values could not be put back" if remaining.proxy is not None
+               else "these steps did not finish: " + ", ".join(blocked)))))
     return steps
 
 
