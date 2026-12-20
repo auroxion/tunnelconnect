@@ -241,12 +241,40 @@ jobs:
               --notes-file notes.md \
               --latest
           else
+            # --latest=false is explicit, not implied by --prerelease: a build
+            # must never become "latest", because that is what the app's update
+            # check reads and it would offer a dev build to every user.
             gh release create "${tag}" release/* \
               --repo "${GITHUB_REPOSITORY}" \
               --target "${GITHUB_SHA}" \
               --title "${{ steps.tag.outputs.title }}" \
               --notes-file notes.md \
-              --prerelease
+              --prerelease \
+              --latest=false
           fi
           gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json url,tagName,isPrerelease,assets \
             --jq '{url, tag: .tagName, prerelease: .isPrerelease, assets: [.assets[].name]}'
+      - name: Make sure no build became the latest release
+        if: steps.decide.outputs.publish == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="${{ steps.tag.outputs.tag }}"
+          # Exactly what the app's update check reads.
+          latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+          echo "latest release: ${latest}"
+          case "${latest}" in
+            build-*)
+              # This is the one state that reaches users: a build offered as an
+              # update. Put it back and fail, so it cannot pass unnoticed.
+              echo "::error::the latest release is ${latest}, a build. Marking it a pre-release again."
+              gh release edit "${latest}" --repo "${GITHUB_REPOSITORY}" --prerelease --latest=false
+              exit 1
+              ;;
+          esac
+          if [ "${{ steps.decide.outputs.kind }}" = "release" ]; then
+            [ "${latest}" = "${tag}" ] || { echo "::error::published ${tag} but latest is ${latest}"; exit 1; }
+          else
+            [ "${latest}" = "${tag}" ] && { echo "::error::${tag} is a pre-release but became latest"; exit 1; }
+          fi
