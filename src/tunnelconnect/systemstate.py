@@ -220,6 +220,11 @@ def recover(*, boot: bool = False, dry_run: bool = False, system: bool = True) -
         steps.append(Step("kill switch", not reasons, (
             "needs root: run sudo tunnelconnect --recover (" + "; ".join(reasons) + ")"
             if reasons else "nothing to undo (checked without root)")))
+    elif killswitch.table_state() == "unknown":
+        # nft would not answer. That is not the same as "there is nothing there".
+        steps.append(Step("kill switch", False,
+                          "nft could not say whether the kill-switch table is present; "
+                          "run it again with sudo tunnelconnect --recover"))
     elif killswitch.table_exists():
         if dry_run:
             steps.append(Step("kill switch", True, "would remove the table if it is ours", False))
@@ -383,8 +388,10 @@ def uninstall(*, dry_run: bool = False) -> list[Step]:
         record = load()
         steps.append(Step("boot job", True, "would remove the boot job if it is installed", False))
         steps.append(Step("kill switch", True,
-                          "would remove the nft table if it is ours" if killswitch.table_exists()
-                          else "no nft table present", False))
+                          {"present": "would remove the nft table if it is ours",
+                           "absent": "no nft table present",
+                           "unknown": "would ask nft whether the table is there"}[
+                               killswitch.table_state()], False))
         steps.append(Step("DNS", True,
                           "would restore the resolver from its saved state"
                           if resolver.pending() is not None else "nothing to restore", False))
