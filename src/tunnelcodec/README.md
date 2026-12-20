@@ -10,7 +10,7 @@ no network access is involved.
 | --- | --- |
 | HTTP Custom | `.hc` and compatible binary profiles |
 | HTTP Injector / EHI | `.ehi`, plain and locked |
-| NPV Tunnel | `.npvt`, and the `.npvs` / `.npv4` export containers |
+| NPV Tunnel | `.npvt` and `.npvs` export containers, open or passphrase-protected; app-key locked ones only where this build carries the matching key tables |
 | HA Tunnel Plus | `.hat`, `.ha` |
 | SlipNet | `.slip`, `slipnet://` links |
 | SSC | binary and hexadecimal `.ssc` profiles |
@@ -20,8 +20,10 @@ no network access is involved.
 
 A format this build cannot open says why: a file saved with a password, an
 envelope whose key set is not in this build, or a container that is not what its
-extension claims. Nothing is guessed at, and a decoder is never widened to cover
-a file it does not actually understand.
+extension claims. The legacy `.npv4` one-liners are the one exception: they are
+recognised as NPV Tunnel and refused as not opened, rather than read. Nothing is
+guessed at, and a decoder is never widened to cover a file it does not actually
+understand.
 
 ## Python
 

@@ -212,7 +212,7 @@ TunnelConnect recognizes these codec formats:
 | TLS Tunnel          | TLS Tunnel exports such as `.tls`                     |
 | Text imports        | V2Ray JSON exports and VMess/VLESS/Trojan links       |
 
-An NPVS container can be locked. One protected with a passphrase needs that passphrase, and the app does not ask for one yet, so such a file is reported as locked rather than guessed at. Some older exports also carry a V2Ray profile without the protocol number that says which protocol it is; those decode but produce no profile, and the log says why.
+An NPVS container can be locked. A passphrase-protected one asks for its passphrase when you import it, and a passphrase that does not open it says so instead of reading as a damaged file. One locked with an app-key table this build does not carry cannot be opened outside NPV Tunnel, and the legacy `.npv4` one-liners are recognised but not opened. Some older exports also carry a V2Ray profile without the protocol number that says which protocol it is; those decode but produce no profile, and the log says why.
 
 Decoded profiles are normalized into connection profiles. A decoded configuration may contain more than one usable profile; review the selected host, port, protocol, and transport before connecting.
 

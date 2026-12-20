@@ -17,7 +17,10 @@
     <p>
       TunnelConnect imports the configuration files that HTTP Injector, HTTP Custom,
       NPV Tunnel, HA Tunnel Plus, SlipNet, SSC, Dark Tunnel, TLS Tunnel and V2Ray
-      clients export, and connects through the profile they contain.
+      clients export, and connects through the profile they contain. A locked export
+      opens where its key is available; an NPV Tunnel export locked with an app-key
+      table this build does not carry cannot be opened outside that app, and the
+      legacy .npv4 one-liners are recognised but not opened.
     </p>
     <p>
       The window is built with Qt. Profiles connect over an SSH payload, a local
