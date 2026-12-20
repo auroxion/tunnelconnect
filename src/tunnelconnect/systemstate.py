@@ -1,19 +1,16 @@
 """What this app changed outside its own directory, and how to put it back.
 
-Three things can outlive the process that made them:
+Two things can outlive the process that made them:
 
-* the desktop's system proxy, which is written by the window and survives a
-  reboot,
 * the machine's DNS resolver, whose backup lives in ``/var/lib/tunnelconnect``
-  and therefore also survives,
+  and therefore survives a reboot,
 * the kill-switch table, which is kernel state and does not survive a reboot at
   all, but does survive the app being killed.
 
-A crash, a power cut or a `kill -9` can leave any of them behind, and the person
-is then on a machine with no DNS, or a proxy pointing at a port nothing listens
-on, and no obvious way back. This module keeps one small record of what was
-changed - including the proxy values that were there beforehand - so that three
-different things can all put the machine back:
+A crash, a power cut or a `kill -9` can leave either of them behind, and the
+person is then on a machine with no DNS, or one that drops everything outside
+the tunnel, and no obvious way back. This module keeps one small record of what
+was changed so that three different things can all put the machine back:
 
 * the app's own start, which is the common case,
 * a boot job, which covers the case where the app never starts again,
@@ -34,7 +31,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from tunnelconnect import killswitch, resolver, system_proxy
+from tunnelconnect import killswitch, resolver
 
 #: Where the record lives, and the version of its shape.
 STATE_FILE = "system.json"
@@ -62,24 +59,23 @@ class Step:
 class Record:
     """What this app changed, as far as the machine is concerned.
 
-    Only the two things nothing else remembers: the proxy values that were
-    there before, and which boot job is installed. The kill-switch table says
-    for itself whether it exists, and the resolver keeps its own state file.
+    Only the one thing nothing else remembers: which boot job an earlier build
+    installed, so it can be taken away again. The kill-switch table says for
+    itself whether it exists, and the resolver keeps its own state file.
     """
 
-    proxy: dict | None = None
     boot: dict = field(default_factory=dict)
 
     def as_json(self) -> dict:
-        return {"version": RECORD_VERSION, "proxy": self.proxy, "boot": self.boot}
+        return {"version": RECORD_VERSION, "boot": self.boot}
 
     @classmethod
     def from_json(cls, payload: object) -> Record:
         if not isinstance(payload, dict):
             return cls()
-        proxy = payload.get("proxy")
+        # A record an older build wrote still has a "proxy" key. It is ignored:
+        # nothing in this build sets or restores a system proxy.
         return cls(
-            proxy=proxy if isinstance(proxy, dict) else None,
             boot=payload.get("boot") if isinstance(payload.get("boot"), dict) else {},
         )
 
@@ -129,37 +125,6 @@ def forget() -> None:
         record_path().unlink()
     except OSError:
         pass
-
-
-# -- the proxy ----------------------------------------------------------------
-
-
-def apply_proxy(host: str, port: int) -> tuple[bool, str]:
-    """Point the system proxy at the tunnel, remembering what was there before.
-
-    The snapshot is taken once, before the first change, and never overwritten:
-    a second connect while the tunnel is already up must not record the proxy
-    setting this app itself made, or the original is lost for good.
-    """
-    record = load()
-    if record.proxy is None:
-        ok, snapshot = system_proxy.read_system_proxy()
-        if ok:
-            record.proxy = snapshot
-            save(record)
-    return system_proxy.apply_system_proxy(host, port)
-
-
-def clear_proxy() -> tuple[bool, str]:
-    """Put the proxy back the way it was, and forget it."""
-    record = load()
-    if record.proxy is None:
-        return True, "no proxy change to undo"
-    ok, message = system_proxy.restore_system_proxy(record.proxy)
-    if ok:
-        record.proxy = None
-        save(record)
-    return ok, message
 
 
 # -- recovery -----------------------------------------------------------------
@@ -258,15 +223,6 @@ def recover(*, boot: bool = False, dry_run: bool = False, system: bool = True) -
             steps.append(Step("DNS", ok, message, ok))
     else:
         steps.append(Step("DNS", True, "nothing to restore", False))
-
-    if record.proxy is not None:
-        if dry_run:
-            steps.append(Step("proxy", True, "would put back the saved proxy values", False))
-        else:
-            ok, message = clear_proxy()
-            steps.append(Step("proxy", ok, message, ok))
-    else:
-        steps.append(Step("proxy", True, "no proxy change to undo", False))
 
     if boot:
         steps.append(Step("boot", True, "running from the boot job", False))
@@ -405,9 +361,6 @@ def uninstall(*, dry_run: bool = False) -> list[Step]:
         steps.append(Step("DNS", True,
                           "would restore the resolver from its saved state"
                           if resolver.pending() is not None else "nothing to restore", False))
-        steps.append(Step("proxy", True,
-                          "would put back the saved proxy values"
-                          if record.proxy is not None else "no proxy change recorded", False))
         steps.append(Step("record", True, f"would delete {record_path()}", False))
         for path in autostart_paths():
             steps.append(Step("autostart", True,
@@ -453,19 +406,16 @@ def uninstall(*, dry_run: bool = False) -> list[Step]:
             except OSError as exc:
                 steps.append(Step("kill-switch marker", False, f"cannot remove {killswitch.MARKER_PATH}: {exc}"))
 
-    # The record is the only thing that remembers the proxy values. Deleting it
-    # while a restore failed would lose them for good, so it only goes when
-    # everything that depends on it succeeded.
-    remaining = load()
+    # The record is what remembers an earlier build's boot job. Deleting it
+    # while a step failed would lose the only note that one may still be there,
+    # so it only goes when everything that depends on it succeeded.
     blocked = [step.name for step in steps if not step.ok]
-    if remaining.proxy is None and not blocked:
+    if not blocked:
         forget()
         steps.append(Step("record", True, f"deleted {record_path()}", True))
     else:
         steps.append(Step("record", False, (
-            f"kept {record_path()}: "
-            + ("the proxy values could not be put back" if remaining.proxy is not None
-               else "these steps did not finish: " + ", ".join(blocked)))))
+            f"kept {record_path()}: these steps did not finish: " + ", ".join(blocked))))
     return steps
 
 

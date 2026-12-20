@@ -617,9 +617,9 @@ class SessionController(QObject):
             removed, detail = remove_stale_interface()
             if detail:
                 self.log_line(detail if removed else f"tun: {detail}")
-            # What a crash may have left behind outside this app's own files: a
-            # system proxy still pointing at a port nothing listens on. The two
-            # steps that need root are the helper's, so they are skipped here.
+            # What a crash may have left behind outside this app's own files.
+            # The two steps that need root are the helper's, so they are skipped
+            # here.
             from tunnelconnect import systemstate  # noqa: PLC0415 - not needed at import
 
             for step in systemstate.recover(system=False):
