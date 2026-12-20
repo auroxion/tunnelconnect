@@ -118,6 +118,13 @@ CATALOG: dict[str, dict[str, str]] = {
         "TunnelConnect {version} is saved to\n{path}\n\nNothing was installed.":
             "حُفظ TunnelConnect {version} في\n{path}\n\nلم يُثبَّت شيء.",
         "Update not downloaded": "لم يُنزَّل التحديث",
+        # the check somebody asks for, from the menu
+        "Checking for updates…": "جارٍ التحقق من التحديثات…",
+        "Cancel": "إلغاء",
+        "Update check cancelled": "أُلغي التحقق من التحديثات",
+        "You are up to date": "لديك أحدث إصدار",
+        "TunnelConnect {version} is the newest version.": "TunnelConnect {version} هو أحدث إصدار.",
+        "Could not check for updates": "تعذّر التحقق من التحديثات",
         # deleting a config
         "Delete config": "حذف الإعداد",
         'Delete "{name}" ({kind} · {endpoint})?': 'حذف "{name}" ({kind} · {endpoint})؟',
@@ -238,6 +245,13 @@ CATALOG: dict[str, dict[str, str]] = {
         "TunnelConnect {version} is saved to\n{path}\n\nNothing was installed.":
             "TunnelConnect {version} est enregistré dans\n{path}\n\nRien n'a été installé.",
         "Update not downloaded": "Mise à jour non téléchargée",
+        # the check somebody asks for, from the menu
+        "Checking for updates…": "Vérification des mises à jour…",
+        "Cancel": "Annuler",
+        "Update check cancelled": "Vérification annulée",
+        "You are up to date": "Vous êtes à jour",
+        "TunnelConnect {version} is the newest version.": "TunnelConnect {version} est la version la plus récente.",
+        "Could not check for updates": "Impossible de vérifier les mises à jour",
         # deleting a config
         "Delete config": "Supprimer la config",
         'Delete "{name}" ({kind} · {endpoint})?': 'Supprimer « {name} » ({kind} · {endpoint}) ?',
@@ -358,6 +372,13 @@ CATALOG: dict[str, dict[str, str]] = {
         "TunnelConnect {version} is saved to\n{path}\n\nNothing was installed.":
             "TunnelConnect {version} se guardó en\n{path}\n\nNo se instaló nada.",
         "Update not downloaded": "Actualización no descargada",
+        # the check somebody asks for, from the menu
+        "Checking for updates…": "Buscando actualizaciones…",
+        "Cancel": "Cancelar",
+        "Update check cancelled": "Búsqueda cancelada",
+        "You are up to date": "Estás al día",
+        "TunnelConnect {version} is the newest version.": "TunnelConnect {version} es la versión más reciente.",
+        "Could not check for updates": "No se pudieron buscar actualizaciones",
         # deleting a config
         "Delete config": "Eliminar la configuración",
         'Delete "{name}" ({kind} · {endpoint})?': '¿Eliminar "{name}" ({kind} · {endpoint})?',
