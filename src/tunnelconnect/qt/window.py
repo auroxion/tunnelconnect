@@ -163,7 +163,15 @@ class AboutPage(QWidget):
 
 
 class LogWindow(QDialog):
-    """The log surface the terminal button opens; the window itself stays clean."""
+    """The log surface the terminal button opens; the window itself stays clean.
+
+    One control: Copy, floating over the top corner of the log rather than in a
+    row beneath it, so the log gets the whole window. There is no close button -
+    the window manager draws one - and Escape closes the dialog like any other.
+    """
+
+    #: How long Copy says it copied before going back to its name.
+    COPIED_MS = 3000
 
     def __init__(self, controller: SessionController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -185,21 +193,44 @@ class LogWindow(QDialog):
         self._controller = controller
         self.text.setPlainText("\n".join(controller.log_history))
 
-        copy = QPushButton(i18n.tr("Copy"), self)
-        copy.clicked.connect(self._copy)
-        close = QPushButton(i18n.tr("Close"), self)
-        close.clicked.connect(self.close)
-        for button in (copy, close):
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.setStyleSheet(
-                f"QPushButton {{ background: {theme.BTN}; color: {theme.TEXT}; border: 1px solid {theme.LINE};"
-                f" border-radius: 8px; padding: 6px 16px; }}"
-                f"QPushButton:hover {{ background: {theme.BTN_HOVER}; }}"
-            )
-            layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignRight)
+        # Floating, not in the layout: it sits over the log's top corner so the
+        # text runs the full height of the window.
+        self.copy_button = QPushButton(i18n.tr("Copy"), self)
+        self.copy_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_button.setStyleSheet(
+            f"QPushButton {{ background: {theme.BTN}; color: {theme.TEXT}; border: 1px solid {theme.LINE};"
+            f" border-radius: 8px; padding: 4px 12px; }}"
+            f"QPushButton:hover {{ background: {theme.BTN_HOVER}; }}"
+        )
+        self.copy_button.clicked.connect(self._copy)
+        self._copy_timer = QTimer(self)
+        self._copy_timer.setSingleShot(True)
+        self._copy_timer.setInterval(self.COPIED_MS)
+        self._copy_timer.timeout.connect(self._reset_copy)
+        self._place_copy()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        super().resizeEvent(event)
+        self._place_copy()
+
+    def _place_copy(self) -> None:
+        """Keep the button on the log's top corner, on the side the language reads from."""
+        button = self.copy_button
+        button.adjustSize()
+        area = self.text.geometry()
+        x = area.left() + 8 if i18n.is_rtl() else area.right() - button.width() - 8
+        button.move(x, area.top() + 8)
+        button.raise_()
 
     def _copy(self) -> None:
         QGuiApplication.clipboard().setText("\n".join(self._controller.log_history))
+        self.copy_button.setText(i18n.tr("Copied!"))
+        self._place_copy()
+        self._copy_timer.start()
+
+    def _reset_copy(self) -> None:
+        self.copy_button.setText(i18n.tr("Copy"))
+        self._place_copy()
 
     def append(self, line: str) -> None:
         self.text.appendPlainText(line)

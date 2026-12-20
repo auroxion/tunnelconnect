@@ -54,6 +54,9 @@ class LicensesDialog(QDialog):
         line.setWordWrap(True)
         line.setFont(theme.font(10.5, 400))
         line.setStyleSheet(f"color: {theme.SUB};")
+        line.setAlignment(
+            Qt.AlignmentFlag.AlignRight if i18n.is_rtl() else Qt.AlignmentFlag.AlignLeft
+        )
         layout.addWidget(line)
 
         self._texts = licenses.bundled_licenses()
