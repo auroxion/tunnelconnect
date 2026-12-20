@@ -55,6 +55,7 @@ TOKEN_QUERY = 0x0008
 TOKEN_ADJUST_PRIVILEGES = 0x0020
 SE_PRIVILEGE_ENABLED = 0x00000002
 ERROR_ACCESS_DENIED = 5
+ERROR_NOT_ALL_ASSIGNED = 1300
 ERROR_ALREADY_EXISTS = 183
 
 
@@ -204,7 +205,8 @@ def _api():
         "ctypes": ctypes, "wintypes": wintypes, "kernel32": kernel32, "advapi32": advapi32,
         "ACL": ACL, "ACCESS_ALLOWED_ACE": ACCESS_ALLOWED_ACE,
         "ACL_SIZE_INFORMATION": ACL_SIZE_INFORMATION,
-        "LUID_AND_ATTRIBUTES": LUID_AND_ATTRIBUTES, "TOKEN_PRIVILEGES": TOKEN_PRIVILEGES,
+        "LUID": LUID, "LUID_AND_ATTRIBUTES": LUID_AND_ATTRIBUTES,
+        "TOKEN_PRIVILEGES": TOKEN_PRIVILEGES,
     }
 
 
@@ -260,17 +262,23 @@ def _enable(privilege: str) -> bool:
     ):
         return False
     try:
-        luid = api["LUID_AND_ATTRIBUTES"].Luid
+        # An instance, not the field descriptor: LUID_AND_ATTRIBUTES.Luid is a
+        # CField, and byref() on it raises TypeError, which is how this used to
+        # die before enabling anything.
+        luid = api["LUID"]()
         if not api["advapi32"].LookupPrivilegeValueW(None, privilege, ctypes.byref(luid)):
             return False
         privileges = api["TOKEN_PRIVILEGES"]()
         privileges.PrivilegeCount = 1
         privileges.Privileges[0].Luid = luid
         privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
-        api["advapi32"].AdjustTokenPrivileges(
+        api["ctypes"].set_last_error(0)
+        if not api["advapi32"].AdjustTokenPrivileges(
             token, False, ctypes.byref(privileges), 0, None, None
-        )
-        return ctypes.get_last_error() == 0
+        ):
+            return False
+        # It reports success even when the token was not granted the privilege.
+        return ctypes.get_last_error() != ERROR_NOT_ALL_ASSIGNED
     finally:
         api["kernel32"].CloseHandle(token)
 
