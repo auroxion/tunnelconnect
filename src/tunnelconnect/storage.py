@@ -114,21 +114,6 @@ def profile_keys(profile: ConnectionProfile) -> tuple[str, str]:
 _profile_key = profile_key
 
 
-def deduplicate_profiles(profiles: list[ConnectionProfile]) -> tuple[list[ConnectionProfile], int]:
-    """Return profiles in original order and count exact connection duplicates."""
-    unique: list[ConnectionProfile] = []
-    seen: set[str] = set()
-    duplicates = 0
-    for profile in profiles:
-        key = _profile_key(profile)
-        if key in seen:
-            duplicates += 1
-            continue
-        seen.add(key)
-        unique.append(profile)
-    return unique, duplicates
-
-
 def _to_jsonable(profile: ConnectionProfile) -> dict[str, Any]:
     data = asdict(profile)
     data["kind"] = profile.kind.value
@@ -267,12 +252,6 @@ def _write_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile],
         Path(temporary).unlink(missing_ok=True)
 
 
-def save_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile]) -> None:
-    """Full-overwrite save (legacy shape; prefer :func:`save_state_merged`)."""
-    with _exclusive_lock():
-        _write_state(settings=settings, profiles=profiles, deleted=[])
-
-
 def save_state_merged(
     *,
     settings: dict[str, Any],
@@ -348,11 +327,6 @@ def restore_snapshot() -> tuple[list[ConnectionProfile], dict[str, Any]]:
     """
     state = load_state()
     return _profiles_from_state(state), dict(state.get("settings") or {})
-
-
-def clear_state() -> None:
-    with _exclusive_lock():
-        _STATE_PATH.unlink(missing_ok=True)
 
 
 def state_path() -> Path:

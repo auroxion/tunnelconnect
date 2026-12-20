@@ -30,11 +30,6 @@ CONFIG_SUFFIXES: tuple[str, ...] = tuple(
 
 #: The file dialog filter. The bare ``*.json``/``*.txt`` are there because the
 #: codec also reads a config pasted into a text file.
-FILE_DIALOG_FILTER = (
-    "Tunnel configs (" + " ".join(f"*{suffix}" for suffix in CONFIG_SUFFIXES) + " *.json *.txt);;All files (*)"
-)
-
-
 def file_dialog_filter() -> str:
     """The Open dialog's filter, in the language the window is using.
 

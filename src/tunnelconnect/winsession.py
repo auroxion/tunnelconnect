@@ -56,9 +56,6 @@ TOKEN_ADJUST_PRIVILEGES = 0x0020
 SE_PRIVILEGE_ENABLED = 0x00000002
 ERROR_ACCESS_DENIED = 5
 ERROR_NOT_ALL_ASSIGNED = 1300
-ERROR_ALREADY_EXISTS = 183
-
-
 class SessionDirectoryError(RuntimeError):
     """The directory could not be made private, or did not come out private."""
 

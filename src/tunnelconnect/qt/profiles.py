@@ -44,7 +44,6 @@ _COLUMNS = ("Name", "Protocol", "Endpoint", "Test")
 class ProfileManager(QDialog):
     """Every profile, with the batch actions the menu cannot offer."""
 
-    pings_changed = Signal()
     #: One step of a running test: a result landed, or the next profile started.
     progress = Signal()
 

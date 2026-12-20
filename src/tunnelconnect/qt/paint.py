@@ -35,12 +35,6 @@ ICONS = {
     "back": "M15 6l-6 6 6 6",
 }
 
-SHIELD = (
-    "M12 2.6C14.6 4.2 17.2 5 20 5.4V12c0 5.4-3.7 9-8 10.2C7.7 21 4 17.4 4 12V5.4"
-    "C6.8 5 9.4 4.2 12 2.6Z"
-)
-
-
 def _arc_to(path: QPainterPath, cur: QPointF, rx: float, ry: float, rot: float,
             large: bool, sweep: bool, end: QPointF) -> None:
     """Append an elliptical arc using the endpoint parameterisation of SVG."""

@@ -371,11 +371,6 @@ class _WindowsTun:
         """What this bridge actually established, for the ready event."""
         return self._detail or f"adapter {self.interface} is up"
 
-    def interface_gone(self) -> tuple[bool, str]:
-        if interface_present(self.interface):
-            return False, f"{self.interface} is still present"
-        return True, f"{self.interface} is gone"
-
 
 def excluded_addresses(job: dict) -> list[str]:
     """The addresses that must never enter the TUN: the tunnel server's own.

@@ -133,40 +133,6 @@ def apply_system_proxy(host: str, port: int) -> tuple[bool, str]:
     return _apply_gnome(host, port)
 
 
-def clear_system_proxy() -> tuple[bool, str]:
-    """Best-effort: turn the desktop's system proxy setting back off."""
-    if sys.platform == "darwin":
-        return _clear_macos()
-    if sys.platform == "win32":
-        return _clear_windows()
-    return _clear_gnome()
-
-
-def verify_system_proxy(host: str, port: int) -> tuple[bool, str]:
-    """Verify that the desktop proxy points at the active local endpoint."""
-    if sys.platform == "darwin":
-        if not shutil.which("networksetup"):
-            return False, "networksetup not found"
-        ok, service = _run_output(["bash", "-c", "networksetup -listallnetworkservices | sed -n 2p"])
-        service_name = service.strip() if ok else "Wi-Fi"
-        ok, value = _run_output(["networksetup", "-getsocksfirewallproxy", service_name])
-        return ok and host in value and str(port) in value and "Enabled: Yes" in value, value.strip()
-    if sys.platform == "win32":
-        if not shutil.which("reg"):
-            return False, "reg.exe not found"
-        key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-        ok, enabled_value = _run_output(["reg", "query", key, "/v", "ProxyEnable"])
-        ok_server, server = _run_output(["reg", "query", key, "/v", "ProxyServer"])
-        return ok and ok_server and "0x1" in enabled_value.lower() and f"{host}:{port}" in server, server.strip()
-    if not shutil.which("gsettings"):
-        return False, "gsettings not found (not a GNOME/GSettings desktop?)"
-    ok_mode, mode = _run_output(["gsettings", "get", "org.gnome.system.proxy", "mode"])
-    ok_host, actual_host = _run_output(["gsettings", "get", "org.gnome.system.proxy.socks", "host"])
-    ok_port, actual_port = _run_output(["gsettings", "get", "org.gnome.system.proxy.socks", "port"])
-    verified = ok_mode and ok_host and ok_port and "manual" in mode and host in actual_host and str(port) in actual_port
-    return verified, f"mode={mode.strip()} host={actual_host.strip()} port={actual_port.strip()}"
-
-
 # -- the snapshot -------------------------------------------------------------
 #
 # Turning the proxy off is not the same as putting it back. Somebody may have

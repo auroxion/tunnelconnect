@@ -868,12 +868,6 @@ class TunBridge:
 
     # -- introspection -------------------------------------------------------
 
-    def interface_gone(self) -> tuple[bool, str]:
-        """True when the TUN device is confirmed absent."""
-        if interface_present(self.interface):
-            return False, f"{self.interface} is still present"
-        return True, f"{self.interface} is gone"
-
     def status_detail(self) -> str:
         """A one-line description of the verified tunnel state, for the log."""
         route_ok, route_detail = route_present(self.interface)
