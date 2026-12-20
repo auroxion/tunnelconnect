@@ -238,6 +238,22 @@ def table_exists() -> bool:
     return code == 0
 
 
+def table_state() -> str:
+    """``present``, ``absent``, or ``unknown`` when nft would not answer.
+
+    "Absent" and "could not ask" are different answers, and the recovery command
+    has to tell them apart: an unprivileged process is refused by nft, and
+    reporting that refusal as "nothing to remove" is how it used to lie.
+    """
+    code, output = _run_nft(["list", "table", TABLE_FAMILY, TABLE_NAME])
+    if code == 0:
+        return "present"
+    lowered = output.lower()
+    if "no such file or directory" in lowered or "does not exist" in lowered:
+        return "absent"
+    return "unknown"
+
+
 def table_is_ours() -> bool:
     """True when the live table carries our ownership marker chain."""
     code, output = _run_nft(["list", "table", TABLE_FAMILY, TABLE_NAME])
@@ -296,14 +312,22 @@ def install(*, interface: str, endpoints: list[tuple[str, int]]) -> str:
         if not deleted:
             raise KillSwitchError(delete_message)
 
+    # The marker goes down first. It is what a later run - or a person reading
+    # --recover's answer - uses to know a table may be ours, and a table that
+    # exists with no marker is a machine nothing can identify. Written first,
+    # the only wrong shape is a marker with no table, which is harmless: it makes
+    # recovery say it needs root and then find nothing to remove.
+    warning = _write_marker(interface=interface)
     script = build_script(interface=interface, endpoints=endpoints, resolvers=system_resolvers())
     code, output = _run_nft(["-f", "-"], stdin=script)
     if code != 0:
+        # Nothing was installed, so nothing should claim it was.
+        _clear_marker()
         raise KillSwitchError(f"nft refused the kill switch rules: {output.strip()}")
     if not table_is_ours():
+        _clear_marker()
         raise KillSwitchError("the kill switch table is missing right after installation")
 
-    warning = _write_marker(interface=interface)
     note = "kill switch installed (deny by default, IPv6 covered)"
     if warning:
         note = f"{note}; {warning}"
