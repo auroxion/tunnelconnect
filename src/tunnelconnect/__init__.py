@@ -1,4 +1,4 @@
-"""tunnelconnect -- a minimal GTK4/libadwaita VPN connector.
+"""tunnelconnect -- a minimal Qt desktop VPN connector.
 
 Decrypts HTTP Custom / EHI / NPVT / SSC / Dark Tunnel configs with
 ``tunnelcodec``, or imports VMess/VLESS/Trojan share links and JSON

@@ -49,8 +49,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# The GTK4 window is still in the tree and still runs; the Qt window is the default.
-gtk = ["PyGObject>=3.46,<4"]
 ehi = ["argon2-cffi>=23.1.0,<24"]
 dev = [
     "pytest>=9.0.3,<10",
@@ -60,7 +58,6 @@ dev = [
 
 [project.scripts]
 tunnelconnect = "tunnelconnect.qt.app:run"
-tunnelconnect-gtk = "tunnelconnect.app:run"
 
 [dependency-groups]
 # Everything a release build needs, so `uv sync --group build` is the whole setup.
@@ -84,7 +81,7 @@ packages = [
 ]
 
 [tool.setuptools.package-data]
-tunnelconnect = ["py.typed", "resources/*.css"]
+tunnelconnect = ["py.typed"]
 tunnelcodec = ["py.typed", "formats/*.gz"]
 
 [tool.ruff]
@@ -95,17 +92,13 @@ target-version = "py39"
 # See tunnelcodec's pyproject.toml for the rationale on excluding BLE001;
 # it applies equally here to the connector backends, which must tolerate
 # arbitrary failures from network I/O, subprocess I/O, and third-party
-# libraries (paramiko) without crashing the GTK main loop.
+# libraries (paramiko) without taking the window down.
 select = ["E", "F", "I", "UP", "B", "PIE", "RUF"]
 
 [tool.mypy]
 python_version = "3.10"
 warn_unused_ignores = true
 warn_redundant_casts = true
-
-[[tool.mypy.overrides]]
-module = "gi.*"
-ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
 module = "paramiko.*"
