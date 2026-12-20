@@ -501,30 +501,54 @@ def selftest() -> int:
     root = Path(tempfile.mkdtemp(prefix="tunnelconnect-acl-"))
     try:
         owner = current_user_sid()
-        target = root / "parent" / "session-1"
+        # Shaped like production: an existing root, then the app directory, the
+        # per-user directory and the session directory, none of which exist yet.
+        # The old one-level shape is what let the fresh-install break through.
+        app = root / APP_DIRECTORY_NAME
+        target = app / owner / f"TunnelConnect-session-{os.getpid()}-0123456789abcdef"
         try:
-            detail = ensure_private_directory(target, owner_sid=owner)
-            record("created and secured", True, detail)
+            detail = ensure_private_directory(target, owner_sid=owner, root=app)
+            record("created and secured on a machine with no earlier build", True, detail)
         except SessionDirectoryError as exc:
-            record("created and secured", False, str(exc))
+            record("created and secured on a machine with no earlier build", False, str(exc))
             raise SystemExit(_report(checks, ok))
 
-        for name, path in (("parent", target.parent), ("session", target)):
+        for name, path, shared in (("app", app, True), ("per-user", target.parent, False),
+                                   ("session", target, False)):
             found = describe(path)
             record(f"{name} owner is the invoking user", found["owner"] == owner, found["owner"])
             record(f"{name} inherits nothing", found["inheritance_blocked"], str(found["inheritance_blocked"]))
             record(
-                f"{name} ACEs are exactly user/SYSTEM/Administrators",
-                sorted(found["entries"]) == sorted(expected_entries(owner)),
+                f"{name} ACEs are exactly the expected set",
+                sorted(found["entries"]) == sorted(expected_entries(owner, shared=shared)),
                 str(found["entries"]),
             )
 
+        # The shared root grants Users nothing but traversal, and grants it at all
+        # so a second account can walk through to its own session directory.
+        app_entries = dict(describe(app)["entries"])
+        record(
+            "the shared root grants Users traverse only",
+            app_entries.get(USERS_SID) == TRAVERSE_ACCESS,
+            str(app_entries.get(USERS_SID)),
+        )
+
+        # The privilege path the take-ownership branch needs. byref() on a field
+        # descriptor raised TypeError here instead of enabling anything.
+        for privilege in ("SeChangeNotifyPrivilege", "SeTakeOwnershipPrivilege"):
+            try:
+                enabled = _enable(privilege)
+            except Exception as exc:  # noqa: BLE001 - a selftest step, never a crash
+                record(f"{privilege} can be enabled", False, f"{type(exc).__name__}: {exc}")
+                continue
+            record(f"{privilege} can be enabled", enabled, str(enabled))
+
         # A directory that already exists with inherited permissions is claimed,
         # not refused: that is the case on an existing install.
-        claimed = root / "parent" / "session-2"
+        claimed = app / owner / "TunnelConnect-session-claimed"
         claimed.mkdir()
         try:
-            ensure_private_directory(claimed, owner_sid=owner)
+            ensure_private_directory(claimed, owner_sid=owner, root=app)
             found = describe(claimed)
             record(
                 "an existing directory is claimed and re-secured",
@@ -537,11 +561,11 @@ def selftest() -> int:
         # A junction is refused rather than followed.
         real = root / "real"
         real.mkdir()
-        link = root / "parent" / "link"
+        link = app / owner / "TunnelConnect-session-link"
         made = _make_junction(link, real)
         if made:
             try:
-                ensure_private_directory(link, owner_sid=owner)
+                ensure_private_directory(link, owner_sid=owner, root=app)
                 record("a junction is refused", False, "it was accepted")
             except SessionDirectoryError as exc:
                 record("a junction is refused", True, str(exc))
