@@ -30,6 +30,13 @@ USER_ACCESS = 0x1301BF        # Modify: read, write, execute, delete
 FULL_ACCESS = 0x1F01FF        # Full control
 SYSTEM_SID = "S-1-5-18"
 ADMINISTRATORS_SID = "S-1-5-32-544"
+USERS_SID = "S-1-5-32-545"
+#: Traverse a directory and read its attributes, nothing else. The root of the
+#: tree carries this for Users so another account on the machine can walk to its
+#: own session directory. It grants no write and no listing.
+TRAVERSE_ACCESS = 0x000000A0
+#: The one directory under ProgramData that every session hangs from.
+APP_DIRECTORY_NAME = "TunnelConnect"
 
 # Windows API constants, spelled out so the selftest can assert them without a
 # Windows interpreter.
@@ -48,6 +55,7 @@ TOKEN_QUERY = 0x0008
 TOKEN_ADJUST_PRIVILEGES = 0x0020
 SE_PRIVILEGE_ENABLED = 0x00000002
 ERROR_ACCESS_DENIED = 5
+ERROR_NOT_ALL_ASSIGNED = 1300
 ERROR_ALREADY_EXISTS = 183
 
 
@@ -58,6 +66,37 @@ class SessionDirectoryError(RuntimeError):
 def on_windows() -> bool:
     """Whether the Windows calls apply here. A function so a test can say so."""
     return sys.platform == "win32"
+
+
+def app_directory() -> Path:
+    """``%ProgramData%\TunnelConnect``: the directory every session hangs from.
+
+    It is made by the elevated helper with its own DACL, because only that side
+    can take ownership of one that already exists.
+    """
+    base = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    return Path(base) / APP_DIRECTORY_NAME
+
+
+def levels(path: Path, root: Path | None = None) -> list[Path]:
+    """Every directory from ``root`` down to ``path``, outermost first.
+
+    The helper is handed the leaf, and on a machine that never ran an earlier
+    build neither directory above it exists, so the whole chain has to be made
+    and secured from the top down. ProgramData itself is never touched: it is
+    the one level this does not own.
+    """
+    root = Path(root) if root is not None else app_directory()
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        # Not under the app directory: the path and the one above it, which is
+        # all there is to secure.
+        return [path.parent, path]
+    chain = [root]
+    for part in parts:
+        chain.append(chain[-1] / part)
+    return chain
 
 
 def _require_windows() -> None:
@@ -166,7 +205,8 @@ def _api():
         "ctypes": ctypes, "wintypes": wintypes, "kernel32": kernel32, "advapi32": advapi32,
         "ACL": ACL, "ACCESS_ALLOWED_ACE": ACCESS_ALLOWED_ACE,
         "ACL_SIZE_INFORMATION": ACL_SIZE_INFORMATION,
-        "LUID_AND_ATTRIBUTES": LUID_AND_ATTRIBUTES, "TOKEN_PRIVILEGES": TOKEN_PRIVILEGES,
+        "LUID": LUID, "LUID_AND_ATTRIBUTES": LUID_AND_ATTRIBUTES,
+        "TOKEN_PRIVILEGES": TOKEN_PRIVILEGES,
     }
 
 
@@ -222,17 +262,23 @@ def _enable(privilege: str) -> bool:
     ):
         return False
     try:
-        luid = api["LUID_AND_ATTRIBUTES"].Luid
+        # An instance, not the field descriptor: LUID_AND_ATTRIBUTES.Luid is a
+        # CField, and byref() on it raises TypeError, which is how this used to
+        # die before enabling anything.
+        luid = api["LUID"]()
         if not api["advapi32"].LookupPrivilegeValueW(None, privilege, ctypes.byref(luid)):
             return False
         privileges = api["TOKEN_PRIVILEGES"]()
         privileges.PrivilegeCount = 1
         privileges.Privileges[0].Luid = luid
         privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
-        api["advapi32"].AdjustTokenPrivileges(
+        api["ctypes"].set_last_error(0)
+        if not api["advapi32"].AdjustTokenPrivileges(
             token, False, ctypes.byref(privileges), 0, None, None
-        )
-        return ctypes.get_last_error() == 0
+        ):
+            return False
+        # It reports success even when the token was not granted the privilege.
+        return ctypes.get_last_error() != ERROR_NOT_ALL_ASSIGNED
     finally:
         api["kernel32"].CloseHandle(token)
 
@@ -247,8 +293,13 @@ def _refuse_reparse(path: Path) -> None:
         raise SessionDirectoryError(f"{path} is a reparse point (a junction or a link), not a directory")
 
 
-def _private_acl(api, owner_sid: str):
-    """A protected ACL: the user may modify, SYSTEM and Administrators may do anything."""
+def _private_acl(api, owner_sid: str, *, shared: bool = False):
+    """A protected ACL: the user may modify, SYSTEM and Administrators may do anything.
+
+    ``shared`` adds traverse-only for Users. Only the root of the tree gets it,
+    so a second account on the machine can walk through to its own session
+    directory without being able to write there or list what is in it.
+    """
     ctypes = api["ctypes"]
     size = 1024
     buffer = ctypes.create_string_buffer(size)
@@ -256,8 +307,10 @@ def _private_acl(api, owner_sid: str):
     if not api["advapi32"].InitializeAcl(acl, size, ACL_REVISION):
         raise SessionDirectoryError("cannot build an ACL")
     flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-    for sid_text, mask in ((owner_sid, USER_ACCESS), (SYSTEM_SID, FULL_ACCESS),
-                           (ADMINISTRATORS_SID, FULL_ACCESS)):
+    entries = [(owner_sid, USER_ACCESS), (SYSTEM_SID, FULL_ACCESS), (ADMINISTRATORS_SID, FULL_ACCESS)]
+    if shared:
+        entries.append((USERS_SID, TRAVERSE_ACCESS))
+    for sid_text, mask in entries:
         sid = _sid(api, sid_text)
         try:
             if not api["advapi32"].AddAccessAllowedAceEx(acl, ACL_REVISION, flags, mask, sid):
@@ -267,16 +320,20 @@ def _private_acl(api, owner_sid: str):
     return acl, buffer
 
 
-def _apply(path: Path, owner_sid: str) -> None:
-    """Set the owner and the protected DACL, taking ownership if it is not ours."""
+def _apply(path: Path, owner_sid: str, *, shared: bool = False) -> None:
+    """Set the owner, then the protected DACL, taking ownership if it is not ours.
+
+    The owner is set on its own, without the DACL flag: DACL_SECURITY_INFORMATION
+    with no ACL in hand assigns a NULL DACL, which grants everyone full access.
+    It would be replaced microseconds later, but a directory left that way when
+    the next call fails is open for the rest of the session, so it is never set.
+    """
     api = _api()
     ctypes = api["ctypes"]
     owner = _sid(api, owner_sid)
     try:
         code = api["advapi32"].SetNamedSecurityInfoW(
-            str(path), SE_FILE_OBJECT,
-            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            owner, None, None, None,
+            str(path), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, None, None, None,
         )
         if code == ERROR_ACCESS_DENIED:
             # Not ours yet. The elevated helper can take it.
@@ -285,15 +342,9 @@ def _apply(path: Path, owner_sid: str) -> None:
             code = api["advapi32"].SetNamedSecurityInfoW(
                 str(path), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, None, None, None
             )
-            if code == 0:
-                code = api["advapi32"].SetNamedSecurityInfoW(
-                    str(path), SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    None, None, None, None,
-                )
         if code != 0:
-            raise SessionDirectoryError(f"cannot set the permissions on {path} (error {code})")
-        acl, _buffer = _private_acl(api, owner_sid)
+            raise SessionDirectoryError(f"cannot set the owner of {path} (error {code})")
+        acl, _buffer = _private_acl(api, owner_sid, shared=shared)
         code = api["advapi32"].SetNamedSecurityInfoW(
             str(path), SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
@@ -352,23 +403,34 @@ def describe(path: Path) -> dict:
         api["kernel32"].LocalFree(descriptor)
 
 
-def expected_entries(owner_sid: str) -> list[tuple[str, int]]:
+def expected_entries(owner_sid: str, *, shared: bool = False) -> list[tuple[str, int]]:
     """The ACE set a private session directory must have, in the order it is set."""
-    return [(owner_sid, USER_ACCESS), (SYSTEM_SID, FULL_ACCESS), (ADMINISTRATORS_SID, FULL_ACCESS)]
+    entries = [(owner_sid, USER_ACCESS), (SYSTEM_SID, FULL_ACCESS), (ADMINISTRATORS_SID, FULL_ACCESS)]
+    if shared:
+        entries.append((USERS_SID, TRAVERSE_ACCESS))
+    return entries
 
 
-def ensure_private_directory(path: Path, *, owner_sid: str | None = None) -> str:
-    """Make ``path`` and its parent private to ``owner_sid``, then prove it.
+def ensure_private_directory(path: Path, *, owner_sid: str | None = None,
+                             root: Path | None = None) -> str:
+    """Make ``path`` and every directory above it private to ``owner_sid``, then prove it.
 
-    Creates what is missing, takes ownership of what is already there, replaces
-    the permissions with a protected DACL, reads the result back and refuses
+    Creates what is missing from ``root`` down - on a machine that never ran an
+    earlier build that is the app directory, the per-user directory and the
+    session directory - takes ownership of what is already there, replaces the
+    permissions with a protected DACL, reads the result back and refuses
     anything that is not what was asked for. A reparse point is refused before
     it is touched, so a junction cannot redirect the write.
+
+    The outermost directory is the shared one: it carries traverse-only for
+    Users so a second account can reach its own session directory, and nothing
+    more. Every directory below it is private to ``owner_sid`` alone.
     """
     _require_windows()
     owner = owner_sid or current_user_sid()
-    parent = path.parent
-    for target in (parent, path):
+    chain = levels(path, root)
+    for index, target in enumerate(chain):
+        shared = index == 0
         _refuse_reparse(target)
         try:
             target.mkdir()
@@ -379,14 +441,14 @@ def ensure_private_directory(path: Path, *, owner_sid: str | None = None) -> str
         _refuse_reparse(target)
         if not target.is_dir():
             raise SessionDirectoryError(f"{target} is not a directory")
-        _apply(target, owner)
-        problem = check(target, owner)
+        _apply(target, owner, shared=shared)
+        problem = check(target, owner, shared=shared)
         if problem:
             raise SessionDirectoryError(problem)
     return f"{path} is private to {owner}"
 
 
-def check(path: Path, owner_sid: str) -> str:
+def check(path: Path, owner_sid: str, *, shared: bool = False) -> str:
     """Why ``path`` is not private to ``owner_sid``, or "" when it is."""
     try:
         found = describe(path)
@@ -396,8 +458,8 @@ def check(path: Path, owner_sid: str) -> str:
         return f"{path} is owned by {found['owner']}, not by {owner_sid}"
     if not found["inheritance_blocked"]:
         return f"{path} still inherits permissions from its parent"
-    if sorted(found["entries"]) != sorted(expected_entries(owner_sid)):
-        return f"{path} has {found['entries']}, expected {expected_entries(owner_sid)}"
+    if sorted(found["entries"]) != sorted(expected_entries(owner_sid, shared=shared)):
+        return f"{path} has {found['entries']}, expected {expected_entries(owner_sid, shared=shared)}"
     return ""
 
 
@@ -439,30 +501,54 @@ def selftest() -> int:
     root = Path(tempfile.mkdtemp(prefix="tunnelconnect-acl-"))
     try:
         owner = current_user_sid()
-        target = root / "parent" / "session-1"
+        # Shaped like production: an existing root, then the app directory, the
+        # per-user directory and the session directory, none of which exist yet.
+        # The old one-level shape is what let the fresh-install break through.
+        app = root / APP_DIRECTORY_NAME
+        target = app / owner / f"TunnelConnect-session-{os.getpid()}-0123456789abcdef"
         try:
-            detail = ensure_private_directory(target, owner_sid=owner)
-            record("created and secured", True, detail)
+            detail = ensure_private_directory(target, owner_sid=owner, root=app)
+            record("created and secured on a machine with no earlier build", True, detail)
         except SessionDirectoryError as exc:
-            record("created and secured", False, str(exc))
+            record("created and secured on a machine with no earlier build", False, str(exc))
             raise SystemExit(_report(checks, ok))
 
-        for name, path in (("parent", target.parent), ("session", target)):
+        for name, path, shared in (("app", app, True), ("per-user", target.parent, False),
+                                   ("session", target, False)):
             found = describe(path)
             record(f"{name} owner is the invoking user", found["owner"] == owner, found["owner"])
             record(f"{name} inherits nothing", found["inheritance_blocked"], str(found["inheritance_blocked"]))
             record(
-                f"{name} ACEs are exactly user/SYSTEM/Administrators",
-                sorted(found["entries"]) == sorted(expected_entries(owner)),
+                f"{name} ACEs are exactly the expected set",
+                sorted(found["entries"]) == sorted(expected_entries(owner, shared=shared)),
                 str(found["entries"]),
             )
 
+        # The shared root grants Users nothing but traversal, and grants it at all
+        # so a second account can walk through to its own session directory.
+        app_entries = dict(describe(app)["entries"])
+        record(
+            "the shared root grants Users traverse only",
+            app_entries.get(USERS_SID) == TRAVERSE_ACCESS,
+            str(app_entries.get(USERS_SID)),
+        )
+
+        # The privilege path the take-ownership branch needs. byref() on a field
+        # descriptor raised TypeError here instead of enabling anything.
+        for privilege in ("SeChangeNotifyPrivilege", "SeTakeOwnershipPrivilege"):
+            try:
+                enabled = _enable(privilege)
+            except Exception as exc:  # noqa: BLE001 - a selftest step, never a crash
+                record(f"{privilege} can be enabled", False, f"{type(exc).__name__}: {exc}")
+                continue
+            record(f"{privilege} can be enabled", enabled, str(enabled))
+
         # A directory that already exists with inherited permissions is claimed,
         # not refused: that is the case on an existing install.
-        claimed = root / "parent" / "session-2"
+        claimed = app / owner / "TunnelConnect-session-claimed"
         claimed.mkdir()
         try:
-            ensure_private_directory(claimed, owner_sid=owner)
+            ensure_private_directory(claimed, owner_sid=owner, root=app)
             found = describe(claimed)
             record(
                 "an existing directory is claimed and re-secured",
@@ -475,11 +561,11 @@ def selftest() -> int:
         # A junction is refused rather than followed.
         real = root / "real"
         real.mkdir()
-        link = root / "parent" / "link"
+        link = app / owner / "TunnelConnect-session-link"
         made = _make_junction(link, real)
         if made:
             try:
-                ensure_private_directory(link, owner_sid=owner)
+                ensure_private_directory(link, owner_sid=owner, root=app)
                 record("a junction is refused", False, "it was accepted")
             except SessionDirectoryError as exc:
                 record("a junction is refused", True, str(exc))
