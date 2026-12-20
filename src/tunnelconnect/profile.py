@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import dataclasses
 import enum
 import json
@@ -143,6 +144,16 @@ def _substitute_payload(payload: str, *, target_host: str, target_port: int) -> 
     for token, replacement in _PLACEHOLDER_MAP.items():
         result = result.replace(token, replacement)
     return result
+
+
+def substitute_placeholders(text: str, *, target_host: str, target_port: int) -> str:
+    """Replace an injector's placeholder tokens with real values.
+
+    The same tokens appear in a payload and in the fields beside it: a config can
+    put [host] in its SNI as readily as in a request line. Exposed so the
+    connector can resolve a name it was handed rather than sending the token.
+    """
+    return _substitute_payload(text, target_host=target_host, target_port=target_port)
 
 
 def _ssh_auth_fields(source: dict[str, Any]) -> dict[str, Any]:
@@ -400,16 +411,489 @@ def _find_embedded_v2ray(
 # Format-specific builders
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# SlipNet (.slip)
+# ---------------------------------------------------------------------------
+
+#: SlipNet modes whose SSH hop travels through the app's own DNS tunnel.
+_SLIPNET_TUNNELLED_SSH = {
+    "slipstream_ssh",
+    "dnstt_ssh",
+    "sayedns_ssh",
+    "vaydns_ssh",
+    "soar_ssh",
+}
+
+
+def _slipnet_vless_profile(entry: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    vless = entry.get("vless") if isinstance(entry.get("vless"), dict) else {}
+    uuid = str(vless.get("uuid") or "")
+    host = str(vless.get("cdnIp") or entry.get("domain") or "")
+    port = _to_int(vless.get("cdnPort"), 0) or 443
+    if not uuid or not host:
+        return None
+
+    transport = str(vless.get("transport") or "ws").lower()
+    security = str(vless.get("security") or "tls").lower()
+    stream: dict[str, Any] = {"network": transport, "security": security}
+    if transport == "ws":
+        stream["wsSettings"] = {
+            "path": str(vless.get("wsPath") or "/"),
+            "headers": {"Host": str(entry.get("domain") or host)},
+        }
+    elif transport == "grpc":
+        stream["grpcSettings"] = {"serviceName": str(vless.get("wsPath") or "")}
+    sni = str(vless.get("sni") or entry.get("domain") or "")
+    if security == "tls" and sni:
+        stream["tlsSettings"] = {"serverName": sni}
+
+    outbound = {
+        "protocol": "vless",
+        "settings": {"vnext": [{"address": host, "port": port, "users": [{"id": uuid, "encryption": "none"}]}]},
+        "streamSettings": stream,
+    }
+    profile = _profile_from_core_outbound(outbound)
+    if profile is None:
+        return None
+    profile.name = name
+    profile.source_format = decoded.format_id
+    profile.sni = sni
+    profile.raw = entry
+    return profile
+
+
+def _slipnet_ssh_profile(entry: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    ssh = entry.get("ssh") if isinstance(entry.get("ssh"), dict) else {}
+    host = str(ssh.get("host") or entry.get("domain") or "")
+    port = _to_int(ssh.get("port"), 22)
+    if not host:
+        return None
+    mode = str(entry.get("mode") or "")
+    extra: dict[str, Any] = {"source_entry": entry, "slipnet_mode": mode}
+    if mode in _SLIPNET_TUNNELLED_SSH:
+        extra["note"] = (
+            "SlipNet carries this SSH hop through its own DNS tunnel; connecting directly will not work."
+        )
+    payload = _substitute_payload(str(ssh.get("payload") or ""), target_host=host, target_port=port)
+    return ConnectionProfile(
+        name=name,
+        kind=ConnectionKind.SSH_PAYLOAD,
+        source_format=decoded.format_id,
+        connect_host=host,
+        connect_port=port,
+        payload=payload,
+        username=str(ssh.get("username") or ""),
+        password=str(ssh.get("password") or "") or None,
+        ssh_host=host,
+        ssh_port=port,
+        sni=str(ssh.get("tlsSni") or ""),
+        extra=extra,
+        raw=entry,
+    )
+
+
+def _slipnet_socks_profile(entry: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    socks = entry.get("socks") if isinstance(entry.get("socks"), dict) else {}
+    raw = entry.get("raw") if isinstance(entry.get("raw"), dict) else {}
+    host = str(entry.get("domain") or "")
+    port = _to_int(socks.get("port"), 0) or _to_int(raw.get("tcpListenPort"), 0)
+    if not host or not port:
+        return None
+    return ConnectionProfile(
+        name=name,
+        kind=ConnectionKind.SOCKS_PROXY,
+        source_format=decoded.format_id,
+        connect_host=host,
+        connect_port=port,
+        proxy_username=str(socks.get("username") or ""),
+        proxy_password=str(socks.get("password") or ""),
+        extra={"source_entry": entry, "slipnet_mode": entry.get("mode")},
+        raw=entry,
+    )
+
+
+def _from_slipnet(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    entries = data.get("profiles")
+    if not isinstance(entries, list) or not entries:
+        raise ProfileError("This SlipNet file holds no profiles.")
+
+    profiles: list[ConnectionProfile] = []
+    unsupported: list[str] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
+        mode = str(entry.get("mode") or "")
+        label = str(entry.get("mode_label") or mode or "unknown")
+        name = str(entry.get("name") or entry.get("domain") or f"SlipNet profile {index + 1}")
+
+        profile: ConnectionProfile | None = None
+        if mode == "vless":
+            profile = _slipnet_vless_profile(entry, decoded, name)
+        elif mode == "socks5":
+            profile = _slipnet_socks_profile(entry, decoded, name)
+        elif mode == "ssh" or mode == "naive_ssh" or mode in _SLIPNET_TUNNELLED_SSH:
+            profile = _slipnet_ssh_profile(entry, decoded, name)
+
+        if profile is None:
+            unsupported.append(label)
+            continue
+        profiles.append(profile)
+
+    if not profiles:
+        if unsupported:
+            raise ProfileError(
+                "This SlipNet profile uses "
+                + ", ".join(sorted(set(unsupported)))
+                + ", which TunnelConnect has no way to run. It imports VLESS, SOCKS5 and SSH profiles."
+            )
+        raise ProfileError("This SlipNet profile has no server fields TunnelConnect can use.")
+    return profiles
+
+
+# ---------------------------------------------------------------------------
+# HA Tunnel Plus (.hat / .ha)
+# ---------------------------------------------------------------------------
+
+
+def _from_hat(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    text = data.get("text")
+    if isinstance(text, str) and text.strip():
+        # A .hat that decrypted to text is either a share link or a raw
+        # V2Ray config; the plain-text importer already understands both.
+        return build_profiles_from_text(text)
+
+    config = data.get("config") if isinstance(data.get("config"), dict) else {}
+    profiles: list[ConnectionProfile] = []
+
+    outbounds = config.get("outbounds")
+    if isinstance(outbounds, list):
+        for outbound in outbounds:
+            if not isinstance(outbound, dict):
+                continue
+            protocol = str(outbound.get("protocol", "")).lower()
+            if protocol not in {"vmess", "vless", "trojan"}:
+                continue
+            profile = _profile_from_core_outbound(outbound)
+            if profile is None:
+                continue
+            profile.source_format = decoded.format_id
+            profile.raw = config
+            name = str(config.get("remarks") or outbound.get("tag") or "").strip()
+            if name:
+                profile.name = name
+            profiles.append(profile)
+
+    if not profiles:
+        embedded = _find_embedded_v2ray(config, source_format=decoded.format_id, raw=config)
+        if embedded is not None:
+            profiles.append(embedded)
+
+    if not profiles:
+        ssh_like = any(key in config for key in ("sshHost", "host", "server", "payload", "sshUser", "username"))
+        if ssh_like:
+            raise ProfileError(
+                "This HA Tunnel Plus file decrypted, but it carries the app's own SSH and payload "
+                "fields, which TunnelConnect cannot map without guessing at what each one means. "
+                "Only .hat files that hold an Xray or V2Ray configuration can be used so far."
+            )
+        raise ProfileError(
+            "This HA Tunnel Plus file decrypted, but it holds no server settings TunnelConnect can use."
+        )
+    return profiles
+
+
+# ---------------------------------------------------------------------------
+# NPV Tunnel (.npvs / .npv4)
+# ---------------------------------------------------------------------------
+
+#: NPV Tunnel's own protocol numbering inside ``v2rayProfile.configType``.
+_NPV_CONFIG_TYPES = {1: "vmess", 5: "vless", 6: "trojan", 3: "shadowsocks"}
+
+
+def _npv_stream_settings(profile: dict[str, Any]) -> dict[str, Any]:
+    """Translate an NPV ``v2rayProfile`` transport block into xray streamSettings."""
+    network = str(profile.get("network") or "tcp").strip().lower()
+    security = str(profile.get("security") or "none").strip().lower()
+    stream: dict[str, Any] = {"network": network, "security": security}
+
+    sni = str(profile.get("sni") or "")
+    fingerprint = str(profile.get("fingerPrint") or "")
+    allow_insecure = _to_bool(profile.get("tlsAllowInsecure")) or _to_bool(profile.get("insecure"))
+
+    if security == "tls":
+        tls_settings: dict[str, Any] = {}
+        if sni:
+            tls_settings["serverName"] = sni
+        if fingerprint:
+            tls_settings["fingerprint"] = fingerprint
+        alpn = profile.get("alpn")
+        if isinstance(alpn, str) and alpn:
+            tls_settings["alpn"] = [item.strip() for item in alpn.split(",") if item.strip()]
+        if allow_insecure:
+            tls_settings["allowInsecure"] = True
+        if tls_settings:
+            stream["tlsSettings"] = tls_settings
+    elif security == "reality":
+        reality: dict[str, Any] = {}
+        for source, target in (
+            ("sni", "serverName"),
+            ("publicKey", "publicKey"),
+            ("shortId", "shortId"),
+            ("spiderX", "spiderX"),
+            ("fingerPrint", "fingerprint"),
+        ):
+            value = str(profile.get(source) or "")
+            if value:
+                reality[target] = value
+        if reality:
+            stream["realitySettings"] = reality
+
+    path = str(profile.get("path") or "")
+    host = str(profile.get("host") or "")
+    if network == "ws":
+        ws_settings: dict[str, Any] = {}
+        if path:
+            ws_settings["path"] = path
+        if host:
+            ws_settings["headers"] = {"Host": host}
+        stream["wsSettings"] = ws_settings
+    elif network == "grpc":
+        service = str(profile.get("serviceName") or path or "")
+        grpc_settings: dict[str, Any] = {}
+        if service:
+            grpc_settings["serviceName"] = service
+        mode = str(profile.get("mode") or "")
+        if mode in {"multi", "gun", "guna"}:
+            grpc_settings["multiMode"] = mode == "multi"
+        stream["grpcSettings"] = grpc_settings
+    elif network in {"xhttp", "httpupgrade"}:
+        xhttp: dict[str, Any] = {}
+        if path:
+            xhttp["path"] = path
+        if host:
+            xhttp["host"] = host
+        mode = str(profile.get("xhttpMode") or profile.get("mode") or "")
+        if mode:
+            xhttp["mode"] = mode
+        extra = profile.get("xhttpExtra")
+        if isinstance(extra, str) and extra.strip():
+            with contextlib.suppress(json.JSONDecodeError):
+                xhttp["extra"] = json.loads(extra)
+        stream["xhttpSettings" if network == "xhttp" else "httpupgradeSettings"] = xhttp
+    elif network == "kcp":
+        kcp: dict[str, Any] = {}
+        header_type = str(profile.get("headerType") or "")
+        if header_type and header_type != "none":
+            kcp["header"] = {"type": header_type}
+        seed = str(profile.get("seed") or "")
+        if seed:
+            kcp["seed"] = seed
+        if kcp:
+            stream["kcpSettings"] = kcp
+    elif network in {"tcp", "raw"}:
+        header_type = str(profile.get("headerType") or "")
+        if header_type and header_type != "none":
+            header: dict[str, Any] = {"type": header_type}
+            request: dict[str, Any] = {}
+            if path:
+                request["path"] = [path]
+            if host:
+                request["headers"] = {"Host": [host]}
+            if request:
+                header["request"] = request
+            stream["tcpSettings"] = {"header": header}
+
+    return stream
+
+
+def _npv_outbound(config: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    """Turn one NPV config entry into an xray outbound, plus its protocol name."""
+    profile = config.get("v2rayProfile")
+    if not isinstance(profile, dict):
+        return None, ""
+
+    protocol = _NPV_CONFIG_TYPES.get(_to_int(profile.get("configType"), 0), "")
+    address = str(profile.get("server") or config.get("address") or "")
+    port = _to_int(profile.get("serverPort") or profile.get("port"), 0)
+    if ":" in address and not port:
+        address, port = _split_host_port(address)
+    if not address or not port:
+        return None, protocol
+
+    stream = _npv_stream_settings(profile)
+    password = str(profile.get("password") or "")
+
+    if protocol == "vmess":
+        user = {"id": password, "alterId": _to_int(profile.get("alterId"), 0)}
+        security = str(profile.get("method") or "")
+        if security and security != "none":
+            user["security"] = security
+        outbound = {
+            "protocol": "vmess",
+            "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]},
+            "streamSettings": stream,
+        }
+        return outbound, protocol
+    if protocol == "vless":
+        user = {"id": password, "encryption": str(profile.get("method") or "none")}
+        flow = str(profile.get("flow") or "")
+        if flow:
+            user["flow"] = flow
+        outbound = {
+            "protocol": "vless",
+            "settings": {"vnext": [{"address": address, "port": port, "users": [user]}]},
+            "streamSettings": stream,
+        }
+        return outbound, protocol
+    if protocol == "trojan":
+        outbound = {
+            "protocol": "trojan",
+            "settings": {"servers": [{"address": address, "port": port, "password": password}]},
+            "streamSettings": stream,
+        }
+        return outbound, protocol
+    return None, protocol
+
+
+def _npv_ssh_profile(config: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    """The SSH-through-payload profile an NPV ``sshConfig`` entry describes."""
+    ssh = config.get("sshConfig")
+    if not isinstance(ssh, dict):
+        return None
+    ssh_host = str(ssh.get("sshHost") or "")
+    ssh_port = _to_int(ssh.get("sshPort"), 0)
+    if not ssh_host:
+        return None
+
+    proxy_host, proxy_port = _split_host_port(str(ssh.get("httpProxy") or ""))
+    connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (ssh_host, ssh_port)
+    payload = _substitute_payload(str(ssh.get("payload") or ""), target_host=ssh_host, target_port=ssh_port)
+    password = str(ssh.get("sshPassword") or "")
+    return ConnectionProfile(
+        name=name,
+        kind=ConnectionKind.SSH_PAYLOAD,
+        source_format=decoded.format_id,
+        connect_host=connect_host,
+        connect_port=connect_port,
+        payload=payload,
+        username=str(ssh.get("sshUsername") or ""),
+        password=password or None,
+        ssh_host=ssh_host,
+        ssh_port=ssh_port,
+        sni=str(ssh.get("sni") or ""),
+        extra={
+            "source_entry": config,
+            "sshConfigType": ssh.get("sshConfigType"),
+            "httpProxy": ssh.get("httpProxy"),
+        },
+        raw=config,
+    )
+
+
+def _npv_proxy_profile(config: dict[str, Any], decoded: DecodedConfig, name: str) -> ConnectionProfile | None:
+    """The plain SOCKS/HTTP proxy entry an NPV config can carry instead."""
+    for key, kind in (("socksConfig", ConnectionKind.SOCKS_PROXY), ("httpConfig", ConnectionKind.HTTP_PROXY)):
+        proxy = config.get(key)
+        if not isinstance(proxy, dict):
+            continue
+        host = str(proxy.get("server") or proxy.get("host") or config.get("address") or "")
+        port = _to_int(proxy.get("serverPort") or proxy.get("port"), 0)
+        if ":" in host and not port:
+            host, port = _split_host_port(host)
+        if not host or not port:
+            return None
+        return ConnectionProfile(
+            name=name,
+            kind=kind,
+            source_format=decoded.format_id,
+            connect_host=host,
+            connect_port=port,
+            proxy_username=str(proxy.get("username") or ""),
+            proxy_password=str(proxy.get("password") or ""),
+            extra={"source_entry": config},
+            raw=config,
+        )
+    return None
+
+
+def _from_npvs(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    configs = data.get("configs")
+    profiles: list[ConnectionProfile] = []
+    unsupported: list[str] = []
+    untyped = 0
+
+    if isinstance(configs, list):
+        for index, config in enumerate(configs):
+            if not isinstance(config, dict):
+                continue
+            name = str(config.get("name") or config.get("address") or f"NPV Tunnel profile {index + 1}")
+
+            ssh_profile = _npv_ssh_profile(config, decoded, name)
+            if ssh_profile is not None:
+                profiles.append(ssh_profile)
+                continue
+
+            proxy_profile = _npv_proxy_profile(config, decoded, name)
+            if proxy_profile is not None:
+                profiles.append(proxy_profile)
+                continue
+
+            outbound, protocol = _npv_outbound(config)
+            if outbound is None:
+                if protocol:
+                    unsupported.append(protocol)
+                elif isinstance(config.get("v2rayProfile"), dict):
+                    untyped += 1
+                continue
+            profile = _profile_from_core_outbound(outbound)
+            if profile is None:
+                unsupported.append(protocol or "unknown")
+                continue
+            profile.name = name
+            profile.source_format = decoded.format_id
+            profile.raw = config
+            # REALITY keeps its server name outside tlsSettings, where the
+            # reverse-mapper does not look, so the source entry's SNI wins.
+            source_sni = str(config.get("v2rayProfile", {}).get("sni") or "")
+            if source_sni:
+                profile.sni = source_sni
+            profiles.append(profile)
+
+    if not profiles and isinstance(data.get("links"), list):
+        profiles = build_profiles_from_text("\n".join(str(link) for link in data["links"]))
+
+    if not profiles:
+        if unsupported:
+            raise ProfileError(
+                "This NPV Tunnel config only carries "
+                + ", ".join(sorted(set(unsupported)))
+                + " entries, which TunnelConnect cannot run yet."
+            )
+        if untyped:
+            raise ProfileError(
+                "This NPV Tunnel config carries a V2Ray profile without the protocol number "
+                "(configType) that says whether it is VMess, VLESS, Trojan or Shadowsocks, so it "
+                "cannot be mapped without guessing."
+            )
+        raise ProfileError("This NPV Tunnel config has no server fields TunnelConnect can use.")
+    return profiles
+
+
 
 def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
-    config = decoded.data.get("config", {}) if isinstance(decoded.data, dict) else {}
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    main = data.get("config") if isinstance(data.get("config"), dict) else {}
+    extra = [item for item in (data.get("extra_profiles") or []) if isinstance(item, dict)]
     profiles: list[ConnectionProfile] = []
-    name = str(config.get("name") or "HTTP Custom profile")
+    name = str(main.get("name") or "HTTP Custom profile")
 
     v2ray_profile = None
-    if _to_bool(config.get("v2rayEnabled")):
+    if _to_bool(main.get("v2rayEnabled")):
         v2ray_profile = _try_parse_embedded_v2ray(
-            config.get("v2rayConfig"), source_format=decoded.format_id, raw=decoded.data
+            main.get("v2rayConfig"), source_format=decoded.format_id, raw=decoded.data
         )
     if v2ray_profile is None:
         v2ray_profile = _find_embedded_v2ray(decoded.data, source_format=decoded.format_id, raw=decoded.data)
@@ -417,6 +901,78 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
         v2ray_profile.name = name if name != "HTTP Custom profile" else v2ray_profile.name
         profiles.append(v2ray_profile)
 
+    # One config per profile in the file: a newer .hc can carry several, and
+    # dropping all but the first would lose servers the file asks for. The
+    # first one keeps the older rule exactly - a config with a proxy but no SSH
+    # fields only becomes a proxy profile when nothing else was found - so a
+    # file that produced a profile before produces the same one now.
+    for index, config in enumerate([main, *extra]):
+        profile = _http_custom_connection(config, decoded, proxy_only=index > 0 or not profiles)
+        if profile is not None:
+            profiles.append(profile)
+
+    if not profiles:
+        raise ProfileError("HTTP Custom config has no usable SSH, proxy, or V2Ray fields.")
+    return profiles
+
+
+def _transport_tls(config: dict[str, Any], *, target_host: str = "", target_port: int = 0) -> tuple[bool, str, bool]:
+    """Whether this config asks for TLS, and the name to ask for it with.
+
+    HTTP Custom keeps this in ``connection_settings``: ``methods`` lists what the
+    client may use, and ``SSL`` in that list means the payload and the SSH
+    handshake both travel inside a TLS session. The app ignored it and wrote the
+    payload in the clear, which a TLS endpoint answers with "the plain HTTP
+    request was sent to HTTPS port".
+    """
+    settings = config.get("connection_settings")
+    settings = settings if isinstance(settings, dict) else {}
+    modern = config.get("modern")
+    modern = modern if isinstance(modern, dict) else {}
+    methods = [str(method).strip().lower() for method in (settings.get("methods") or [])]
+    tls = (
+        "ssl" in methods
+        or "tls" in methods
+        or bool(settings.get("tls"))
+        or bool(modern.get("tls"))
+        or str(settings.get("sshTransport", "")).lower() in {"ssl", "tls"}
+    )
+    raw_sni = config.get("sni") or settings.get("sni") or modern.get("sni") or ""
+    if isinstance(raw_sni, str) and "[" in raw_sni:
+        # These fields use the same placeholders as the payload: one of his
+        # configs carries the literal text [host], which is the front host's
+        # name once substituted and looks like a broken JSON array until then.
+        raw_sni = _substitute_payload(raw_sni, target_host=target_host, target_port=target_port)
+    if isinstance(raw_sni, dict):
+        # A parsed field can carry the name inside it.
+        raw_sni = raw_sni.get("sni") or raw_sni.get("host") or raw_sni.get("name") or ""
+    sni = _clean_sni(raw_sni)
+    bypass = bool(settings.get("sslBypass") or config.get("sslBypass"))
+    return tls, sni, bypass
+
+
+def _clean_sni(value: object) -> str:
+    """A name, not a blob.
+
+    A field that arrived as unparsed JSON is text beginning with a brace, and
+    handing that to a TLS session as the server name asks for a name no server
+    answers for. Empty is the honest answer: the connector then asks for the
+    host instead, which is a name that exists.
+    """
+    text = str(value or "").strip()
+    if not text or len(text) > 253:
+        return ""
+    for character in '{}[]"\',; \t\r\n':
+        if character in text:
+            return ""
+    return text
+
+
+def _http_custom_connection(
+    config: dict[str, Any], decoded: DecodedConfig, *, proxy_only: bool = True
+) -> ConnectionProfile | None:
+    """The SSH-through-payload profile a single HTTP Custom config describes."""
+    name = str(config.get("name") or "HTTP Custom profile")
     ssh_field = config.get("sshField", "")
     parsed_ssh = _parse_ssh_field(str(ssh_field)) if ssh_field else None
     proxy_field = str(config.get("proxy", ""))
@@ -426,49 +982,46 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
         ssh_host, ssh_port, username, password = parsed_ssh
         connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (ssh_host, ssh_port)
         payload = _substitute_payload(str(config.get("payload", "")), target_host=ssh_host, target_port=ssh_port)
-        profiles.append(
-            ConnectionProfile(
-                name=name,
-                kind=ConnectionKind.SSH_PAYLOAD,
-                source_format=decoded.format_id,
-                connect_host=connect_host,
-                connect_port=connect_port,
-                payload=payload,
-                username=username,
-                password=password,
-                **_ssh_auth_fields(config),
-                **_ssh_forward_fields(config),
-                ssh_host=ssh_host,
-                ssh_port=ssh_port,
-                sni=str(config.get("sni", "")),
-                extra={
-                    "source_config": config,
-                    "dnsResolver": config.get("dnsResolver"),
-                    "slowDnsEnabled": config.get("slowDnsEnabled"),
-                    "slowDnsServer": config.get("slowDnsServer"),
-                    "slowDnsPublicKey": config.get("slowDnsPublicKey"),
-                    "connectionMode": config.get("connectionMode"),
-                    "udp_helper_command": config.get("udp_helper_command") or config.get("udpHelperCommand"),
-                },
-                raw=decoded.data,
-            )
-        )
-    elif proxy_host and not profiles:
-        profiles.append(
-            ConnectionProfile(
-                name=name,
-                kind=ConnectionKind.SOCKS_PROXY,
-                source_format=decoded.format_id,
-                connect_host=proxy_host,
-                connect_port=proxy_port,
-                extra={"source_config": config, "connectionMode": config.get("connectionMode")},
-                raw=decoded.data,
-            )
+        tls, sni, ssl_bypass = _transport_tls(config, target_host=ssh_host, target_port=ssh_port)
+        return ConnectionProfile(
+            name=name,
+            kind=ConnectionKind.SSH_PAYLOAD,
+            source_format=decoded.format_id,
+            connect_host=connect_host,
+            connect_port=connect_port,
+            payload=payload,
+            username=username,
+            password=password,
+            **_ssh_auth_fields(config),
+            **_ssh_forward_fields(config),
+            ssh_host=ssh_host,
+            ssh_port=ssh_port,
+            tls=tls,
+            sni=sni,
+            extra={
+                "source_config": config,
+                "ssl_bypass": ssl_bypass,
+                "dnsResolver": config.get("dnsResolver"),
+                "slowDnsEnabled": config.get("slowDnsEnabled"),
+                "slowDnsServer": config.get("slowDnsServer"),
+                "slowDnsPublicKey": config.get("slowDnsPublicKey"),
+                "connectionMode": config.get("connectionMode"),
+                "udp_helper_command": config.get("udp_helper_command") or config.get("udpHelperCommand"),
+            },
+            raw=decoded.data,
         )
 
-    if not profiles:
-        raise ProfileError("HTTP Custom config has no usable SSH, proxy, or V2Ray fields.")
-    return profiles
+    if proxy_host and proxy_only:
+        return ConnectionProfile(
+            name=name,
+            kind=ConnectionKind.SOCKS_PROXY,
+            source_format=decoded.format_id,
+            connect_host=proxy_host,
+            connect_port=proxy_port,
+            extra={"source_config": config, "connectionMode": config.get("connectionMode")},
+            raw=decoded.data,
+        )
+    return None
 
 
 def _ssc_item_to_outbound(item: dict[str, Any], kind: ConnectionKind) -> dict[str, Any]:
@@ -782,12 +1335,15 @@ def _sanitize_dark_tunnel_v2ray(config: dict[str, Any]) -> dict[str, Any]:
 _ALIASES: dict[str, tuple[str, ...]] = {
     "host": ("sshhost", "host", "hostname", "address", "server", "addr"),
     "port": ("sshport", "port", "serverport"),
-    "proxy_host": ("proxyhost", "frontinghost"),
-    "proxy_port": ("proxyport",),
+    # HTTP Injector calls the front host "remoteProxy", and it is a host:port
+    # pair in one string; the split happens where the profile is built.
+    "proxy_host": ("proxyhost", "frontinghost", "remoteproxy"),
+    "proxy_port": ("proxyport", "remoteproxyport"),
     "username": ("sshusername", "username", "user"),
     "password": ("sshpassword", "password", "pass"),
     "payload": ("payload", "injectpayload", "httppayload", "sshpayload"),
-    "sni": ("sni", "servername"),
+    # "sniHostname" is the same decoy name the other formats call sni.
+    "sni": ("sni", "servername", "snihostname"),
 }
 
 
@@ -827,6 +1383,11 @@ def _from_generic_scan(decoded: DecodedConfig) -> list[ConnectionProfile]:
 
     proxy_host = str(found.get("proxy_host", ""))
     proxy_port = _to_int(found.get("proxy_port"), 0)
+    if proxy_host and ":" in proxy_host and not proxy_port:
+        # "front.example:80" in one field, which is how HTTP Injector writes it.
+        head, _, tail = proxy_host.partition(":")
+        if tail.isdigit():
+            proxy_host, proxy_port = head, int(tail)
     connect_host, connect_port = (proxy_host, proxy_port) if proxy_host else (host, port)
     payload = _substitute_payload(str(found.get("payload", "")), target_host=host, target_port=port)
 
@@ -849,11 +1410,108 @@ def _from_generic_scan(decoded: DecodedConfig) -> list[ConnectionProfile]:
     ]
 
 
+def _from_tls(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    """A TLS Tunnel record: an SSH server with a payload, optionally via a proxy.
+
+    The record names a "private server" (the SSH endpoint the payload reaches)
+    and, when the proxy switch is on, a front host to connect to instead. The
+    fields this mapping does not use are kept in ``extra["unmapped_fields"]``
+    rather than dropped, so the details view shows what the file asked for even
+    when the connector cannot act on it yet.
+    """
+    values = decoded.data.get("values")
+    if not isinstance(values, dict):
+        raise ProfileError("TLS Tunnel config has no fields this app can read.")
+
+    def text(name: str) -> str:
+        return str(values.get(name) or "").strip()
+
+    def flag(name: str) -> bool:
+        return values.get(name) is True
+
+    ssh_host = text("sshHost")
+    ssh_port = _to_int(text("sshPort"), 22)
+    proxy_host = text("proxyHost")
+    proxy_port = _to_int(text("proxyPort"), 0)
+    payload = text("payload") if flag("usePayload") else ""
+
+    used = {
+        "tag", "server", "port", "sshServer", "sshUser", "sshPassword", "sshHost",
+        "portSpec", "customPort", "sshPort", "usePayload", "payload", "useSni",
+        "sniHost", "useProxy", "proxyHost", "proxyPort",
+    }
+    unmapped = {name: value for name, value in values.items() if name not in used}
+
+    if ssh_host:
+        behind_proxy = flag("useProxy") and bool(proxy_host)
+        connect_host = proxy_host if behind_proxy else ssh_host
+        connect_port = proxy_port if behind_proxy else ssh_port
+        return [
+            ConnectionProfile(
+                name=f"TLS · {connect_host}:{connect_port}",
+                kind=ConnectionKind.SSH_PAYLOAD,
+                source_format=decoded.format_id,
+                connect_host=connect_host,
+                connect_port=connect_port,
+                payload=_substitute_payload(payload, target_host=ssh_host, target_port=ssh_port),
+                username=text("sshUser"),
+                password=text("sshPassword") or None,
+                ssh_host=ssh_host,
+                ssh_port=ssh_port,
+                sni=text("sniHost") if flag("useSni") else "",
+                extra={
+                    "source_config": values,
+                    "unmapped_fields": unmapped,
+                    "tls_tag": decoded.data.get("tag"),
+                    "tls_tag_label": decoded.data.get("tag_label"),
+                    "extra_fields": decoded.data.get("extra_fields") or {},
+                    "key_index": decoded.data.get("key_index"),
+                    "behind_proxy": behind_proxy,
+                },
+                raw=decoded.data,
+            )
+        ]
+
+    if proxy_host and proxy_port:
+        return [
+            ConnectionProfile(
+                name=f"TLS · proxy {proxy_host}:{proxy_port}",
+                kind=ConnectionKind.SOCKS_PROXY,
+                source_format=decoded.format_id,
+                connect_host=proxy_host,
+                connect_port=proxy_port,
+                extra={
+                    "source_config": values,
+                    "unmapped_fields": unmapped,
+                    "tls_tag": decoded.data.get("tag"),
+                    "key_index": decoded.data.get("key_index"),
+                },
+                raw=decoded.data,
+            )
+        ]
+
+    raise ProfileError(
+        "TLS Tunnel config has no SSH host or proxy to connect through; "
+        "the decoded fields are shown in the log."
+    )
+
+
 _BUILDERS = {
     "http_custom": _from_http_custom,
+    "hat": _from_hat,
+    "npvs": _from_npvs,
+    "slipnet": _from_slipnet,
     "ssc": _from_ssc,
     "dark_tunnel": _from_dark_tunnel,
+    "tls": _from_tls,
 }
+
+
+#: Formats the codec can read that this app does not import. Soar is WhiteDNS's
+#: own DNS tunnel: nothing here speaks it, so a profile built from one could only
+#: ever fail at connect time. The decoder stays in tunnelcodec, where the codec's
+#: own tools can read it; this app behaves as if the file were not a config.
+NOT_IMPORTED_FORMATS = frozenset({"soar"})
 
 
 def build_profiles(decoded: DecodedConfig) -> list[ConnectionProfile]:
@@ -869,6 +1527,11 @@ def build_profiles(decoded: DecodedConfig) -> list[ConnectionProfile]:
     Raises:
         ProfileError: No connection-relevant fields could be identified.
     """
+    if decoded.format_id in NOT_IMPORTED_FORMATS:
+        # Refused before any builder or scan sees it, and without naming a format
+        # the app does not offer.
+        raise ProfileError("TunnelConnect does not import this kind of config file.")
+
     builder = _BUILDERS.get(decoded.format_id, _from_generic_scan)
     return builder(decoded)
 

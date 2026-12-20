@@ -6,16 +6,20 @@ external editor of state.json), drops profiles that vanished from disk
 (deleted externally), and never resurrects profiles deleted in the UI
 (deletions are recorded as bounded tombstones keyed like
 :func:`profile_key`). A cross-process advisory lock keeps the
-read-merge-write cycle atomic between instances.
+read-merge-write cycle atomic between instances on POSIX; Windows has no
+``fcntl``, so there the lock is in-process only and the single-instance guard is
+what keeps two windows apart.
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import tempfile
 import threading
+import time
 from collections.abc import Iterable
 from dataclasses import asdict
 from pathlib import Path
@@ -37,7 +41,52 @@ _THREAD_LOCK = threading.Lock()
 
 
 def profile_key(profile: ConnectionProfile) -> str:
-    """Stable identity used for deduplication, merging, and tombstones."""
+    """Stable identity used for deduplication, merging, and tombstones.
+
+    Everything that changes what the connector does belongs in here. The payload
+    and the SSH credentials do: an HTTP Custom config is a server *plus* a
+    payload, so two of them against one server are two configs. Keying on the
+    server alone merged them and dropped the second without a word.
+    """
+    values = (
+        profile.kind.value,
+        profile.connect_host,
+        str(profile.connect_port),
+        profile.ssh_host,
+        str(profile.ssh_port),
+        profile.username,
+        profile.password or "",
+        profile.private_key,
+        profile.payload,
+        profile.uuid,
+        profile.password_trojan,
+        profile.network,
+        profile.path,
+        profile.host_header,
+        str(profile.tls),
+        profile.sni,
+        # The core config is what the connector will actually run. Two profiles
+        # that differ only there - one verifying the server's certificate and one
+        # not, say - are two configs, and merging them silently kept whichever
+        # arrived first.
+        _core_config_digest(profile.core_config),
+    )
+    return "|".join(values)
+
+
+def _core_config_digest(core_config: object) -> str:
+    """A stable digest of a profile's core config, empty when it has none."""
+    if not core_config:
+        return ""
+    try:
+        payload = json.dumps(core_config, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return repr(core_config)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+
+
+def legacy_profile_key(profile: ConnectionProfile) -> str:
+    """The identity older builds wrote, kept so their tombstones still match."""
     values = (
         profile.kind.value,
         profile.connect_host,
@@ -54,6 +103,11 @@ def profile_key(profile: ConnectionProfile) -> str:
         profile.sni,
     )
     return "|".join(values)
+
+
+def profile_keys(profile: ConnectionProfile) -> tuple[str, str]:
+    """Both forms of this profile's key: the current one and the older one."""
+    return (profile_key(profile), legacy_profile_key(profile))
 
 
 # Backward-compatible alias for older callers of the private name.
@@ -85,6 +139,42 @@ def _from_jsonable(data: dict[str, Any]) -> ConnectionProfile:
     values = dict(data)
     values["kind"] = ConnectionKind(values["kind"])
     return ConnectionProfile(**values)
+
+
+#: The marker a profile bundle carries, so importing one is not a guess.
+BUNDLE_MARKER = "tunnelconnect.profiles"
+
+
+def profiles_to_bundle(profiles: list[ConnectionProfile]) -> dict[str, Any]:
+    """A profile bundle: the app's own profiles, in the app's own shape.
+
+    Share links cannot carry everything a profile can hold (an SSH payload, a
+    jump host), so the manager exports what the app actually stores rather than
+    something lossier that happens to look standard.
+    """
+    return {
+        "schema": BUNDLE_MARKER,
+        "version": _STATE_VERSION,
+        "profiles": [_to_jsonable(profile) for profile in profiles],
+    }
+
+
+def profiles_from_bundle(payload: Any) -> list[ConnectionProfile]:
+    """The profiles in a bundle, skipping any entry this build cannot read."""
+    if not isinstance(payload, dict) or payload.get("schema") != BUNDLE_MARKER:
+        return []
+    items = payload.get("profiles")
+    if not isinstance(items, list):
+        return []
+    profiles: list[ConnectionProfile] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            profiles.append(_from_jsonable(item))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return profiles
 
 
 def load_state() -> dict[str, Any]:
@@ -132,6 +222,28 @@ def _exclusive_lock():
             handle.close()
 
 
+#: A rename over the state file is retried this many times, this far apart. On
+#: Windows a rename fails while another process has the target open, and the
+#: ones that do that here are not ours: a virus scanner reading the file it just
+#: saw written, or a backup agent. The temporary file is complete before the
+#: rename, so a retry costs a few milliseconds and losing the write costs the
+#: whole profile list.
+_REPLACE_ATTEMPTS = 6
+_REPLACE_DELAY_SECONDS = 0.05
+
+
+def _replace_with_retry(temporary: str, target: Path) -> None:
+    """``os.replace``, waiting out a momentary lock on the target."""
+    for attempt in range(_REPLACE_ATTEMPTS):
+        try:
+            os.replace(temporary, target)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_ATTEMPTS - 1:
+                raise
+            time.sleep(_REPLACE_DELAY_SECONDS)
+
+
 def _write_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile], deleted: list[str]) -> None:
     payload = {
         "version": _STATE_VERSION,
@@ -150,7 +262,7 @@ def _write_state(*, settings: dict[str, Any], profiles: list[ConnectionProfile],
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, indent=2)
             handle.write("\n")
-        os.replace(temporary, _STATE_PATH)
+        _replace_with_retry(temporary, _STATE_PATH)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
@@ -200,20 +312,21 @@ def save_state_merged(
         merged: list[ConnectionProfile] = []
         merged_keys: set[str] = set()
         for profile in profiles:
-            key = profile_key(profile)
-            if key in tombstones:
+            keys = profile_keys(profile)
+            key = keys[0]
+            if any(candidate in tombstones for candidate in keys):
                 continue
-            if known_keys is not None and key in known_keys and key not in disk_keys:
+            if known_keys is not None and any(c in known_keys for c in keys) and not any(c in disk_keys for c in keys):
                 # Present in memory, was on disk, now gone: deleted externally.
-                tombstones.add(key)
+                tombstones.update(keys)
                 continue
             merged.append(profile)
-            merged_keys.add(key)
+            merged_keys.update(keys)
         for profile in disk_profiles:
-            key = profile_key(profile)
-            if key not in merged_keys and key not in tombstones:
+            keys = profile_keys(profile)
+            if not any(c in merged_keys for c in keys) and not any(c in tombstones for c in keys):
                 merged.append(profile)
-                merged_keys.add(key)
+                merged_keys.update(keys)
 
         _write_state(
             settings=settings,

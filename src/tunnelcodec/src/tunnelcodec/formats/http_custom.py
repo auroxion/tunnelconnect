@@ -12,6 +12,7 @@ would be, and are required to parse the format at all.
 
 from __future__ import annotations
 
+import ast
 import base64
 import contextlib
 import hashlib
@@ -25,6 +26,7 @@ from Crypto.Cipher import AES, ChaCha20
 from Crypto.Util.Padding import unpad
 
 from tunnelcodec.exceptions import DecodingError
+from tunnelcodec.formats import http_custom_hcx4
 from tunnelcodec.formats.base import DecodedConfig, FormatDecoder
 
 _CHACHA_KEYS: list[bytes] = [
@@ -143,6 +145,52 @@ def _decrypt_braille(ciphertext: str) -> str:
         ).decode("utf-8")
     except ValueError:
         return ciphertext
+
+
+def _lenient_json(text: str) -> Any:
+    """Repair the shapes these fields arrive in when plain JSON will not do.
+
+    Some builds write a Python repr instead of JSON, and some leave a byte or two
+    after the object. Both are recoverable, and recovering them matters for the
+    fields that carry a name: an SNI that cannot be read is a TLS session that
+    cannot be opened.
+    """
+    try:
+        return ast.literal_eval(text)
+    except (ValueError, SyntaxError):
+        pass
+    for closing in ("}", "]"):
+        end = text.rfind(closing)
+        if end > 0:
+            try:
+                return json.loads(text[: end + 1])
+            except ValueError:
+                continue
+    raise ValueError("not JSON")
+
+
+_PLACEHOLDER = re.compile(r"^\[[a-zA-Z_][a-zA-Z0-9_]*\]$")
+
+
+def _json_field(value: str, label: str, warnings: list[str]) -> Any:
+    """Parse a field that looks like JSON, and say what happened when it does not."""
+    if not value.startswith(("{", "[")):
+        return value
+    if _PLACEHOLDER.match(value):
+        # A placeholder such as [host], not a broken array: it is substituted
+        # later, and warning about it sends the reader after a fault that is
+        # not there.
+        return value
+    for attempt in (json.loads, _lenient_json):
+        try:
+            return attempt(value)
+        except (ValueError, SyntaxError, TypeError):
+            continue
+    warnings.append(
+        f"Field '{label}' looked like JSON but failed to parse; it was kept as text, "
+        "so anything that needed a value out of it is missing."
+    )
+    return value
 
 
 def _process_credentials(raw_value: str, is_ssh: bool = False) -> str:
@@ -276,7 +324,7 @@ def _unwrap_outer_hex(data: bytes) -> str | None:
     latin = _latin_bytes(data)
     key = bytes.fromhex(_ENTRY_XOR_KEY_HEX)
     key_len = len(key)
-    for cut in range(0, 9):
+    for cut in range(9):
         body = latin[: len(latin) - cut] if cut else latin
         if not body:
             continue
@@ -449,11 +497,7 @@ def _decode_verified(outer: dict[str, Any], format_id: str, format_label: str) -
             continue
         if isinstance(value, str):
             value = value.replace(_FIELD_MARKER, "")
-            if value.startswith(("{", "[")):
-                try:
-                    value = json.loads(value)
-                except json.JSONDecodeError:
-                    warnings.append(f"Field '{label}' looked like JSON but failed to parse.")
+            value = _json_field(value, label, warnings)
         if isinstance(value, str) and _is_hex(value):
             # A record that did not authenticate stays opaque; do not emit it.
             warnings.append(f"Field '{label}' could not be decrypted.")
@@ -499,7 +543,7 @@ def _hccfg_manifest(data: bytes) -> dict[str, Any] | None:
     for candidate in (data, latin):
         if len(candidate) < _HCCFG_NONCE_BYTES + _HCCFG_TAG_BYTES + 2:
             continue
-        for cut in range(0, 9):
+        for cut in range(9):
             body = candidate[: len(candidate) - cut] if cut else candidate
             if len(body) <= _HCCFG_NONCE_BYTES + _HCCFG_TAG_BYTES:
                 continue
@@ -709,6 +753,13 @@ class HttpCustomFormat(FormatDecoder):
         if modern is not None:
             return modern
 
+        # The newest generation (builds 899, 934 and 942) is a different
+        # container again, and says so with its own error when it opens but
+        # cannot be read - a password-protected file, say.
+        newest = http_custom_hcx4.decode(data)
+        if newest is not None:
+            return newest
+
         raise DecodingError("Could not recover the outer payload envelope.", format_name=self.format_id)
 
     def _decode_legacy_shell(self, outer: dict[str, Any]) -> DecodedConfig:
@@ -799,11 +850,7 @@ class HttpCustomFormat(FormatDecoder):
                 value = value.replace(
                     "88a05e8772eac3e5703e0cd26c6e6f23de72fb09f7ee5a43283d1681f19d", ""
                 )
-                if value.startswith(("{", "[")):
-                    try:
-                        value = json.loads(value)
-                    except json.JSONDecodeError:
-                        warnings.append(f"Field '{label}' looked like JSON but failed to parse.")
+                value = _json_field(value, label, warnings)
 
             if isinstance(value, str) and _is_hex(value):
                 continue

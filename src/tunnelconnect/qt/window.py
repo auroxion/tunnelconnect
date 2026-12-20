@@ -11,6 +11,8 @@ import logging
 import os
 import sys
 
+from collections.abc import Sequence
+
 from PySide6.QtCore import QUrl, QPoint, QRectF, Qt, QTimer
 from PySide6.QtGui import QDesktopServices, QAction, QGuiApplication, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (
@@ -28,9 +30,12 @@ from PySide6.QtWidgets import (
 )
 
 from tunnelconnect import __version__ as app_version
-from tunnelconnect import retry
+from tunnelconnect import i18n
+from tunnelconnect import opening, retry, traffic, update
 from tunnelconnect.qt import paint, theme
+from tunnelconnect.qt.licenses_view import LicensesDialog
 from tunnelconnect.qt.icons import app_icon_pixmap
+from tunnelconnect.qt.profiles import ProfileManager
 from tunnelconnect.qt.session import (
     SessionController,
     describe_prerequisites,
@@ -44,6 +49,7 @@ from tunnelconnect.qt.widgets import (
     ProfileDropdown,
     RowButton,
     StatusBlock,
+    TrafficReadout,
 )
 
 #: The credit line and where it links. No personal name is stored here: the
@@ -85,6 +91,9 @@ class MainPage(QWidget):
         self.disc = DiscButton(self)
         self.disc.move(theme.DISC_X - DiscButton.INSET, theme.DISC_Y - theme.HEADER_H - DiscButton.INSET)
 
+        self.traffic = TrafficReadout(self)
+        self.traffic.move(theme.STATUS_X, theme.TRAFFIC_Y - theme.HEADER_H)
+
         self.status = StatusBlock(self)
         self.status.move(theme.STATUS_X, theme.STATUS_Y - theme.HEADER_H)
 
@@ -103,9 +112,9 @@ class AboutPage(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setFixedSize(theme.W, theme.PAGE_H)
-        self.details_row = RowButton("Details", self)
+        self.details_row = RowButton(i18n.tr("Details"), self)
         self.details_row.move(20, 300 - theme.HEADER_H)
-        self.legal_row = RowButton("Legal", self)
+        self.legal_row = RowButton(i18n.tr("Legal"), self)
         self.legal_row.move(20, 358 - theme.HEADER_H)
 
     #: The credit line's box in page coordinates, so a click can be matched to it.
@@ -148,7 +157,7 @@ class LogWindow(QDialog):
 
     def __init__(self, controller: SessionController, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("TunnelConnect logs")
+        self.setWindowTitle(i18n.tr("TunnelConnect logs"))
         self.setFixedSize(460, 320)
         self.setStyleSheet(f"QDialog {{ background: {theme.BODY}; }}")
         layout = QVBoxLayout(self)
@@ -166,9 +175,9 @@ class LogWindow(QDialog):
         self._controller = controller
         self.text.setPlainText("\n".join(controller.log_history))
 
-        copy = QPushButton("Copy", self)
+        copy = QPushButton(i18n.tr("Copy"), self)
         copy.clicked.connect(self._copy)
-        close = QPushButton("Close", self)
+        close = QPushButton(i18n.tr("Close"), self)
         close.clicked.connect(self.close)
         for button in (copy, close):
             button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -206,8 +215,16 @@ class MainWindow(QWidget):
             self.controller.blocked_reason = blocked_reason
         self._state = "ready"
         self._facts = ""
+        self._last_latency = 0.0
+        self._last_short = ""
+        self._last_detail = ""
         self._quitting = False
         self._log_window: LogWindow | None = None
+        self._profiles_window: ProfileManager | None = None
+        self._traffic_meter = traffic.TrafficMeter()
+        self._traffic_timer = QTimer(self)
+        self._traffic_timer.setInterval(int(traffic.SAMPLE_SECONDS * 1000))
+        self._traffic_timer.timeout.connect(self._tick_traffic)
 
         self.header = HeaderBar(self)
         self.header.move(0, 0)
@@ -222,6 +239,7 @@ class MainWindow(QWidget):
         self.dropdown = self.main_page.dropdown
         self.disc = self.main_page.disc
         self.status = self.main_page.status
+        self.traffic = self.main_page.traffic
 
         self.header.menu_clicked.connect(self._on_menu)
         self.header.logs_clicked.connect(self._show_logs)
@@ -240,6 +258,7 @@ class MainWindow(QWidget):
         self.controller.failed.connect(self._on_failed)
         self.controller.reconnecting.connect(self._on_reconnecting)
         self.controller.profiles_changed.connect(self._sync_profiles)
+        self.controller.load_failed.connect(self._on_load_failed)
         self.controller.log.connect(self._on_log)
 
         shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
@@ -293,8 +312,32 @@ class MainWindow(QWidget):
 
     def _render(self, state: str, word: str, detail: str, detail_color: str = theme.SUB) -> None:
         self._state = state
+        self._last_detail = detail
         self.disc.set_state(state)
         self.status.set_status(word, detail, self._word_color(state), detail_color)
+        # The traffic line belongs to a tunnel that is up: it starts when the
+        # tunnel does and goes away with it, so an idle window is unchanged.
+        if state == "connected":
+            self._start_traffic()
+        else:
+            self._stop_traffic()
+
+    def _start_traffic(self) -> None:
+        if not self._traffic_timer.isActive():
+            self._traffic_meter.start()
+            self.traffic.set_sample(None)
+            self.traffic.setVisible(True)
+            self._traffic_timer.start()
+
+    def _stop_traffic(self) -> None:
+        if self._traffic_timer.isActive():
+            self._traffic_timer.stop()
+        self._traffic_meter.stop()
+        if self.traffic.isVisible():
+            self.traffic.setVisible(False)
+
+    def _tick_traffic(self) -> None:
+        self.traffic.set_sample(self._traffic_meter.sample())
 
     def _word_color(self, state: str) -> str:
         return {
@@ -309,19 +352,29 @@ class MainWindow(QWidget):
             return
         self._facts = detail or facts_line(self.controller.current())
         if self.controller.blocked_reason:
-            self._render("ready", "Limited", self.controller.blocked_reason, theme.FAIL_DETAIL)
+            self._render("ready", i18n.tr("Limited"), self.controller.blocked_reason, theme.FAIL_DETAIL)
             return
-        self._render("ready", "Ready", self._facts)
+        self._render("ready", i18n.tr("Ready"), self._facts)
 
     def _on_stage(self, text: str) -> None:
         if text == "disconnecting":
-            self._render("connecting", "Disconnecting", self._facts or facts_line(self.controller.current()))
+            self._render("connecting", i18n.tr("Disconnecting"),
+                         self._facts or facts_line(self.controller.current()))
             return
-        self._render("connecting", "Connecting", text)
+        self._render("connecting", i18n.tr("Connecting"), text)
 
     def _on_connected(self, latency_ms: float) -> None:
+        self._last_latency = latency_ms
         self._facts = facts_line(self.controller.current())
-        word = f"Connected · {latency_ms:.0f} ms · healthy" if latency_ms else "Connected · healthy"
+        healthy = i18n.tr("healthy")
+        connected = i18n.tr("Connected")
+        # The latency is Latin digits and a Latin unit: pinned left-to-right so
+        # an Arabic status line does not reorder it into "ms 42". Left-to-right
+        # languages get no marks at all, so their text stays exactly as written.
+        measured = f"{latency_ms:.0f} ms"
+        if i18n.is_rtl():
+            measured = f"\u202a{measured}\u202c"
+        word = f"{connected} · {measured} · {healthy}" if latency_ms else f"{connected} · {healthy}"
         self._render("connected", word, self._facts)
 
     def _on_reconnecting(self, attempt: int, reason: str) -> None:
@@ -339,20 +392,21 @@ class MainWindow(QWidget):
                 self.activateWindow()
             self._render(
                 "connecting",
-                f"Still reconnecting · attempt {attempt}",
+                f"{i18n.tr('Still reconnecting')} · {attempt}",
                 "internet stays blocked until it connects or you disconnect · " + reason,
                 theme.FAIL_DETAIL,
             )
             return
-        self._render("connecting", f"Reconnecting · attempt {attempt}", reason)
+        self._render("connecting", f"{i18n.tr('Reconnecting')} · {attempt}", reason)
 
     def _on_failed(self, short: str, reason: str) -> None:
+        self._last_short = short
         if not self.isVisible():
             # A tunnel that breaks while the window is hidden has to say so.
             self.show()
             self.raise_()
             self.activateWindow()
-        self._render("failed", f"Failed · {short}", reason, theme.FAIL_DETAIL)
+        self._render("failed", f"{i18n.tr('Failed')} · {short}", reason, theme.FAIL_DETAIL)
 
     def _on_log(self, line: str) -> None:
         if self._log_window is not None:
@@ -375,17 +429,23 @@ class MainWindow(QWidget):
         in the header to reach it.
         """
         menu = self._new_menu()
-        import_action = QAction("Import config…", menu)
+        import_action = QAction(i18n.tr("Import config…"), menu)
         import_action.triggered.connect(self._import_config)
         menu.addAction(import_action)
-        paste_action = QAction("Paste config", menu)
+        paste_action = QAction(i18n.tr("Paste config"), menu)
         paste_action.triggered.connect(self._paste_config)
         menu.addAction(paste_action)
         if self.controller.current() is not None:
-            delete_action = QAction("Delete config…", menu)
+            delete_action = QAction(i18n.tr("Delete config…"), menu)
             delete_action.setEnabled(self.controller.can_delete())
             delete_action.triggered.connect(self._delete_current_config)
             menu.addAction(delete_action)
+        # The manager exists for what one profile at a time cannot do: import a
+        # folder, export, ping, sort, delete the ones that stopped answering.
+        # Until this line there was no way to open it at all.
+        profiles_action = QAction(f"{i18n.tr('Profiles')}…", menu)
+        profiles_action.triggered.connect(self._show_profiles)
+        menu.addAction(profiles_action)
         menu.addSeparator()
 
         if self.controller.is_active():
@@ -396,7 +456,7 @@ class MainWindow(QWidget):
             connect_action = QAction("Connect", menu)
             connect_action.triggered.connect(self.controller.connect)
             menu.addAction(connect_action)
-        copy_action = QAction("Copy logs", menu)
+        copy_action = QAction(i18n.tr("Copy logs"), menu)
         copy_action.triggered.connect(self._copy_logs)
         menu.addAction(copy_action)
         minimize_action = QAction("Minimize", menu)
@@ -404,13 +464,112 @@ class MainWindow(QWidget):
         menu.addAction(minimize_action)
         menu.addSeparator()
 
-        about_action = QAction("About", menu)
+        about_action = QAction(i18n.tr("About"), menu)
         about_action.triggered.connect(self._show_about)
         menu.addAction(about_action)
-        quit_action = QAction("Quit", menu)
+        # The off switch for the update check. On by default; when it is off,
+        # nothing is asked and nothing is downloaded.
+        updates_action = QAction(i18n.tr("Check for updates"), menu)
+        updates_action.setCheckable(True)
+        updates_action.setChecked(bool(self.controller.setting(update.SETTING_ENABLED, True)))
+        updates_action.toggled.connect(self._set_update_checking)
+        menu.addAction(updates_action)
+        language_menu = menu.addMenu(i18n.tr("Language"))
+        for code, name in i18n.languages().items():
+            language_action = QAction(name, language_menu)
+            language_action.setCheckable(True)
+            language_action.setChecked(code == i18n.current())
+            language_action.triggered.connect(lambda _checked=False, chosen=code: self._set_language(chosen))
+            language_menu.addAction(language_action)
+        quit_action = QAction(i18n.tr("Quit"), menu)
         quit_action.triggered.connect(self.quit_app)
         menu.addAction(quit_action)
         return menu
+
+    # -- language -------------------------------------------------------------
+
+    def _set_language(self, code: str) -> None:
+        i18n.set_language(code)
+        self.controller.set_setting(i18n.SETTING, i18n.current())
+        self._apply_language()
+        self.controller.log_line(f"language: {i18n.current()}")
+
+    def _apply_language(self) -> None:
+        """Mirror the window and say everything again in the chosen language."""
+        rtl = i18n.is_rtl()
+        QApplication.setLayoutDirection(
+            Qt.LayoutDirection.RightToLeft if rtl else Qt.LayoutDirection.LeftToRight
+        )
+        self.header.apply_direction()
+        # The manager builds its own labels once, in the language it opened in.
+        # Dropping it here means the next open speaks the new one rather than
+        # sitting there half translated.
+        if self._profiles_window is not None:
+            self._profiles_window.close()
+            self._profiles_window = None
+        self._relabel()
+        self.update()
+
+    def _relabel(self) -> None:
+        """Re-render the state it is in, with the words of the new language."""
+        if self._state == "connected":
+            self._on_connected(self._last_latency)
+            return
+        if self._state == "ready":
+            self._on_ready(self._facts)
+            return
+        if self._state == "failed":
+            self._render("failed", f"{i18n.tr('Failed')} · {self._last_short}",
+                         self._last_detail, theme.FAIL_DETAIL)
+            return
+        self._render("connecting", i18n.tr("Connecting"), self._last_detail)
+
+    def ask_language_once(self) -> None:
+        """Ask which language to use the first time, and only the first time.
+
+        Skipping it (Escape, or closing the box) keeps whatever the desktop
+        speaks when that is one of the four, and English otherwise, so a person
+        who dismisses the question still gets a window they can read.
+        """
+        if self.controller.setting(i18n.SETTING):
+            i18n.set_language(str(self.controller.setting(i18n.SETTING)))
+            self._apply_language()
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(i18n.tr("Choose your language"))
+        dialog.setFixedSize(300, 240)
+        dialog.setStyleSheet(f"QDialog {{ background: {theme.BODY}; }}")
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(18, 18, 18, 18)
+        heading = QLabel(i18n.tr("Choose your language"), dialog)
+        heading.setFont(theme.font(13, 600))
+        heading.setStyleSheet(f"color: {theme.TEXT};")
+        layout.addWidget(heading)
+        hint = QLabel(i18n.tr("You can change this later from the menu."), dialog)
+        hint.setWordWrap(True)
+        hint.setFont(theme.font(11, 400))
+        hint.setStyleSheet(f"color: {theme.DIM};")
+        layout.addWidget(hint)
+
+        chosen = {"code": i18n.system_default()}
+        for code, name in i18n.languages().items():
+            button = QPushButton(name, dialog)
+            button.setStyleSheet(
+                f"QPushButton {{ background: {theme.BTN}; color: {theme.TEXT}; border: 1px solid {theme.LINE};"
+                f" border-radius: 8px; padding: 7px 12px; text-align: center; }}"
+                f"QPushButton:hover {{ background: {theme.BTN_HOVER}; }}"
+            )
+            button.clicked.connect(lambda _checked=False, picked=code: (chosen.update(code=picked),
+                                                                       dialog.accept()))
+            layout.addWidget(button)
+        layout.addStretch(1)
+        dialog.exec()
+        self._set_language(chosen["code"])
+
+    def _set_update_checking(self, enabled: bool) -> None:
+        self.controller.set_setting(update.SETTING_ENABLED, enabled)
+        self.controller.log_line(f"update check {'on' if enabled else 'off'}")
 
     def _on_menu(self) -> None:
         if self.stack.currentIndex() == 1:
@@ -422,10 +581,39 @@ class MainWindow(QWidget):
         QGuiApplication.clipboard().setText("\n".join(self.controller.log_history))
 
     def _import_config(self) -> None:
-        paths, _filter = QFileDialog.getOpenFileNames(self, "Import config", "",
-                                                      "Tunnel configs (*.hc *.ehi *.npvt *.ssc *.dark *.nm *.json *.txt);;All files (*)")
+        paths, _filter = QFileDialog.getOpenFileNames(self, i18n.tr("Import config"), "", opening.FILE_DIALOG_FILTER)
         if paths:
             self.controller.load_files(paths)
+
+    def open_configs(self, paths: Sequence[str]) -> None:
+        """Import configs the app was handed instead of having them dragged in.
+
+        A ``.tls`` double-clicked in Explorer, picked from "Open with", or given
+        to a second launch that handed it over: the window comes forward and the
+        files are imported. A path that cannot be imported says so on screen,
+        because from the outside a double-click that does nothing looks like the
+        app is broken.
+        """
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        accepted: list[str] = []
+        problems: list[str] = []
+        for path in paths:
+            ok, reason = opening.openable(path)
+            if ok:
+                accepted.append(path)
+            else:
+                problems.append(reason)
+        if accepted:
+            self.controller.load_files(accepted)
+        if problems:
+            self._message("Cannot open that file" if len(problems) == 1 else "Cannot open those files",
+                          "\n\n".join(problems))
+
+    def _on_load_failed(self, reason: str) -> None:
+        """Nothing usable came out of the file that was opened: say so, don't just log."""
+        self._message("Cannot open that file", reason)
 
     def _paste_config(self) -> None:
         text = QGuiApplication.clipboard().text()
@@ -465,6 +653,14 @@ class MainWindow(QWidget):
         self.header.set_back(False)
         self.stack.setCurrentIndex(0)
 
+    def _show_profiles(self) -> None:
+        if self._profiles_window is None:
+            self._profiles_window = ProfileManager(self.controller, self)
+        self._profiles_window.refresh()
+        self._profiles_window.show()
+        self._profiles_window.raise_()
+        self._profiles_window.activateWindow()
+
     def _show_logs(self) -> None:
         if self._log_window is None:
             self._log_window = LogWindow(self.controller, self)
@@ -487,11 +683,13 @@ class MainWindow(QWidget):
             "full device needs:",
             describe_prerequisites(),
         ]
-        self._message("Details", "\n".join(lines))
+        self._message(i18n.tr("Details"), "\n".join(lines))
 
     def _show_legal(self) -> None:
-        self._message("Legal", "TunnelConnect 1.0.0\nApache-2.0 licence.\n\n"
-                               "tunnelcodec is bundled and licensed GPL-3.0-or-later.")
+        # The licences are files in the build, not a paragraph: the About screen
+        # opens the texts themselves, including the ones the bundled cores
+        # shipped with.
+        LicensesDialog(self).exec()
 
     def _message(self, title: str, body: str) -> None:
         dialog = QDialog(self)
@@ -505,7 +703,7 @@ class MainWindow(QWidget):
         label.setFont(theme.font(11.5, 400, mono=True))
         label.setStyleSheet(f"color: {theme.DIM};")
         layout.addWidget(label)
-        close = QPushButton("Close", dialog)
+        close = QPushButton(i18n.tr("Close"), dialog)
         close.clicked.connect(dialog.accept)
         close.setStyleSheet(
             f"QPushButton {{ background: {theme.BTN}; color: {theme.TEXT}; border: 1px solid {theme.LINE};"

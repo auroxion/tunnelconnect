@@ -38,6 +38,13 @@
               "sha256": "e87bce586acdb9136aa5b1f1d9c8db9f1ea1d145b6d86368c7f6f662f9f6a66d",
               "executable": true
             }
+          ],
+          "licenses": [
+            {
+              "path": "LICENSE",
+              "as": "xray-MPL-2.0.txt",
+              "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5"
+            }
           ]
         },
         "windows-x64": {
@@ -54,6 +61,18 @@
               "as": "wintun.dll",
               "sha256": "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
               "note": "WireGuard's TUN driver for Windows; sing-box needs it beside sing-box.exe"
+            }
+          ],
+          "licenses": [
+            {
+              "path": "LICENSE",
+              "as": "xray-MPL-2.0.txt",
+              "sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5"
+            },
+            {
+              "path": "LICENSE-Wintun",
+              "as": "wintun-Prebuilt-Binaries-License.txt",
+              "sha256": "183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2"
             }
           ]
         }
@@ -82,6 +101,13 @@
               "as": "libcronet.so",
               "sha256": "fcc7c263c15e4276a315dc094f584f8737874387d06830fd9c29e3acf7a44aa9"
             }
+          ],
+          "licenses": [
+            {
+              "path": "sing-box-1.14.9-linux-amd64/LICENSE",
+              "as": "sing-box-GPL-3.0-or-later.txt",
+              "sha256": "650d5e3b99a446fb38e820fa87a49562e0c79eab868fff58618ac487a58e554c"
+            }
           ]
         },
         "windows-x64": {
@@ -97,6 +123,13 @@
               "path": "sing-box-1.14.9-windows-amd64/libcronet.dll",
               "as": "libcronet.dll",
               "sha256": "605af9efeb8daeab3926f6c3f34e0f075edf31645e2952be2e2a5dca13a97fc2"
+            }
+          ],
+          "licenses": [
+            {
+              "path": "sing-box-1.14.9-windows-amd64/LICENSE",
+              "as": "sing-box-GPL-3.0-or-later.txt",
+              "sha256": "bb3805862b583aee73ad6f7805ec634747a37257a637a3069857843f05ea589c"
             }
           ]
         }

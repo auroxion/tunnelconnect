@@ -15,7 +15,7 @@ import socket
 import time
 from dataclasses import dataclass
 
-from tunnelconnect import resolver
+from tunnelconnect import probe, resolver
 from tunnelconnect.tun import TUN_INTERFACE, interface_present, route_present
 
 
@@ -97,23 +97,68 @@ def dns_query_by_address(
     return True, f"{server}:{port} answered a DNS query for {name} through the tunnel"
 
 
+def _named_round_trip(timeout: float) -> tuple[bool | None, str]:
+    """Fetch the probe URL by name, through the tunnel, and check the status.
+
+    ``None`` means the name could not be resolved at all, which is a resolver
+    answer rather than a verdict on the tunnel: the caller falls back to an
+    address so a broken resolver does not read as a tunnel carrying nothing.
+    """
+    host, port = probe.PROBE_HTTP_TARGET
+    try:
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        return None, f"{host} could not be resolved before the request ({exc})"
+    ipv4 = [info for info in addresses if info[0] == socket.AF_INET] or addresses
+    last = f"{host} could not be reached"
+    for family, socktype, proto, _canonical, sockaddr in ipv4:
+        try:
+            with socket.socket(family, socktype, proto) as sock:
+                sock.settimeout(timeout)
+                sock.connect(sockaddr)
+                return probe.https_round_trip(sock, host, timeout=timeout)
+        except OSError as exc:
+            last = f"{host} could not be reached ({exc})"
+    return False, last
+
+
+def _tls_round_trip(timeout: float) -> tuple[bool, str]:
+    """Complete a TLS handshake with the far end, which needs bytes both ways."""
+    where = f"{PROBE_ADDRESS}:{PROBE_PORT}"
+    try:
+        with socket.create_connection((PROBE_ADDRESS, PROBE_PORT), timeout=timeout) as raw:
+            answered, detail = probe.tls_round_trip(raw, where, timeout=timeout)
+    except socket.timeout:
+        return False, f"nothing came back from {where}"
+    except OSError as exc:
+        return False, f"{where} could not be reached ({exc})"
+    return answered, f"{detail} through the tunnel" if answered else detail
+
+
 def tunnel_carries_traffic(timeout: float = 4.0) -> tuple[bool, str]:
-    """Whether the tunnel passes packets at all, asked by address.
+    """Whether a real request through the tunnel gets a real answer.
 
     This runs before any lookup on purpose: if it fails, the problem is the
     tunnel, not the resolver, and saying "DNS failed" would send the reader to
     the wrong place.
+
+    A connection that merely completes is not proof. The TUN's userspace stack
+    answers the handshake locally, so a tunnel whose far end is dead still
+    "accepts" a connection; that is how a dead config came to be reported as a
+    DNS failure. Only a real answer proves the request left the machine, so this
+    fetches the same URL the Test button fetches and wants the same status back.
     """
-    try:
-        with socket.create_connection((PROBE_ADDRESS, PROBE_PORT), timeout=timeout):
-            # The tunnel accepted the connection. That proves the packets reach
-            # it, not that the far end answered: the resolver query is what
-            # proves something came back.
-            return True, f"{PROBE_ADDRESS}:{PROBE_PORT} accepted a connection through the tunnel"
-    except socket.timeout:
-        return False, f"a connection to {PROBE_ADDRESS}:{PROBE_PORT} through the tunnel timed out"
-    except OSError as exc:
-        return False, f"could not reach {PROBE_ADDRESS}:{PROBE_PORT} through the tunnel: {exc}"
+    answered, detail = _named_round_trip(timeout)
+    if answered:
+        return True, detail + " through the tunnel"
+    if answered is None:
+        # The name never resolved, so this says nothing about the tunnel. Prove
+        # traffic by address instead and let the DNS step below name the fault.
+        tls_ok, tls_detail = _tls_round_trip(timeout)
+        if tls_ok:
+            return True, f"{tls_detail}, and {detail}"
+        return False, f"{detail}, and {tls_detail}"
+    return False, detail
 
 
 def check_through_tun(
@@ -132,7 +177,11 @@ def check_through_tun(
     """
     started = time.monotonic()
     if not interface_present(interface):
-        return HealthResult(False, None, "tunnel_down", f"the {interface} interface is gone; sing-box is not running")
+        # The interface is the only thing this check looked at, and the core that
+        # owns it is not always the one the user picked: an xray or v2ray profile
+        # still runs sing-box as the tunnel device. Naming sing-box here read as
+        # "the core is down" when the core was running and the device was gone.
+        return HealthResult(False, None, "tunnel_down", f"the {interface} interface is gone; the tunnel device is not running")
     route_ok, route_detail = route_present(interface)
     if not route_ok:
         return HealthResult(False, None, "route_missing", f"traffic is not routed through the tunnel: {route_detail}")

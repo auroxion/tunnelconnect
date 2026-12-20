@@ -15,8 +15,9 @@ import contextlib
 import hashlib
 import io
 import json
+import re
 import struct
-from typing import Any
+from typing import Any, NamedTuple
 
 from Crypto.Cipher import AES, ChaCha20_Poly1305
 from Crypto.Util.Padding import unpad
@@ -52,6 +53,41 @@ _CUSTOM_ALPHABET = "RkLC2QaVMPYgGJW/A4f7qzDb9e+t6Hr0Zp8OlNyjuxKcTw1o5EIimhBn3Uvd
 _TRANSLATION_TABLE = str.maketrans(_CUSTOM_ALPHABET, _STD_ALPHABET)
 
 _VITAL_KEYS = frozenset({"overwriteServerData"})
+
+#: What a version field looks like: 4.5.8, 6.5.0, 10.
+_VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+
+
+class _KeySet(NamedTuple):
+    """Everything one app version's outer and inner layers need."""
+
+    l1_key: bytes
+    l2_key: bytes
+    xxtea_key: bytes
+    bypass_ivs: tuple[bytes, ...]
+    standard_ivs: tuple[bytes, ...]
+
+
+#: Key sets by the app version the container names in its header.
+#:
+#: 6.5.0 is the version these constants were recovered from; every public
+#: decoder carries the same set. Across the versions we have opened, the keys
+#: are identical and only the IV that starts the outer layer differs, so a
+#: version that is not listed here is a version whose IVs we do not have, not
+#: one with different keys. Entries are additive: adding a version appends one.
+_KEY_SETS: dict[str, _KeySet] = {
+    "6.5.0": _KeySet(
+        l1_key=_L1_KEY,
+        l2_key=_L2_KEY_STATIC,
+        xxtea_key=_XXTEA_MASTER_KEY,
+        bypass_ivs=_BYPASS_IVS,
+        standard_ivs=_STANDARD_IVS,
+    ),
+}
+
+#: Used for a container that names no version at all, which is what a file our
+#: own writer made looks like. A named version never falls back to this.
+_DEFAULT_KEY_SET = _KEY_SETS["6.5.0"]
 
 
 def _custom_b64_decode(encoded: str) -> bytes:
@@ -147,6 +183,25 @@ def _xxtea_decrypt(data: bytes, key: bytes) -> bytes:
     return decrypted[:length] if 0 < length <= n * 4 else decrypted.rstrip(b"\x00")
 
 
+def _container_version(data: bytes) -> str:
+    """The app version the container names, for saying which one this is.
+
+    The header carries it as a length-prefixed UTF field. Only a field that
+    reads as a version (digits and dots) is taken as one: a file our own writer
+    made puts something else there, and that is reported as no version rather
+    than as a version with a strange name.
+    """
+    with contextlib.suppress(struct.error, IndexError, UnicodeDecodeError):
+        stream = io.BytesIO(data)
+        for index in range(2):
+            length = struct.unpack(">H", stream.read(2))[0]
+            value = stream.read(length).decode("utf-8")
+            if index == 1:
+                return value if _VERSION_RE.fullmatch(value) else ""
+            stream.read(8)
+    return ""
+
+
 def _parse_container(data: bytes) -> bytes | None:
     try:
         stream = io.BytesIO(data)
@@ -187,6 +242,34 @@ def _derive_master_key(config: dict[str, Any]) -> bytes:
     return hashlib.sha256(payload.encode("utf-8")).digest()
 
 
+_FIELD_TEXT_RE = re.compile(r"[A-Za-z0-9+/=:]+")
+
+
+def _field_text_under_another_iv(payload: bytes, l1_key: bytes) -> bool:
+    """Whether this payload is ours but was encrypted under an IV we lack.
+
+    In CBC, plaintext block 1 is the ciphertext of block 0 xor block 0's own
+    decryption, so it does not depend on the IV at all: with the right key and a
+    wrong IV only the first 16 bytes are noise and everything after them is the
+    real text. Decrypting from the second block therefore reads back the field
+    text even when the IV is unknown, which is what tells "we are missing this
+    version's IV" apart from "we are missing this version's keys".
+    """
+    if len(payload) < 64 or len(payload) % 16:
+        return False
+    with contextlib.suppress(Exception):
+        raw = AES.new(l1_key, AES.MODE_CBC, bytes(16)).decrypt(payload[16:])
+        # The first block of that decrypt is noise and the second starts inside
+        # the first field, so the tail is checked for the shape of the text
+        # rather than parsed: base64 and field separators, nothing else.
+        tail = raw[32:]
+        while tail and tail[-1] <= 16:  # the block padding, which is not text
+            tail = tail[:-1]
+        text = tail.decode("utf-8")
+        return ":" in text and _FIELD_TEXT_RE.fullmatch(text) is not None
+    return False
+
+
 class EhiFormat(FormatDecoder):
     """Decoder for HTTP Injector (.ehi) configuration files."""
 
@@ -201,13 +284,8 @@ class EhiFormat(FormatDecoder):
         return False
 
     def decode(self, data: bytes) -> DecodedConfig:
-        if not _ARGON2_AVAILABLE:
-            raise MissingDependencyError(
-                "Decoding locked .ehi profiles requires the 'argon2-cffi' package.",
-                package="argon2-cffi",
-                extra="ehi",
-            )
-
+        # The container is parsed before the optional package is asked for: a
+        # file that is not an .ehi at all should say so, not ask for argon2.
         payload = _parse_container(data)
         if not payload:
             raise DecodingError("Could not parse the .ehi container structure.", format_name=self.format_id)
@@ -215,16 +293,24 @@ class EhiFormat(FormatDecoder):
         config: dict[str, Any] | None = None
         matched_iv: bytes | None = None
 
-        for iv in (*_BYPASS_IVS, *_STANDARD_IVS):
+        version = _container_version(data)
+        # The keys are the same across the app versions we have seen; the IV that
+        # opens the outer layer is what changes. The set named by the header is
+        # the one tried, and it only counts when the whole stack behind it parses
+        # to a config, so opening is never a guess. A version we carry no IVs
+        # for is reported as that, not blamed on its keys.
+        keys = _KEY_SETS.get(version, _DEFAULT_KEY_SET)
+
+        for iv in (*keys.bypass_ivs, *keys.standard_ivs):
             with contextlib.suppress(Exception):
-                cipher = AES.new(_L1_KEY, AES.MODE_CBC, iv)
+                cipher = AES.new(keys.l1_key, AES.MODE_CBC, iv)
                 layer1_text = unpad(cipher.decrypt(payload), 16).decode("utf-8")
                 parts = layer1_text.split(":")
                 if len(parts) < 3:
                     continue
-                cipher2 = AES.new(_L2_KEY_STATIC, AES.MODE_CBC, base64.b64decode(parts[0]))
+                cipher2 = AES.new(keys.l2_key, AES.MODE_CBC, base64.b64decode(parts[0]))
                 garbage = unpad(cipher2.decrypt(base64.b64decode(parts[2])), 16)
-                final_raw = _xxtea_decrypt(garbage, _XXTEA_MASTER_KEY)
+                final_raw = _xxtea_decrypt(garbage, keys.xxtea_key)
                 start = final_raw.find(b"{")
                 if start != -1:
                     config = json.loads(final_raw[start:].decode("utf-8", errors="ignore"))
@@ -232,13 +318,27 @@ class EhiFormat(FormatDecoder):
                     break
 
         if not config:
+            if version and version not in _KEY_SETS and _field_text_under_another_iv(payload, keys.l1_key):
+                raise DecodingError(
+                    f"This .ehi comes from HTTP Injector {version}, and its outer layer starts with an IV "
+                    "this build does not carry for that version, so it does not open yet. The key is right: "
+                    "under it the payload reads back as clean field text, so the file is not damaged and "
+                    "nothing is missing but that version's IV.",
+                    format_name=self.format_id,
+                )
+            if version:
+                raise DecodingError(
+                    f"This .ehi names HTTP Injector {version}, and the key set this build carries does not "
+                    "open it: either the file is damaged, or it was written by a build that changed its keys.",
+                    format_name=self.format_id,
+                )
             raise DecodingError(
                 "Failed to decrypt the outer envelope with any known IV.", format_name=self.format_id
             )
 
         target_salt = config.get("configSalt", "EVZJNI")
 
-        if matched_iv in _BYPASS_IVS:
+        if matched_iv in keys.bypass_ivs:
             parsed_final: dict[str, Any] = config
         else:
             target_data = config.get("configData")
@@ -249,6 +349,17 @@ class EhiFormat(FormatDecoder):
             raw_payload = base64.b64decode(aaa_result)
             if len(raw_payload) <= 50:
                 raise DecodingError("Decrypted inner payload is too short to be valid.", format_name=self.format_id)
+
+            # Only this envelope needs argon2: the plain ones above open without
+            # it, and asking for the package before looking was what made every
+            # .ehi fail in a build that did not carry it.
+            if not _ARGON2_AVAILABLE:
+                raise MissingDependencyError(
+                    "This .ehi is a locked profile: opening it needs the 'argon2-cffi' package, "
+                    "which this build does not carry.",
+                    package="argon2-cffi",
+                    extra="ehi",
+                )
 
             try:
                 argon_key = _argon2_hash_secret_raw(
@@ -265,8 +376,13 @@ class EhiFormat(FormatDecoder):
                 decrypted_json = cipher3.decrypt_and_verify(raw_payload[0x32:-16], raw_payload[-16:])
                 parsed_final = json.loads(decrypted_json.decode("utf-8", errors="ignore"))
             except Exception as exc:
+                # The outer envelope opened, so the file is an .ehi; what did not
+                # open is its locked payload. That is a password the exporter set,
+                # or a damaged file - not a format this app does not know.
                 raise DecodingError(
-                    f"Argon2/ChaCha20-Poly1305 unlock failed: {exc}", format_name=self.format_id
+                    "This .ehi opened, but its locked profile did not: it needs the password it was "
+                    "exported with, or the file is damaged. (Argon2/ChaCha20-Poly1305 unlock failed.)",
+                    format_name=self.format_id,
                 ) from exc
 
         cleaned = _decode_inner_fields(parsed_final, target_salt)

@@ -14,11 +14,13 @@ Two input paths converge here:
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
 from tunnelcodec.exceptions import TunnelCodecError
 
 import tunnelcodec
+from tunnelconnect import storage
 from tunnelconnect.exceptions import ProfileError
 from tunnelconnect.profile import ConnectionProfile, build_profiles, build_profiles_from_text
 
@@ -56,7 +58,16 @@ def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
         decode_error = exc
     else:
         profiles = build_profiles(decoded)
-        return LoadResult(profiles=profiles, source_label=decoded.format_label, warnings=decoded.warnings)
+        notes = list(decoded.warnings)
+        for profile in profiles:
+            unmapped = (profile.extra or {}).get("unmapped_fields") or {}
+            if unmapped:
+                # Say what the file asked for that the connector cannot act on,
+                # so nothing in a decoded config is quietly lost.
+                notes.append("Kept but not used by the connector: " + ", ".join(sorted(unmapped)) + ".")
+        return LoadResult(
+            profiles=profiles, source_label=decoded.format_label, warnings=tuple(notes)
+        )
 
     try:
         text = data.decode("utf-8")
@@ -65,6 +76,17 @@ def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
             f"Could not decrypt this as a known tunnel config ({decode_error}), "
             "and it isn't valid UTF-8 text either."
         ) from decode_error
+
+    # A bundle the profile manager exported carries its own marker; it is the
+    # app's own shape, not a share link, and it round-trips what it holds.
+    try:
+        bundle = json.loads(text)
+    except ValueError:
+        bundle = None
+    if isinstance(bundle, dict):
+        restored = storage.profiles_from_bundle(bundle)
+        if restored:
+            return LoadResult(profiles=restored, source_label="TunnelConnect profile bundle")
 
     try:
         profiles = build_profiles_from_text(text)

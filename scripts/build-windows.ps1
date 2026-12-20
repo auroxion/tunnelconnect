@@ -38,6 +38,26 @@ function Fail($message, $fix) {
 
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+function Invoke-App([string]$appArguments, [int]$timeoutMs = 180000) {
+    # PowerShell does not wait for a windowless executable started the ordinary
+    # way, so a check written as `TunnelConnect.exe --selftest` followed by
+    # $LASTEXITCODE reads whatever the previous command left behind, and the
+    # next line runs while the app is still starting. ProcessStartInfo gives a
+    # real handle: the call blocks until the app exits, the exit code is real,
+    # and a hang is killed instead of hanging the build.
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = Join-Path $root "dist\TunnelConnect\TunnelConnect.exe"
+    $info.Arguments = $appArguments
+    $info.UseShellExecute = $false
+    $info.WorkingDirectory = $root
+    $process = [System.Diagnostics.Process]::Start($info)
+    if (-not $process.WaitForExit($timeoutMs)) {
+        $process.Kill()
+        return -1
+    }
+    return $process.ExitCode
+}
 Write-Host "Building TunnelConnect from $root"
 
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
@@ -48,7 +68,7 @@ $pythonVersion = if ($env:PYTHON_VERSION) { $env:PYTHON_VERSION } else { "3.10" 
 Write-Host "Python: $pythonVersion (the version the lockfile is resolved for)"
 
 Write-Host "`n[1/5] Installing the locked dependencies..."
-uv sync --frozen --group build --no-editable --python $pythonVersion --reinstall-package tunnelconnect
+uv sync --frozen --group build --extra ehi --no-editable --python $pythonVersion --reinstall-package tunnelconnect
 if ($LASTEXITCODE -ne 0) { Fail "could not install the Python dependencies." "Check the network, then run: uv sync --frozen --group build --no-editable --python $pythonVersion" }
 
 Write-Host "`n[2/5] Downloading and verifying the core binaries (xray, sing-box)..."
@@ -60,15 +80,21 @@ Write-Host "`n[3/5] Building the app folder..."
 if ($LASTEXITCODE -ne 0) { Fail "PyInstaller failed." "The error above names the missing module or file" }
 
 Write-Host "`n[4/5] Checking the build carries its cores, icons and Qt, and that the window builds..."
-.\dist\TunnelConnect\TunnelConnect.exe --selftest
-if ($LASTEXITCODE -ne 0) { Fail "the build is missing something it must carry (see the lines above)." "Delete dist and build, then run this script again" }
-# Both guards run before anything is packaged: --selftest inspects the bundle and
-# never builds the window, while --smoke builds everything a launch builds and
-# exits. A build that fails either must not reach the installer.
-.\dist\TunnelConnect\TunnelConnect.exe --smoke
-if ($LASTEXITCODE -ne 0) { Fail "the built app could not build its window (see the lines above)." "Delete dist and build, then run this script again" }
+# All three guards run before anything is packaged, and all three are waited for:
+# --selftest inspects the bundle and never builds the window, --smoke builds
+# everything a launch builds and exits, and formats proves the codec's command
+# line came along. A build that fails any of them must not reach the installer.
+$selftestExit = Invoke-App "--selftest"
+if ($selftestExit -ne 0) { Fail "the build is missing something it must carry (exit $selftestExit; see the lines above)." "Delete dist and build, then run this script again" }
 
-$version = (Select-String -Path pyproject.toml -Pattern '^version = "(.+)"$').Matches[0].Groups[1].Value
+$smokeExit = Invoke-App "--smoke"
+if ($smokeExit -ne 0) { Fail "the built app could not build its window (exit $smokeExit; see the lines above)." "Delete dist and build, then run this script again" }
+
+$formatsExit = Invoke-App "formats"
+if ($formatsExit -ne 0) { Fail "the built app did not answer its codec command line (exit $formatsExit), so a terminal cannot use it." "Run: .\dist\TunnelConnect\TunnelConnect.exe formats" }
+
+# The version lives in one place: the package itself.
+$version = (Select-String -Path src\tunnelconnect\__init__.py -Pattern '^__version__ = "(.+)"').Matches[0].Groups[1].Value
 
 Write-Host "`n[5/5] Building the Windows installer..."
 # The installer is the deliverable, so a missing compiler fails the build now

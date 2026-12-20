@@ -65,6 +65,16 @@ class BaseConnector(abc.ABC):
     def status(self) -> ConnectorStatus:
         return self._status
 
+    @property
+    def upstream_address(self) -> str:
+        """The address the connector actually dialled, once it has resolved one.
+
+        A host behind a rotating DNS record can answer a fresh lookup with a
+        different address than the one this connector is using, so the caller
+        that builds the kill switch reads this instead of trusting a new lookup.
+        """
+        return getattr(self, "_pinned_address", "") or ""
+
     def log(self, message: str) -> None:
         _log.info("%s", message)
         self._on_log(message)

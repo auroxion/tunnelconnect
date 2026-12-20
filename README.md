@@ -20,7 +20,7 @@ TunnelConnect requires:
 - `sing-box` on `PATH` for full-device TUN routing when running from a source checkout
 - Linux full-device routing: `/dev/net/tun`, `nftables`, and the privileges the helper asks for at connect
 - Windows full-device routing: Wintun, which ships beside the bundled `sing-box`
-- `argon2-cffi` for EHI profiles
+- `argon2-cffi` to open a locked `.ehi`; plain `.ehi` files need nothing extra. The release builds install it
 
 ## Installation
 
@@ -42,23 +42,15 @@ uv sync          # installs the locked, audited versions
 uv audit         # re-checks them for known advisories
 ```
 
-To enable EHI support:
+To open locked `.ehi` files from a source checkout:
 
 ```bash
 .venv/bin/python -m pip install ".[ehi]"
 ```
 
+Plain `.ehi` files open without it. The release builds carry it, so both kinds open there.
+
 The installed wheel contains both `tunnelconnect` and `tunnelcodec`.
-
-### Arch Linux package
-
-The repository includes an AUR package definition in [`packaging/aur`](packaging/aur). It packages the bundled codec and declares its runtime libraries directly, so `python-tunnelcodec` is not required.
-
-```bash
-makepkg -si -D packaging/aur
-```
-
-Install `xray` or `v2ray` separately when using VMess, VLESS, or Trojan profiles.
 
 ### Windows
 
@@ -73,6 +65,10 @@ Build an AppImage from a checkout with:
 ```bash
 ./scripts/build-appimage.sh
 ```
+
+The image is built on Ubuntu 22.04, the oldest release it runs on; newer ones are
+fine. It also carries the X11 libraries Qt's xcb plugin links, so a desktop that
+has none of them installed still starts it.
 
 TunnelConnect uses full-device TUN routing by default, on Linux and on Windows.
 The bundled `sing-box` runtime creates the tunnel device and routes system
@@ -125,15 +121,19 @@ On Linux, disconnecting stops the TUN first, confirms the device is gone, and
 only then removes the kill switch and stops the connector. If the device cannot
 be confirmed gone the rules stay in place on purpose.
 
-The elevated helper is started through `pkexec` (polkit). If you get
-"authorisation was not granted", install the bundled polkit rule:
+The elevated helper is started through `pkexec` (polkit), which asks for the
+password of an administrator account once per session, at the first connect.
 
-```bash
-sudo cp packaging/polkit/90-tunnelconnect-helper.rules /etc/polkit-1/rules.d/
-sudo systemctl restart polkit
-```
+TunnelConnect ships no polkit rule, on purpose. A rule can only match the path
+of the program being elevated, and both paths this app uses are ones a rule
+cannot safely name: from an AppImage the helper is the `.AppImage` file itself,
+whose location the user chooses, and from a wheel or source install it is the
+system Python with the helper module as an argument. A rule that allowed either
+would let any local user run a program of their own as root.
 
-See `packaging/README.md` for details.
+If pkexec answers "authorisation was not granted", the account you are using is
+not one polkit will elevate. Connect from an account in the `wheel` group (or
+the distribution's equivalent). See `packaging/README.md` for the details.
 
 If the application is killed with `SIGKILL` on Linux, `sing-box` still dies with
 it, but the nftables table can outlive it and block networking until the next
@@ -154,16 +154,39 @@ tunnelconnect
 
 Use **Import file** to select a supported configuration, or paste a configuration or share link into the application. Select a discovered profile and connect.
 
+A config can also be opened from outside the app: `tunnelconnect profile.tls` imports it. On Windows the installer registers `.tls`, `.hc`, `.ehi`, `.npvt`, `.npvs`, `.npv4`, `.hat`, `.ha` and `.slip` with the shell, so a double-click or **Open with** -> TunnelConnect imports the file, and opening one while the window is hidden brings the window back instead of starting a second copy. Windows keeps whichever application already owns a file type; if another one does, pick TunnelConnect once with **Open with** -> **Choose another app** -> **Always**.
+
+The AppImage ships a desktop entry and a shared-mime-info definition for the same types, and it never claims them: nothing calls `xdg-mime default`, and TunnelConnect is not made the default handler for anything. The desktop offers it in **Open with** only once the image is integrated (for example with AppImageLauncher), or after extracting the image and running `update-mime-database` over its `usr/share/mime`. Where neither has happened, `tunnelconnect profile.tls` opens the file the same way.
+
+### From a terminal
+
+The same executable that opens the window also carries the codec's own command line, so a build can be asked what a config file holds without a Python install:
+
+```bash
+tunnelconnect decode profile.hc            # print the decoded config as JSON
+tunnelconnect decode profile.hc --compact  # one line, for scripts
+tunnelconnect formats                      # list what this build can read
+tunnelconnect batch ./configs -r           # decode every config in a directory
+```
+
+`TunnelConnect.exe` on Windows and the AppImage on Linux work the same way: `TunnelConnect.exe decode profile.hc`, `./TunnelConnect-1.1.0-x86_64.AppImage formats`. A bare `tunnelconnect`, a config path, or any app option still opens the window, so double-clicking a file and `tunnelconnect profile.tls` behave exactly as before. On Windows the release executable is built without a console of its own: started from cmd or PowerShell it attaches to that window to print, and the shell does not wait for it, so use `start /wait` when a script needs the exit code.
+
 TunnelConnect recognizes these codec formats:
 
 | Format              | Typical inputs                                        |
 | ------------------- | ----------------------------------------------------- |
 | HTTP Custom         | `.hc` and compatible binary profiles                  |
-| EHI / HTTP Injector | `.ehi` profiles when EHI support is installed         |
+| EHI / HTTP Injector | `.ehi` profiles, plain and locked                    |
 | NPVT                | NPV Tunnel profiles such as `.npvt`                   |
+| NPVS                | NPV Tunnel export containers (`.npvs`, `.npv4`)       |
+| HAT                 | HA Tunnel Plus profiles such as `.hat`                |
+| SLIP                | SlipNet profiles and links (`.slip`, `slipnet://`)    |
 | SSC                 | SSC binary or hexadecimal profiles                    |
 | Dark Tunnel         | Dark Tunnel files and supported `darktunnel://` links |
+| TLS Tunnel          | TLS Tunnel exports such as `.tls`                     |
 | Text imports        | V2Ray JSON exports and VMess/VLESS/Trojan links       |
+
+An NPVS container can be locked. One protected with a passphrase needs that passphrase, and the app does not ask for one yet, so such a file is reported as locked rather than guessed at. Some older exports also carry a V2Ray profile without the protocol number that says which protocol it is; those decode but produce no profile, and the log says why.
 
 Decoded profiles are normalized into connection profiles. A decoded configuration may contain more than one usable profile; review the selected host, port, protocol, and transport before connecting.
 
@@ -226,6 +249,33 @@ Run the available checks:
 .venv/bin/python -m build --wheel
 ```
 
+To move the release version, which is written in the app package and the codec
+package, set both at once:
+
+```bash
+python3 scripts/bump-version.py 1.2.0
+```
+
+Everything else reads from those: the wheel metadata, the AppImage and installer
+names, the Windows version resource and the About dialog.
+
+## Making a release
+
+A release is made by hand, with one command:
+
+```bash
+python3 scripts/release.py            # build, collect, checksum, draft the notes
+python3 scripts/release.py --publish  # ...and create the GitHub release
+```
+
+It starts the build workflow on the current branch, waits for it, downloads both
+artefacts into `release/<version>/`, writes `SHA256SUMS` beside them, and drafts
+`release-notes.md` from the commits since the last tag. It needs a GitHub token,
+from `GITHUB_TOKEN` or an existing `gh auth login`. Nothing is published without
+`--publish`, and the notes are a file you can edit first. `--skip-build` collects
+artefacts you already have, and `--run-id` collects a build that is already
+running or finished.
+
 ## Security and limitations
 
 - Configuration formats supported by `tunnelcodec` are reverse-engineered formats.
@@ -238,7 +288,10 @@ Run the available checks:
 
 ## License
 
-TunnelConnect is released under the [Apache License 2.0](LICENSE), while [TunnelCodec](src/tunnelcodec/src/tunnelcodec) has a different licence which is GNU-GPL 3.0.
+TunnelConnect is released under the [Apache License 2.0](LICENSE). That one
+licence covers the whole project, including the bundled
+[TunnelCodec](src/tunnelcodec/src/tunnelcodec) library, which is part of the
+core and is not a separate work with its own terms.
 
 ## Contributing
 

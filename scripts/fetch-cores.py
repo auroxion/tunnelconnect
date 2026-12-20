@@ -75,9 +75,14 @@ def fetch_platform(spec: dict, platform: str, dest: Path, cache: Path, check_onl
             raise SystemExit(f"{core['name']} has no {platform} build in cores.json")
         archive = cache / Path(entry["url"]).name
 
+        # Where each listed file belongs: the binaries at the top of the
+        # platform folder, the licence texts they came with in licenses/.
+        wanted = [(target_dir / member["as"], member) for member in entry["members"]]
+        wanted += [(target_dir / "licenses" / licence["as"], licence)
+                   for licence in entry.get("licenses", [])]
+
         if check_only:
-            for member in entry["members"]:
-                path = target_dir / member["as"]
+            for path, member in wanted:
                 if not path.exists():
                     raise SystemExit(f"missing {path}; run without --check-only to fetch it")
                 actual = sha256_file(path)
@@ -107,6 +112,20 @@ def fetch_platform(spec: dict, platform: str, dest: Path, cache: Path, check_onl
             written += 1
             manifest_lines.append(
                 f"{member['as']}  sha256:{member['sha256']}  {core['name']} {core['version']}  {entry['url']}"
+            )
+
+        # The licence each core ships with, taken from the same verified archive
+        # as the binary it covers, so a release never carries a text that does
+        # not belong to the build beside it.
+        for licence in entry.get("licenses", []):
+            destination = target_dir / "licenses" / licence["as"]
+            extract_member(archive, licence["path"], destination)
+            actual = sha256_file(destination)
+            if actual != licence["sha256"]:
+                raise SystemExit(f"{destination} has hash {actual}, expected {licence['sha256']}")
+            written += 1
+            manifest_lines.append(
+                f"licenses/{licence['as']}  sha256:{licence['sha256']}  {core['name']} {core['version']}  {entry['url']}"
             )
 
     if not check_only:

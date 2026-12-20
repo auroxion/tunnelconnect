@@ -13,6 +13,7 @@ apps, maybe" is the failure this app exists to avoid.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import socket
@@ -24,7 +25,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from tunnelconnect import bundled, retry, storage
+from tunnelconnect import bundled, i18n, retry, storage
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
 from tunnelconnect.dependencies import check_profile_dependencies
 from tunnelconnect.health import check_through_tun
@@ -56,7 +57,7 @@ def endpoint_label(profile: ConnectionProfile) -> str:
 def facts_line(profile: ConnectionProfile | None) -> str:
     """The dropdown cannot fit protocol and endpoint; the status line can."""
     if profile is None:
-        return "drag a config file here to load a profile"
+        return i18n.tr("drag a config file here to load a profile")
     return f"{kind_label(profile)} · {endpoint_label(profile)}"
 
 
@@ -79,12 +80,21 @@ class Prerequisite:
     short: str
 
 
+def full_device_stage(platform: str | None = None) -> str:
+    """What the full-device stage is called on this platform.
+
+    Windows has no kill switch yet, so naming one there would be the window
+    claiming work this app did not do.
+    """
+    return "TUN" if (platform or sys.platform) == "win32" else "kill switch · TUN"
+
+
 def prerequisites() -> list[Prerequisite]:
     """Everything full-device routing needs on this machine, checked without privileges."""
     items: list[Prerequisite] = []
 
     if sys.platform == "win32":
-        binary = shutil.which("sing-box") or shutil.which("sing-box.exe")
+        binary = bundled.core_binary("sing-box")
         items.append(Prerequisite(
             "sing-box", binary is not None,
             binary or bundled.missing_core_detail(
@@ -100,7 +110,7 @@ def prerequisites() -> list[Prerequisite]:
                              "or download it from wintun.net")
         items.append(Prerequisite("wintun", wintun_ok, wintun_detail, "needs wintun"))
     elif sys.platform.startswith("linux"):
-        binary = shutil.which("sing-box")
+        binary = bundled.core_binary("sing-box")
         items.append(Prerequisite(
             "sing-box", binary is not None,
             binary or bundled.missing_core_detail(
@@ -209,6 +219,7 @@ class SessionController(QObject):
     profiles_changed = Signal()
     busy_changed = Signal(bool)
     reconnecting = Signal(int, str)      # attempt number, why the last one failed
+    load_failed = Signal(str)            # nothing usable came out of the file that was opened
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -220,9 +231,19 @@ class SessionController(QObject):
         self._settings: dict[str, object] = {}
         self._session = 0
         self._connector: BaseConnector | None = None
+        self._load_threads: list[threading.Thread] = []
         self._privileged = PrivilegedSession(self.log_line)
         self._busy = False
         self._endpoint: tuple[str, int] | None = None
+        # The interface the helper reported for the tunnel that is up. Windows
+        # can give the adapter a name other than the one asked for, and the
+        # health probe has to look for the one that exists.
+        self._interface = TUN_INTERFACE
+        # True only between a helper reporting the tunnel up and the teardown
+        # that takes it down. Without it a teardown that ran before the helper
+        # ever started still logged "tunnel down", above the connector failure
+        # that was the actual news.
+        self._tunnel_up = False
         self._endpoint_event = threading.Event()
         self._connector_error = ""
         self._monitor_stop = threading.Event()
@@ -240,6 +261,17 @@ class SessionController(QObject):
         # Set at launch when the platform could not give us the privileges full
         # device needs (Windows, UAC declined). Connect refuses while it is set.
         self.blocked_reason = ""
+
+    # -- settings ------------------------------------------------------------
+
+    def setting(self, name: str, default: object = None) -> object:
+        """A saved setting, or ``default`` when it was never written."""
+        return self._settings.get(name, default)
+
+    def set_setting(self, name: str, value: object) -> None:
+        """Remember a setting for the next launch; never fatal."""
+        self._settings[name] = value
+        self._persist()
 
     # -- profiles ------------------------------------------------------------
 
@@ -273,22 +305,44 @@ class SessionController(QObject):
         profile = self.current()
         self._settings["selected"] = storage.profile_key(profile) if profile is not None else None
 
+    def _start_load_thread(self, worker, name: str) -> None:
+        """Run an import off the UI thread, but keep it joinable.
+
+        The import is what puts profiles on disk. A daemon thread that is still
+        decoding when the window closes takes the whole import with it, and the
+        next launch comes up with nothing, so the thread is remembered and
+        joined at shutdown.
+        """
+        thread = threading.Thread(target=worker, daemon=True, name=name)
+        self._load_threads.append(thread)
+        thread.start()
+
+    def _wait_for_imports(self, timeout: float = 3.0) -> None:
+        """Let an import that is already running finish and save."""
+        for thread in list(self._load_threads):
+            if thread.is_alive():
+                thread.join(timeout=timeout)
+        self._load_threads = [thread for thread in self._load_threads if thread.is_alive()]
+
     def _persist(self) -> None:
-        """Save the profile list off the UI thread; never fatal."""
+        """Save the profile list before returning; never fatal.
+
+        This used to run on a daemon thread. A daemon thread is killed with the
+        process, so a save that had not run yet was lost when the window closed,
+        and the next launch found nothing: the import had happened in memory and
+        never reached the disk. The write is a few milliseconds, so it happens
+        here, where nothing can exit in the middle of it.
+        """
         profiles = list(self.profiles)
         settings = dict(self._settings)
         deleted = tuple(self._deletions)
-
-        def worker() -> None:
-            try:
-                storage.save_state_merged(settings=settings, profiles=profiles, deleted_keys=deleted)
-            except Exception as exc:
-                self.log_line(f"could not save the profile list: {exc}")
-                return
-            for key in deleted:
-                self._deletions.discard(key)
-
-        threading.Thread(target=worker, daemon=True, name="tunnelconnect-save").start()
+        try:
+            storage.save_state_merged(settings=settings, profiles=profiles, deleted_keys=deleted)
+        except Exception as exc:
+            self.log_line(f"could not save the profile list: {exc}")
+            return
+        for key in deleted:
+            self._deletions.discard(key)
 
     def set_profiles(self, profiles: list[ConnectionProfile], selected: int = 0) -> None:
         self.profiles = list(profiles)
@@ -297,6 +351,10 @@ class SessionController(QObject):
         self._emit(self.profiles_changed)
         if not self.is_active():
             self._emit(self.ready, facts_line(self.current()))
+        # Replacing the list is a change like any other. Without this, a caller
+        # that set the list wholesale left nothing on disk and the next launch
+        # came up empty.
+        self._persist()
 
     def current(self) -> ConnectionProfile | None:
         if 0 <= self.selected < len(self.profiles):
@@ -334,8 +392,14 @@ class SessionController(QObject):
         return added
 
     @staticmethod
-    def _key(profile: ConnectionProfile) -> tuple[str, str, int, str]:
-        return (profile.kind.value, profile.connect_host, profile.connect_port, profile.name)
+    def _key(profile: ConnectionProfile) -> str:
+        """What makes two profiles the same config.
+
+        The full identity, not the server: two HTTP Custom configs point at the
+        same host with different payloads, and keying on the server alone merged
+        them and threw the second away while reporting only the first as added.
+        """
+        return storage.profile_key(profile)
 
     def can_delete(self) -> bool:
         """Whether the selected config may be deleted right now.
@@ -372,35 +436,91 @@ class SessionController(QObject):
         self.log_line(f"deleted the config {profile.name!r}; the file it was imported from is untouched")
         return profile
 
+    def delete_profiles(self, profiles: list[ConnectionProfile]) -> int:
+        """Forget these configs, the way delete_current forgets one.
+
+        The tunnel's own config cannot be deleted while it is up: the connector
+        is running on it. Each removal is tombstoned, so a merge with the state
+        on disk cannot bring it back.
+        """
+        if self.is_active():
+            self.log_line("not deleting configs while the tunnel is up; disconnect first")
+            return 0
+        doomed = {storage.profile_key(profile) for profile in profiles}
+        remaining = [profile for profile in self.profiles
+                     if storage.profile_key(profile) not in doomed]
+        removed = len(self.profiles) - len(remaining)
+        if not removed:
+            return 0
+        self.profiles = remaining
+        self._deletions |= doomed
+        self.selected = min(self.selected, len(self.profiles) - 1) if self.profiles else -1
+        self._remember_selection()
+        self._emit(self.profiles_changed)
+        self._emit(self.ready, facts_line(self.current()))
+        self._persist()
+        self.log_line(f"deleted {removed} config(s); the files they came from are untouched")
+        return removed
+
+    def sort_profiles(self, key: str, *, pings: dict[str, float | None] | None = None) -> None:
+        """Reorder the list: by name, protocol, or last ping (dead ones last)."""
+        current = self.current()
+        pings = pings or {}
+        if key == "ping":
+            self.profiles.sort(key=lambda profile: (
+                pings.get(storage.profile_key(profile)) is None,
+                pings.get(storage.profile_key(profile)) or 0.0,
+                profile.name.lower(),
+            ))
+        elif key == "protocol":
+            self.profiles.sort(key=lambda profile: (profile.kind.value, profile.name.lower()))
+        else:
+            self.profiles.sort(key=lambda profile: profile.name.lower())
+        if current is not None and current in self.profiles:
+            self.selected = self.profiles.index(current)
+        self._remember_selection()
+        self._emit(self.profiles_changed)
+        self._persist()
+
     def load_files(self, paths: list[str]) -> None:
         """Parse config files off the UI thread (the codec is the entry point)."""
 
         def worker() -> None:
             loaded: list[ConnectionProfile] = []
+            # The last thing that went wrong, so a file that produced nothing can
+            # say why on screen instead of only in the log window.
+            problem = ""
             for path in paths:
+                # basename, not a "/" split: a path that arrived from Explorer on
+                # Windows is separated by backslashes.
+                name = os.path.basename(path)
                 try:
                     with open(path, "rb") as handle:
                         data = handle.read()
                 except OSError as exc:
+                    problem = f"{name}: {exc}"
                     self.log_line(f"could not read {path}: {exc}")
                     continue
                 try:
-                    result = load_from_bytes(data, filename=path.rsplit("/", 1)[-1])
+                    result = load_from_bytes(data, filename=name)
                 except Exception as exc:
-                    self.log_line(f"{path.rsplit('/', 1)[-1]}: {exc}")
+                    problem = f"{name}: {exc}"
+                    self.log_line(f"{name}: {exc}")
                     continue
                 loaded.extend(result.profiles)
-                self.log_line(f"decoded {path.rsplit('/', 1)[-1]} as {result.source_label}: "
+                self.log_line(f"decoded {name} as {result.source_label}: "
                               f"{len(result.profiles)} profile(s)")
                 for warning in result.warnings:
                     self.log_line(f"warning: {warning}")
             if not loaded:
-                self.log_line("no usable profile in that drop")
+                reason = problem or "nothing in that file that TunnelConnect can use"
+                self.log_line(reason)
+                self.load_failed.emit(reason)
                 return
             added = self.add_profiles(loaded)
             self.log_line(f"{added} new profile(s) added, {len(self.profiles)} loaded")
 
-        threading.Thread(target=worker, daemon=True, name="tunnelconnect-load").start()
+        self._start_load_thread(worker, "tunnelconnect-load")
 
     def load_text(self, text: str) -> None:
         from tunnelconnect.loader import load_from_text
@@ -414,7 +534,7 @@ class SessionController(QObject):
             added = self.add_profiles(result.profiles)
             self.log_line(f"decoded pasted text as {result.source_label}: {added} new profile(s)")
 
-        threading.Thread(target=worker, daemon=True, name="tunnelconnect-load-text").start()
+        self._start_load_thread(worker, "tunnelconnect-load-text")
 
     # -- state ---------------------------------------------------------------
 
@@ -578,34 +698,37 @@ class SessionController(QObject):
             self._emit(self.stage, "permission")
             self._privileged.ensure_started()
 
-            self._emit(self.stage, "kill switch · TUN")
+            self._emit(self.stage, full_device_stage())
             detail = self._privileged.start_tunnel(
                 interface=TUN_INTERFACE,
                 upstream_host=host,
                 upstream_port=port,
                 upstream_supports_udp=profile_supports_udp(profile),
                 endpoints=self._kill_switch_endpoints(profile),
+                generation=session,
             )
             if session != self._session:
-                self._privileged.stop_tunnel()
+                self._privileged.stop_tunnel(generation=session)
                 return None
+            self._interface = self._privileged.tunnel_interface or TUN_INTERFACE
+            self._tunnel_up = True
             self.log_line(f"tunnel is up: {detail}")
 
             self._emit(self.stage, "health")
-            health = check_through_tun()
+            health = check_through_tun(interface=self._interface)
             if session != self._session:
-                self._privileged.stop_tunnel()
+                self._privileged.stop_tunnel(generation=session)
                 return None
             if not health.ok and health.category not in _STRUCTURAL_FAILURES:
                 # One probe that did not pass is not a verdict on the tunnel.
                 self.log_line(f"health check did not pass ({health.detail}); asking again once")
                 time.sleep(2.0)
                 if session != self._session:
-                    self._privileged.stop_tunnel()
+                    self._privileged.stop_tunnel(generation=session)
                     return None
-                health = check_through_tun()
+                health = check_through_tun(interface=self._interface)
                 if session != self._session:
-                    self._privileged.stop_tunnel()
+                    self._privileged.stop_tunnel(generation=session)
                     return None
             if not health.ok:
                 raise classify_failure(profile, health.detail)
@@ -703,23 +826,43 @@ class SessionController(QObject):
         return None
 
     def _kill_switch_endpoints(self, profile: ConnectionProfile) -> list[tuple[str, int]]:
-        """The connector's own upstream addresses, which must stay reachable."""
+        """The connector's own upstream addresses, which must stay reachable.
+
+        The connector pins one address when it dials, and a fresh lookup here can
+        return a different member of the same rotation: a deny-by-default table
+        that only listed the new answer cut the connection the connector was
+        already using, which reads as the peer resetting it. Both go in, and the
+        list is logged so a reset right after install can be traced.
+        """
         try:
             infos = socket.getaddrinfo(profile.connect_host, profile.connect_port, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise ConnectError("cannot resolve",
                                f"could not resolve {profile.connect_host} for the kill switch: {exc}") from exc
-        addresses = sorted({str(info[4][0]) for info in infos})
+        addresses = {str(info[4][0]) for info in infos}
+        pinned = self._connector.upstream_address if self._connector is not None else ""
+        if pinned:
+            addresses.add(pinned)
         if not addresses:
             raise ConnectError("cannot resolve", f"could not resolve {profile.connect_host}")
-        return [(address, profile.connect_port) for address in addresses]
+        ordered = sorted(addresses)
+        self.log_line(
+            f"kill switch keeps the connector endpoint reachable: {', '.join(ordered)}:{profile.connect_port}"
+        )
+        return [(address, profile.connect_port) for address in ordered]
 
     def _teardown(self) -> None:
         """Tunnel and rules down first, then the connector under them."""
         self._stop_monitor()
+        self._interface = TUN_INTERFACE
+        was_up, self._tunnel_up = self._tunnel_up, False
         detail = self._privileged.stop_tunnel()
-        if detail:
-            self.log_line(f"tunnel down: {detail}")
+        if was_up:
+            self.log_line(f"tunnel down: {detail or 'the tunnel is down'}")
+        elif detail:
+            # Nothing was up, so nothing came down. Saying "tunnel down" here
+            # read as a teardown of a tunnel the log had just reported starting.
+            self.log_line(f"nothing to tear down: {detail}")
         self._stop_connector_process()
 
     def _stop_connector(self) -> None:
@@ -771,7 +914,7 @@ class SessionController(QObject):
                             name="tunnelconnect-retry",
                         ).start()
                     return
-                health = check_through_tun()
+                health = check_through_tun(interface=self._interface)
                 if session != self._session:
                     return
                 if health.ok:
@@ -812,6 +955,9 @@ class SessionController(QObject):
 
     def shutdown(self) -> None:
         """Blocking teardown for app exit: leave no rules and no interface behind."""
+        # An import still decoding would be lost with the process, and with it
+        # every profile it had not saved yet.
+        self._wait_for_imports()
         self._retry_cancel.set()
         self._retrying = False
         self._session += 1

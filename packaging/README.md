@@ -1,6 +1,9 @@
 # Packaging
 
-Two artefacts come out of one tree, both from `.github/workflows/release.yml`:
+Two artefacts come out of one tree, both from `.github/workflows/release.yml`.
+That workflow only builds; a release is made by hand with
+`scripts/release.py`, which runs it, collects both artefacts, writes `SHA256SUMS`
+and drafts the notes. It has no tag trigger and publishes nothing itself:
 
 | Artefact | Shape | Runs on a machine with |
 | --- | --- | --- |
@@ -22,6 +25,15 @@ run.
 - **Qt plugins**: collected by PyInstaller from the PySide6 wheel.
 - **`wintun.dll`**: ships inside the Xray Windows archive and is placed beside
   `sing-box.exe`, which is where sing-box looks for it.
+- **Licences**: `packaging/licenses/` holds the texts that belong to this tree
+  (the full GPL-3.0, Chromium's notice, and `SOURCES.md` with the written offer
+  and the source of each component). `cores.json` lists, per platform, the
+  licence file each archive carries and its hash, so `fetch-cores.py` extracts
+  and verifies those from the same archive as the binary. The build assembles
+  all of them into a `licenses/` folder beside the executable, the AppImage puts
+  them in `usr/share/licenses/tunnelconnect/`, and the installer installs them
+  with the app. The About screen opens the same folder, so the texts are
+  readable without leaving the app.
 
 The cores are copied next to the executable as `cores/`, and
 `tunnelconnect.bundled` puts that folder first on `PATH` at start, in the window
@@ -57,20 +69,20 @@ is missing:
 
 ## Polkit / pkexec on Linux
 
-The elevated helper is started through `pkexec` (polkit) so it can install
-the nftables kill switch and TUN device. On most desktops pkexec prompts for
-your password and grants it, but if your account is not authorized you get:
+The elevated helper is started through `pkexec` (polkit), which prompts for the
+password of an administrator account once per session, at the first connect.
 
-    authorisation was not granted (pkexec reported 'not authorized')
+There is no polkit rule to install. An earlier revision of this repository
+shipped one, and it was wrong: a rule sees only the path of the program being
+elevated, and this app starts the helper either from the `.AppImage` file, whose
+path the user controls, or from the system Python with the helper module as an
+argument. A rule that allowed either path would let any local user run a program
+of their own choosing as root, with no password. The rule has been removed
+rather than narrowed, because there is no path it could safely name.
 
-Install the bundled polkit rule as root so your user can run the helper:
-
-    sudo cp packaging/polkit/90-tunnelconnect-helper.rules /etc/polkit-1/rules.d/
-    sudo systemctl restart polkit
-
-This allows any local user to start `TunnelConnect`/`tunnelconnect` through
-`pkexec` without being denied. After installing, reconnect and the helper
-should start without the authorization error.
+If pkexec answers "authorisation was not granted", the account you are using is
+not one polkit will elevate. Use an account in the `wheel` group (or the
+distribution's equivalent).
 
 ## Signing
 

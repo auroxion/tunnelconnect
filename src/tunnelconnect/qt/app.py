@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 
+from collections.abc import Sequence
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer
@@ -12,7 +13,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from tunnelconnect import __version__, bundled, lifetime
+from tunnelconnect import __version__, bundled, codec_cli, lifetime, opening
 from tunnelconnect.qt.icons import (  # noqa: F401 - re-exported for callers and tests
     TRAY_SIZES,
     TRAY_STATE_COLOURS,
@@ -25,6 +26,7 @@ from tunnelconnect.qt.icons import (  # noqa: F401 - re-exported for callers and
 )
 from tunnelconnect.qt.privilege import StartupPrivileges
 from tunnelconnect.qt.session import SessionController
+from tunnelconnect.qt.update import UpdatePrompt
 from tunnelconnect.qt.window import MainWindow
 
 
@@ -46,6 +48,10 @@ class SingleInstance(QObject):
     The window can be hidden while the tunnel stays up, so launching the app
     again is how it comes back. A local socket carries the request; Qt uses a
     named pipe for this on Windows, so the same code works on both.
+
+    The same message carries a config file that was opened from Explorer, so a
+    ``.tls`` double-clicked while the app sits in the tray lands in the window
+    that is already running instead of being lost to a second copy.
     """
 
     def __init__(self, key: str = "tunnelconnect-window", parent: QObject | None = None) -> None:
@@ -53,14 +59,22 @@ class SingleInstance(QObject):
         self.key = key
         self._server: QLocalServer | None = None
         self._connections: list[QLocalSocket] = []
+        #: A message can arrive in pieces, so each connection is buffered until
+        #: it is complete. Keyed by id(): the socket itself is not hashable.
+        self._buffers: dict[int, bytes] = {}
         self.on_raise = lambda: None
+        self.on_open = lambda _paths: None
 
-    def acquire(self) -> bool:
-        """True when this process owns the window, False when another one does."""
+    def acquire(self, paths: Sequence[str] = ()) -> bool:
+        """True when this process owns the window, False when another one does.
+
+        On the way out, a second launch hands the running window the files it
+        was asked to open.
+        """
         probe = QLocalSocket()
         probe.connectToServer(self.key)
         if probe.waitForConnected(500):
-            probe.write(b"raise\n")
+            probe.write(opening.message(paths))
             probe.flush()
             probe.waitForBytesWritten(500)
             probe.disconnectFromServer()
@@ -87,12 +101,24 @@ class SingleInstance(QObject):
 
     def _read(self) -> None:
         connection = self.sender()
-        if isinstance(connection, QLocalSocket) and b"raise" in bytes(connection.readAll()):
+        if not isinstance(connection, QLocalSocket):
+            return
+        key = id(connection)
+        buffer = self._buffers.get(key, b"") + bytes(connection.readAll())
+        if not opening.is_complete(buffer):
+            self._buffers[key] = buffer
+            return
+        self._buffers.pop(key, None)
+        raise_window, paths = opening.decode(buffer)
+        if raise_window:
             self.on_raise()
+        if paths:
+            self.on_open(paths)
 
     def _forget(self) -> None:
         connection = self.sender()
         if isinstance(connection, QLocalSocket):
+            self._buffers.pop(id(connection), None)
             if connection in self._connections:
                 self._connections.remove(connection)
             connection.deleteLater()
@@ -101,6 +127,7 @@ class SingleInstance(QObject):
         for connection in list(self._connections):
             connection.close()
         self._connections.clear()
+        self._buffers.clear()
         if self._server is not None:
             self._server.close()
             self._server = None
@@ -221,11 +248,22 @@ def run(argv: list[str] | None = None) -> int:
         from tunnelconnect.privileged import main as helper_main
 
         return helper_main(rest)
+    # The codec's command line travels with the executable: a terminal can ask
+    # this build what a config file holds. Everything that is not a codec
+    # subcommand - no arguments, an app option, a file path - still opens the
+    # window exactly as before.
+    codec_exit = codec_cli.maybe_run(arguments)
+    if codec_exit is not None:
+        return codec_exit
     # ``--smoke`` builds everything a launch builds and leaves immediately. It
     # exists because ``--selftest`` only inspects the bundle: it never
     # constructs the window, so a build that crashed on the first line of
     # startup still passed it. This is the cheap end-to-end a CI job can run.
     smoke = "--smoke" in arguments
+    # A config handed to the app: a .tls double-clicked in Explorer, or
+    # ``tunnelconnect some.tls`` in a terminal. Anything that is not one of the
+    # app's own options is a file to import.
+    paths = opening.config_paths(arguments)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     logging.getLogger("paramiko.transport").disabled = True
     _set_windows_app_id()
@@ -238,9 +276,10 @@ def run(argv: list[str] | None = None) -> int:
     app.setDesktopFileName("dev.tunnelconnect.App")
 
     # One window per session. A second launch just brings the running one back,
-    # which is how a hidden window is recovered now that there is no tray icon.
+    # which is how a hidden window is recovered now that there is no tray icon,
+    # and it hands over any config it was asked to open.
     instance = SingleInstance()
-    if not instance.acquire():
+    if not instance.acquire(paths):
         return 0
 
     # Windows asks for privileges now, at launch, and elevates only the helper:
@@ -263,8 +302,23 @@ def run(argv: list[str] | None = None) -> int:
         window.activateWindow()
 
     instance.on_raise = bring_to_front
+    instance.on_open = window.open_configs
     window.show()
+    # First launch asks which language to use; every launch after it reads the
+    # answer from the settings and applies it before the window paints. A smoke
+    # run is not a person at a keyboard, so it never waits on the question.
+    if not smoke:
+        window.ask_language_once()
     install_tray(app, window, controller, bring_to_front)
+
+    # One quiet check per launch, after the window is up and never on the way
+    # to a connect. It fails silent and it asks before it downloads anything.
+    updates = UpdatePrompt(controller, window)
+    window._update_prompt = updates          # keep it alive for as long as the window
+    QTimer.singleShot(1500, updates.start)
+    if paths:
+        # After the window is up, so a file it cannot use has somewhere to say so.
+        QTimer.singleShot(0, lambda: window.open_configs(paths))
 
     # A terminal Ctrl+C, a service stop, a closed terminal or a Windows console
     # break must tear the tunnel down, not orphan it. The helper watches this

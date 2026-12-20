@@ -27,6 +27,14 @@ PLATFORM_KEY = "windows-x64" if WINDOWS else "linux-x64"
 CORES = ROOT / "vendor" / "cores" / PLATFORM_KEY
 APP_NAME = "TunnelConnect"
 
+# The version resource the Windows executables carry. Without it, file properties
+# show no version and support cannot tell two builds apart. It is written from
+# src/tunnelconnect/__init__.py, so it cannot drift from what the app reports.
+sys.path.insert(0, str(ROOT / "scripts"))
+from version_info import read_version, write_version_file  # noqa: E402
+
+VERSION = read_version(ROOT)
+
 # Package data the app reads at run time: the format decoders' tables and the
 # stylesheet. Without these the frozen app starts and then cannot open a config.
 datas = collect_data_files("tunnelcodec") + collect_data_files("tunnelconnect")
@@ -43,7 +51,8 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=datas,
-    hiddenimports=["tunnelconnect.qt", "paramiko", "cryptography", "msgpack"],
+    hiddenimports=["tunnelconnect.qt", "tunnelcodec.cli", "paramiko", "cryptography", "msgpack",
+                   "argon2"],
     hookspath=[],
     runtime_hooks=[],
     excludes=excludes,
@@ -63,6 +72,7 @@ window = EXE(
     upx=False,
     console=False,
     icon=str(ICONS / "dev.tunnelconnect.App.ico") if WINDOWS else None,
+    version=str(write_version_file(ROOT / "build" / "version-window.txt", VERSION)) if WINDOWS else None,
 )
 
 exes = [window]
@@ -96,6 +106,13 @@ if WINDOWS:
             console=False,
             icon=str(ICONS / "dev.tunnelconnect.App.ico"),
             manifest=str(ROOT / "packaging" / "windows" / "helper.manifest"),
+            version=str(write_version_file(
+                ROOT / "build" / "version-helper.txt",
+                VERSION,
+                description="TunnelConnect privileged helper",
+                internal_name="TunnelConnectHelper",
+                original_filename="TunnelConnectHelper.exe",
+            )),
         )
     )
 
@@ -126,3 +143,20 @@ if CORES.is_dir():
     shutil.copytree(CORES, target)
 else:
     print(f"WARNING: no bundled cores at {CORES}; the release would need them on PATH")
+
+# One folder a person can open from the About box: this project's licence and
+# notice, the licence each bundled core shipped with, and the texts that belong
+# to this tree rather than to an archive (the full GPL, Chromium's notice, and
+# where each component's source is).
+licenses_dst = dist / "licenses"
+if licenses_dst.exists():
+    shutil.rmtree(licenses_dst)
+licenses_dst.mkdir()
+for ours in (ROOT / "LICENSE", ROOT / "NOTICE"):
+    shutil.copy2(ours, licenses_dst / ours.name)
+for folder in (CORES / "licenses", ROOT / "packaging" / "licenses"):
+    if folder.is_dir():
+        for item in sorted(folder.iterdir()):
+            if item.is_file():
+                shutil.copy2(item, licenses_dst / item.name)
+print(f"licences: {len(list(licenses_dst.iterdir()))} file(s) in {licenses_dst}")

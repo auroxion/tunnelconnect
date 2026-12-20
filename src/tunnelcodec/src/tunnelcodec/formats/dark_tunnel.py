@@ -32,6 +32,18 @@ _IV: bytes = bytes.fromhex("232e39185523184a5723586242200e05")
 
 _JSON_VALUE_PATCH = re.compile(r"(:\s*)(\$[A-Za-z0-9_]+)")
 
+#: What a decoded Dark Tunnel profile always carries. The locked block is in
+#: every file seen, under one spelling or the other depending on which envelope
+#: it came out of; a profile that keeps its settings in the clear carries a
+#: ``<protocol>TunnelConfig`` block instead.
+_LOCKED_FIELDS = ("encryptedLockedConfig", "EncryptedLockedConfig")
+
+
+def _looks_like_profile(decoded: dict[str, Any]) -> bool:
+    if any(field in decoded for field in _LOCKED_FIELDS):
+        return True
+    return any(isinstance(key, str) and key.endswith("TunnelConfig") for key in decoded)
+
 
 def _base64_decode_safe(data: str) -> bytes:
     data = data.strip()
@@ -124,13 +136,13 @@ class DarkTunnelFormat(FormatDecoder):
     def sniff(self, data: bytes) -> bool:
         with contextlib.suppress(Exception):
             text = data.decode("utf-8", errors="ignore").strip()
-            if text.startswith("darktunnel://"):
-                return True
             candidate = text.split("://", 1)[1] if "://" in text else text
             candidate = "".join(candidate.split())
             candidate = candidate.removeprefix("/")
             decoded = _base64_decode_safe(candidate)
-            return b"encryptedLockedConfig" in decoded[:4096]
+            # A link is not a config: the payload has to carry a field a real
+            # profile has before this decoder claims the file.
+            return b"encryptedLockedConfig" in decoded[:4096] or b"TunnelConfig" in decoded[:4096]
         return False
 
     def decode(self, data: bytes) -> DecodedConfig:
@@ -170,6 +182,17 @@ class DarkTunnelFormat(FormatDecoder):
             normalized = self._decode_json_envelope(outer)
         else:
             normalized = self._decode_binary_envelope(decoded_bytes)
+
+        if not _looks_like_profile(normalized):
+            # The link decoded and the layers opened, but what came out is not a
+            # profile: refusing it is the difference between "this file is not a
+            # Dark Tunnel config" and an empty profile imported as if it were.
+            raise DecodingError(
+                "This is not a Dark Tunnel config: the payload opened, but it has none of the fields "
+                "a Dark Tunnel profile carries (no encryptedLockedConfig, and no <protocol>TunnelConfig "
+                "block).",
+                format_name=self.format_id,
+            )
 
         return DecodedConfig(format_id=self.format_id, format_label=self.format_label, data=normalized)
 
@@ -212,7 +235,10 @@ class DarkTunnelFormat(FormatDecoder):
                 raise DecodingError("Decoded envelope was not a JSON object.", format_name=self.format_id)
             return normalized
 
-        return {"raw": _normalize_for_json(unpacked)}
+        raise DecodingError(
+            "This is not a Dark Tunnel config: the payload decrypted to something other than a profile.",
+            format_name=self.format_id,
+        )
 
 
 FORMAT = DarkTunnelFormat()

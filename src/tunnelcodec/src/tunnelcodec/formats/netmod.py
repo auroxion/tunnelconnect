@@ -101,8 +101,11 @@ class NetModFormat(FormatDecoder):
             if profile is None:
                 profile = decoded_text
 
-        if profile is None:
+        if profile is None and match is not None:
             # Some exports carry the profile JSON in the clear behind the scheme.
+            # Only behind it: a bare JSON document is somebody else's export, and
+            # claiming it here is how a V2Ray JSON file came to be labelled
+            # "NetMod VPN Client".
             with contextlib.suppress(json.JSONDecodeError):
                 profile = json.loads(payload)
 

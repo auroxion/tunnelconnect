@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
+import ipaddress
+import re
 import json
 import os
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -23,10 +27,19 @@ from tunnelconnect.connectors.v2ray_core import build_core_config
 from tunnelconnect.core_config import validate_config
 from tunnelconnect.exceptions import ConnectorError, MissingRuntimeError
 from tunnelconnect import bundled
-from tunnelconnect.profile import ConnectionKind, ConnectionProfile, _sanitize_dark_tunnel_v2ray
+from tunnelconnect.profile import (
+    ConnectionKind,
+    ConnectionProfile,
+    _sanitize_dark_tunnel_v2ray,
+    substitute_placeholders,
+)
 
 _CHAIN_STARTUP_GRACE_SECONDS = 1.5
 _TCP_CONNECT_TIMEOUT_SECONDS = 15.0
+#: Ports that mean TLS when the config says nothing about it. A payload
+#: written in the clear to one of these is refused by any real TLS endpoint.
+_TLS_PORTS = frozenset({443, 8443, 2053, 2083, 2087, 2096})
+
 _PAYLOAD_RESPONSE_READ_TIMEOUT_SECONDS = 3.0
 _PAYLOAD_RESPONSE_MAX_BYTES = 4096
 _GATEWAY_BODY_PREVIEW_BYTES = 512
@@ -92,6 +105,72 @@ def _build_chain_config(embedded: dict[str, Any], *, socks_port: int, core_port:
     return config
 
 
+def authenticate_transport(transport: paramiko.Transport, profile: ConnectionProfile,
+                           values: dict[str, Any] | None = None, *,
+                           username: str | None = None) -> None:
+    """Log in over ``transport`` with ``profile``'s own credentials.
+
+    Module level so the connection probe can test a profile without building a
+    connector: a probe that logged in its own way would be testing itself.
+    """
+    values = values or {}
+    username = username or profile.username or "guest"
+    private_key = str(values.get("private_key") or profile.private_key)
+    passphrase = values.get("private_key_passphrase") or profile.private_key_passphrase
+    use_agent = bool(values.get("use_ssh_agent", profile.use_ssh_agent))
+
+    if private_key:
+        key_path = Path(private_key).expanduser()
+        if not key_path.is_file():
+            raise ConnectorError(f"stage=ssh_auth: private key does not exist: {key_path}")
+        if not hasattr(paramiko, "DSSKey") and _looks_like_dsa_key(key_path):
+            raise ConnectorError(
+                "stage=ssh_auth: this is a DSA key and paramiko 5 no longer supports DSA; "
+                "convert it to Ed25519, ECDSA or RSA"
+            )
+        key_errors: list[str] = []
+        key_types = _loadable_key_types()
+        if not key_types:  # pragma: no cover - every supported paramiko ships at least RSA
+            raise ConnectorError("stage=ssh_auth: this paramiko build exposes no private-key loaders")
+        for key_type in key_types:
+            try:
+                key = key_type.from_private_key_file(str(key_path), password=passphrase)
+                transport.auth_publickey(username, key)
+                return
+            except (paramiko.SSHException, ValueError, OSError) as exc:
+                key_errors.append(f"{key_type.__name__}: {exc}")
+        raise ConnectorError(f"stage=ssh_auth: could not load private key: {'; '.join(key_errors)}")
+
+    if use_agent:
+        agent = paramiko.Agent()
+        try:
+            for key in agent.get_keys():
+                try:
+                    transport.auth_publickey(username, key)
+                    return
+                except paramiko.AuthenticationException:
+                    continue
+        finally:
+            agent.close()
+        raise ConnectorError("stage=ssh_auth: SSH agent had no accepted key")
+
+    password = values.get("password", profile.password)
+    if password:
+        transport.auth_password(username, password, event=None)
+        return
+
+    try:
+        transport.auth_none(username)
+        return
+    except paramiko.BadAuthenticationType as exc:
+        if "password" in exc.allowed_types:
+            transport.auth_password(username, "", event=None)
+            return
+        raise ConnectorError(
+            f"stage=ssh_auth: server requires an unsupported authentication method: {exc.allowed_types}"
+        ) from exc
+
+
 class SshPayloadConnector(BaseConnector):
     """SSH-over-(optionally-injected-front-connection) with a local SOCKS5 proxy."""
 
@@ -143,8 +222,16 @@ class SshPayloadConnector(BaseConnector):
         )
         self._raw_socket = sock
 
+        # Before anything is written: a payload sent in the clear to a TLS port
+        # is answered with "the plain HTTP request was sent to HTTPS port", and
+        # the SSH handshake after it would be refused the same way.
+        if self._wants_tls():
+            sock = self._start_tls(sock, lambda: socket.create_connection(
+                (dial_host, profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS))
+            self._raw_socket = sock
+
         if profile.payload:
-            self._send_payload_and_drain_response(sock)
+            sock = self._send_payload_and_drain_response(sock)
 
         ssh_target = (
             f"{profile.ssh_host}:{profile.ssh_port}"
@@ -217,7 +304,9 @@ class SshPayloadConnector(BaseConnector):
         if not isinstance(embedded, dict):
             return None
 
-        binary = shutil.which("xray") or shutil.which("v2ray")
+        binary = bundled.core_binary("xray")
+        if binary is None and not bundled.frozen():
+            binary = bundled.core_binary("v2ray")
         if binary is None:
             raise MissingRuntimeError(
                 "This config chains a V2Ray core behind SSH (inject mode), but no xray or v2ray "
@@ -356,7 +445,126 @@ class SshPayloadConnector(BaseConnector):
             except (OSError, ChannelOpenError):
                 channel.close()
 
-    def _send_payload_and_drain_response(self, sock: socket.socket) -> None:
+    def _wants_tls(self) -> bool:
+        """Whether this profile's payload and SSH handshake travel inside TLS.
+
+        The config says so when it lists SSL among its methods; that is read into
+        ``profile.tls``. When it says nothing, a TLS port decides: writing a
+        plain payload to port 443 is what produced a Cloudflare 400 four times
+        over, and a config that really wanted plain HTTP on that port would be
+        the odd one out.
+        """
+        if self.profile.tls:
+            return True
+        return int(self.profile.connect_port or 0) in _TLS_PORTS
+
+    def _configured_sni(self) -> str:
+        """The config's SNI, with any placeholder tokens resolved.
+
+        A config can write [host] in its SNI field exactly as it does in the
+        payload. Sending the token itself asks every front for a name no zone
+        serves, which is a handshake failure that looks like a dead config.
+        """
+        raw = (self.profile.sni or "").strip()
+        if not raw:
+            return ""
+        return substitute_placeholders(
+            raw, target_host=self._front_name() or self.profile.connect_host,
+            target_port=self.profile.connect_port,
+        ).strip()
+
+    def _front_name(self) -> str:
+        """The name the payload's own requests carry in Host.
+
+        That is the zone the front serves, so it is the name to ask for when the
+        configured SNI does not work: falling back to the connect host instead
+        lands the session in whatever zone that address answers for.
+        """
+        for block in reversed(self._payload_request_blocks()):
+            match = re.search(r"(?im)^Host:[ \t]*([^\s]+)", block)
+            if match:
+                # A Host line can end in the payload's own tokens ([crlf] and
+                # friends) when the config wrote it that way; the name stops
+                # where the token starts.
+                name = match.group(1).strip().split("[")[0].rstrip(".:")
+                if name and not _is_ip_literal(name):
+                    return name
+        return self.profile.ssh_host or ""
+
+    def _start_tls(self, sock: socket.socket, connect) -> ssl.SSLSocket:
+        """Wrap the socket, asking for the configured name, then the front, then the host.
+
+        A config's SNI is often stale or a decoy: it asks for a name its front
+        does not serve and the handshake is refused, while the front answers
+        happily for the name the payload itself uses. That name is tried before
+        the connect host, and the log says which name the session ended up on.
+        """
+        host = self.profile.connect_host
+        configured = self._configured_sni()
+        front = self._front_name()
+        names: list[str] = []
+        for name in (configured, front, host):
+            if name and name not in names:
+                names.append(name)
+        why = "the config asks for SSL" if self.profile.tls else f"port {self.profile.connect_port} is a TLS port"
+        bypass = bool(self.profile.extra.get("ssl_bypass")) if isinstance(self.profile.extra, dict) else False
+        # A decoy name is the point of these configs: the certificate presented
+        # belongs to the front host, never to the name being asked for, so
+        # verifying against the decoy can only fail. HTTP Injector and HTTP
+        # Custom do not verify in that case either.
+        decoy = bool(configured) and configured != host
+        context = ssl.create_default_context()
+        if bypass or decoy:
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            reason = "this config asks for that" if bypass else f"{configured} is a decoy name, not the host"
+            self.log(f"stage=tls: certificate verification is off, because {reason}")
+        else:
+            self.log(f"stage=tls: the certificate will be verified against {host}")
+        last_error: Exception | None = None
+        for index, name in enumerate(names):
+            self.log(f"stage=tls: starting TLS with {name} ({why}); payload and SSH travel inside it")
+            try:
+                wrapped = context.wrap_socket(sock, server_hostname=name)
+                self.log(f"stage=tls: the session is with {name}")
+                return wrapped
+            except Exception as exc:  # noqa: BLE001 - every failure here must reach the log
+                last_error = exc
+                with contextlib.suppress(Exception):
+                    sock.close()
+                if index + 1 < len(names):
+                    self.log(
+                        f"stage=tls: {name} was refused ({type(exc).__name__}: {exc}); "
+                        f"trying {names[index + 1]}"
+                    )
+                    try:
+                        sock = connect()
+                    except Exception as reopen_exc:  # noqa: BLE001
+                        raise ConnectorError(
+                            f"stage=tls: could not reconnect to try {names[index + 1]} "
+                            f"({type(reopen_exc).__name__}: {reopen_exc})"
+                        ) from reopen_exc
+                    continue
+                # The last name failing has no successor to log, and a TLS
+                # failure with no line at all is worse than a wrong one.
+                self.log(f"stage=tls: {name} was refused ({type(exc).__name__}: {exc})")
+                break
+        raise ConnectorError(
+            f"stage=tls: no TLS session with {', '.join(names)} "
+            f"({type(last_error).__name__}: {last_error}); nothing was sent, so the payload and the SSH "
+            "handshake were not attempted"
+        ) from last_error
+
+    def _send_payload_and_drain_response(self, sock: socket.socket) -> socket.socket:
+        """Send the injector payload and return the socket the SSH handshake uses.
+
+        A payload can hold a decoy request followed by the real one. Some fronts
+        refuse the pair (403 for a host they do not serve) and accept the second
+        request on its own with 101 Switching Protocols, so a 4xx reply is
+        retried once on a fresh connection with that request alone. The retry
+        only runs when the payload really holds more than one request, so a
+        single-request payload behaves exactly as before.
+        """
         self.log("stage=gateway_payload: sending injector payload ...")
         try:
             sock.sendall(self.profile.payload.encode("utf-8", errors="replace"))
@@ -372,13 +580,112 @@ class SshPayloadConnector(BaseConnector):
                     "stage=gateway_response: gateway closed the connection without accepting the payload; "
                     "likely payload/endpoint protocol mismatch (check TLS-vs-plain-HTTP, Host, method, and CRLFs)"
                 )
-            self._handle_gateway_response(response)
         except TimeoutError:
             self.log("stage=gateway_response: no response within 3.0s; continuing to SSH")
+            return sock
         except socket.timeout:
             self.log("stage=gateway_response: no response within 3.0s; continuing to SSH")
+            return sock
         finally:
             sock.settimeout(None)
+
+        status_code = _status_code(_parse_http_response(response)[0] or "")
+        if status_code is not None and 400 <= status_code < 500 and len(self._payload_request_blocks()) > 1:
+            retried = self._retry_with_last_request(status_code)
+            if retried is not None:
+                return retried
+        self._handle_gateway_response(response)
+        return sock
+
+    def _payload_request_blocks(self) -> list[str]:
+        """The blank-line-separated requests a payload holds, in order."""
+        payload = (self.profile.payload or "").strip()
+        if not payload:
+            return []
+        # A blank line separates the requests, and a payload written with CRLF
+        # has "\r\n\r\n" there, which a plain "\n\n" split would miss.
+        return [block for block in re.split(r"\r?\n[ \t]*\r?\n", payload) if block.strip()]
+
+    def _last_request_block(self) -> str:
+        """The payload's last request on its own, with the front named as its Host.
+
+        The Host is forced only when the request names the connect host, because
+        a front answers for its own name and refuses the address it was dialled
+        at. Anything else in the request is left as the file wrote it.
+        """
+        blocks = self._payload_request_blocks()
+        if len(blocks) < 2:
+            return ""
+        block = blocks[-1].rstrip()
+        host = self.profile.connect_host
+        front = self.profile.sni or ""
+        if host and front and host != front:
+            block = re.sub(r"(?im)^Host:[ \t]*" + re.escape(host) + r"[ \t]*$", f"Host: {front}", block)
+        # The blank line that ends the request is part of the payload's shape,
+        # not padding: without it the front keeps waiting for the rest of the
+        # request and never answers.
+        return block + "\r\n\r\n"
+
+    def _retry_with_last_request(self, status_code: int) -> socket.socket | None:
+        """Reconnect and send only the payload's last request. None means it failed."""
+        block = self._last_request_block()
+        if not block:
+            return None
+        first_line = block.strip().splitlines()[0] if block.strip() else ""
+        self.log(
+            f"stage=gateway_response: {status_code} for the whole payload; retrying this attempt with the "
+            f"last request on its own ({first_line})"
+        )
+        dial_host = self._pinned_address or self.profile.connect_host
+        try:
+            sock = socket.create_connection(
+                (dial_host, self.profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
+            )
+            if self._wants_tls():
+                sock = self._start_tls(sock, lambda: socket.create_connection(
+                    (dial_host, self.profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS))
+            self._raw_socket = sock
+            sock.sendall(block.encode("utf-8", errors="replace"))
+            sock.settimeout(_PAYLOAD_RESPONSE_READ_TIMEOUT_SECONDS)
+            try:
+                response = sock.recv(_PAYLOAD_RESPONSE_MAX_BYTES)
+            except (TimeoutError, socket.timeout):
+                self.log("stage=gateway_response: the last request was not answered within 3.0s")
+                with contextlib.suppress(Exception):
+                    sock.close()
+                raise ConnectorError(
+                    "stage=gateway_response: the front never answered the last request, so the connection "
+                    "was not upgraded and SSH was not attempted. Speaking SSH into a socket that is not a "
+                    "tunnel fails as a banner or credential error, which is not what happened here."
+                )
+            finally:
+                sock.settimeout(None)
+        except OSError as exc:
+            # Only the reconnect belongs here: a TLS or protocol failure raised
+            # below is the attempt's own answer and must reach the caller.
+            self.log(f"stage=gateway_response: the retry with the last request could not connect ({exc})")
+            return None
+
+        if not response:
+            self.log("stage=gateway_response: the front closed the connection on the last request")
+            with contextlib.suppress(Exception):
+                sock.close()
+            return None
+        status_line = _parse_http_response(response)[0] or ""
+        code = _status_code(status_line)
+        if code != 101:
+            # Only a switch of protocols makes this socket a tunnel. Anything
+            # else - a refusal, a plain page, or bytes that are not HTTP - is a
+            # failed attempt, not an invitation to start SSH on it.
+            self.log(
+                f"stage=gateway_response: the last request did not switch protocols "
+                f"({status_line or 'no status line'})"
+            )
+            with contextlib.suppress(Exception):
+                sock.close()
+            return None
+        self.log(f"stage=gateway_response: the last request was accepted ({status_line})")
+        return sock
 
     def _handle_gateway_response(self, response: bytes) -> None:
         status_line, headers, body = _parse_http_response(response)
@@ -417,61 +724,7 @@ class SshPayloadConnector(BaseConnector):
         self._authenticate_transport(transport, username, {})
 
     def _authenticate_transport(self, transport: paramiko.Transport, username: str, values: dict[str, Any]) -> None:
-        profile = self.profile
-        private_key = str(values.get("private_key") or profile.private_key)
-        passphrase = values.get("private_key_passphrase") or profile.private_key_passphrase
-        use_agent = bool(values.get("use_ssh_agent", profile.use_ssh_agent))
-
-        if private_key:
-            key_path = Path(private_key).expanduser()
-            if not key_path.is_file():
-                raise ConnectorError(f"stage=ssh_auth: private key does not exist: {key_path}")
-            if not hasattr(paramiko, "DSSKey") and _looks_like_dsa_key(key_path):
-                raise ConnectorError(
-                    "stage=ssh_auth: this is a DSA key and paramiko 5 no longer supports DSA; "
-                    "convert it to Ed25519, ECDSA or RSA"
-                )
-            key_errors: list[str] = []
-            key_types = _loadable_key_types()
-            if not key_types:  # pragma: no cover - every supported paramiko ships at least RSA
-                raise ConnectorError("stage=ssh_auth: this paramiko build exposes no private-key loaders")
-            for key_type in key_types:
-                try:
-                    key = key_type.from_private_key_file(str(key_path), password=passphrase)
-                    transport.auth_publickey(username, key)
-                    return
-                except (paramiko.SSHException, ValueError, OSError) as exc:
-                    key_errors.append(f"{key_type.__name__}: {exc}")
-            raise ConnectorError(f"stage=ssh_auth: could not load private key: {'; '.join(key_errors)}")
-
-        if use_agent:
-            agent = paramiko.Agent()
-            try:
-                for key in agent.get_keys():
-                    try:
-                        transport.auth_publickey(username, key)
-                        return
-                    except paramiko.AuthenticationException:
-                        continue
-            finally:
-                agent.close()
-            raise ConnectorError("stage=ssh_auth: SSH agent had no accepted key")
-
-        password = values.get("password", profile.password)
-        if password:
-            transport.auth_password(username, password, event=None)
-            return
-
-        try:
-            transport.auth_none(username)
-            return
-        except paramiko.BadAuthenticationType as exc:
-            if "password" in exc.allowed_types:
-                transport.auth_password(username, "", event=None)
-                return
-            raise ConnectorError(
-                f"stage=ssh_auth: server requires an unsupported authentication method: {exc.allowed_types}"
-            ) from exc
+        authenticate_transport(transport, self.profile, values, username=username)
 
     def _open_channel(self, dest_host: str, dest_port: int) -> SocketLike:
         if self._transport is None or not self._transport.is_active():
@@ -545,6 +798,14 @@ class SshPayloadConnector(BaseConnector):
                 self._raw_socket.close()
             except OSError:
                 pass
+
+
+def _is_ip_literal(value: str) -> bool:
+    try:
+        ipaddress.ip_address(value.strip("[]"))
+    except ValueError:
+        return False
+    return True
 
 
 def _parse_http_response(response: bytes) -> tuple[str | None, dict[str, str], bytes]:

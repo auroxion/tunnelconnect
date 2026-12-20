@@ -27,8 +27,9 @@ from PySide6.QtGui import (
     QPen,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QWidget
 
+from tunnelconnect import i18n, traffic
 from tunnelconnect.qt import paint, theme
 
 
@@ -194,17 +195,37 @@ class HeaderBar(QWidget):
         self._back = False
         self._drag_offset: QPoint | None = None
 
-        self.menu_button = GlyphButton("menu", self, tooltip="Menu")
+        self.menu_button = GlyphButton("menu", self, tooltip=i18n.tr("Menu"))
         self.menu_button.move(12, 13)
         self.menu_button.clicked.connect(self.menu_clicked)
 
-        self.logs_button = GlyphButton("terminal", self, tooltip="Logs")
+        self.logs_button = GlyphButton("terminal", self, tooltip=i18n.tr("Logs"))
         self.logs_button.move(264, 13)
         self.logs_button.clicked.connect(self.logs_clicked)
 
-        self.close_button = GlyphButton("close", self, icon_size=10.0, stroke=1.9, tooltip="Close")
+        self.close_button = GlyphButton("close", self, icon_size=10.0, stroke=1.9, tooltip=i18n.tr("Close"))
         self.close_button.move(300, 13)
         self.close_button.clicked.connect(self.close_clicked)
+
+    def apply_direction(self) -> None:
+        """Put the menu and the close button on the side the language reads from.
+
+        The window is a fixed column with its buttons placed by hand, so the
+        mirroring is done here rather than left to Qt: in a right-to-left
+        language the menu belongs on the right and close on the left.
+        """
+        rtl = QApplication.layoutDirection() == Qt.LayoutDirection.RightToLeft
+        size = self.menu_button.width()
+
+        def x(normal: int, width: int) -> int:
+            return theme.W - normal - width if rtl else normal
+
+        self.menu_button.move(x(12, size), 13)
+        self.logs_button.move(x(264, size), 13)
+        self.close_button.move(x(300, size), 13)
+        self.menu_button.setToolTip(i18n.tr("Back" if self._back else "Menu"))
+        self.logs_button.setToolTip(i18n.tr("Logs"))
+        self.close_button.setToolTip(i18n.tr("Close"))
 
     def set_title(self, title: str) -> None:
         self._title = title
@@ -213,7 +234,7 @@ class HeaderBar(QWidget):
     def set_back(self, back: bool) -> None:
         self._back = back
         self.menu_button.set_icon("back" if back else "menu")
-        self.menu_button.setToolTip("Back" if back else "Menu")
+        self.menu_button.setToolTip(i18n.tr("Back" if back else "Menu"))
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
@@ -286,8 +307,10 @@ class ProfilePopup(QWidget):
         self._names = names
         self._current = current
         self._hover = current if 0 <= current < len(names) else 0
-        self._top = 0
         self._visible = min(self.MAX_ROWS, max(1, len(names)))
+        # Open around the selected profile: with more profiles than rows, a
+        # list that always started at the top hid the profile in use.
+        self._top = max(0, min(self._hover - self._visible // 2, len(names) - self._visible))
         height = self._visible * self.ROW_H + self.PAD * 2
         self.setFixedSize(theme.DD_W, height)
         self.setMouseTracking(True)
@@ -319,12 +342,32 @@ class ProfilePopup(QWidget):
             endpoint_text = paint.elide(painter, endpoint, mono, 132)
             name_width = self.width() - 30 - 140
             text = paint.elide(painter, name, font, name_width)
-            paint.draw_text(painter, text, QRectF(18, y + 9, name_width, 18), font,
-                            theme.color(theme.TEXT), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-            paint.draw_text(painter, endpoint_text, QRectF(self.width() - 146, y + 11, 132, 16),
+            rtl = QApplication.layoutDirection() == Qt.LayoutDirection.RightToLeft
+            name_align = Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft
+            endpoint_align = Qt.AlignmentFlag.AlignLeft if rtl else Qt.AlignmentFlag.AlignRight
+            name_x = self.width() - 18 - name_width if rtl else 18
+            endpoint_x = 14 if rtl else self.width() - 146
+            paint.draw_text(painter, text, QRectF(name_x, y + 9, name_width, 18), font,
+                            theme.color(theme.TEXT), name_align | Qt.AlignmentFlag.AlignTop)
+            paint.draw_text(painter, endpoint_text, QRectF(endpoint_x, y + 11, 132, 16),
                             mono, theme.color(theme.FAINT),
-                            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
+                            endpoint_align | Qt.AlignmentFlag.AlignTop)
+        if len(self._names) > self._visible:
+            self._draw_scroll_hint(painter)
         painter.end()
+
+    def _draw_scroll_hint(self, painter: QPainter) -> None:
+        """Thin bar on the right edge: the profile list runs past the popup."""
+        track_top = self.PAD + 4
+        track_h = self.height() - self.PAD * 2 - 8
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(theme.color(theme.MENU_LINE))
+        painter.drawRoundedRect(QRectF(self.width() - 5, track_top, 2, track_h), 1, 1)
+        thumb_h = max(16.0, track_h * self._visible / len(self._names))
+        max_top = len(self._names) - self._visible
+        offset = (track_h - thumb_h) * (self._top / max_top) if max_top > 0 else 0.0
+        painter.setBrush(theme.color(theme.FAINT))
+        painter.drawRoundedRect(QRectF(self.width() - 5, track_top + offset, 2, thumb_h), 1, 1)
 
     def _row_at(self, pos: QPoint) -> int | None:
         if pos.y() < self.PAD:
@@ -334,6 +377,26 @@ class ProfilePopup(QWidget):
             return None
         index = self._top + int(row)
         return index if index < len(self._names) else None
+
+    def wheelEvent(self, event) -> None:  # noqa: N802 - Qt API
+        steps = event.angleDelta().y()
+        if steps:
+            self._scroll(-1 if steps > 0 else 1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def _scroll(self, delta: int) -> None:
+        """Move the window over the profile list and keep the highlight in it."""
+        top = max(0, min(self._top + delta, len(self._names) - self._visible))
+        if top == self._top:
+            return
+        self._top = top
+        if self._hover < self._top:
+            self._hover = self._top
+        elif self._hover >= self._top + self._visible:
+            self._hover = self._top + self._visible - 1
+        self.update()
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt API
         row = self._row_at(event.position().toPoint())
@@ -389,7 +452,7 @@ class ProfileDropdown(FocusRingMixin, QWidget):
         self._index = -1
         self._hover = False
         self._pressed = False
-        self.setToolTip("Choose a profile")
+        self.setToolTip(i18n.tr("Choose a profile"))
 
     def set_profiles(self, profiles: list[tuple[str, str]], index: int) -> None:
         self._profiles = profiles
@@ -420,15 +483,21 @@ class ProfileDropdown(FocusRingMixin, QWidget):
         painter.setBrush(theme.color(fill))
         painter.drawRoundedRect(QRectF(0, 0, self.width(), self.height()), theme.DD_RADIUS, theme.DD_RADIUS)
 
-        name = self._name or "No profile loaded"
+        name = self._name or i18n.tr("No profile loaded")
         color = theme.TEXT if self._name else theme.FAINT
         font = theme.font(12.5, 600)
+        rtl = QApplication.layoutDirection() == Qt.LayoutDirection.RightToLeft
         text = paint.elide(painter, name, font, theme.DD_TEXT_W)
-        paint.draw_text(painter, text, QRectF(14, 10, theme.DD_TEXT_W, 18), font, theme.color(color),
-                        Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        text_x = theme.DD_W - 14 - theme.DD_TEXT_W if rtl else 14
+        align = Qt.AlignmentFlag.AlignRight if rtl else Qt.AlignmentFlag.AlignLeft
+        paint.draw_text(painter, text, QRectF(text_x, 10, theme.DD_TEXT_W, 18), font, theme.color(color),
+                        align | Qt.AlignmentFlag.AlignTop)
 
         chevron = theme.CHEVRON_HOVER if self._hover else theme.CHEVRON
-        paint.draw_icon(painter, "chevron", theme.DD_CHEVRON_X - theme.DD_X,
+        chevron_x = theme.DD_CHEVRON_X - theme.DD_X
+        if rtl:
+            chevron_x = theme.DD_W - chevron_x - 10
+        paint.draw_icon(painter, "chevron", chevron_x,
                         theme.DD_CHEVRON_Y_OFF, 10, theme.color(chevron), 1.1)
 
         if self._focused():
@@ -730,6 +799,41 @@ class StatusBlock(QWidget):
                                QRectF(0, theme.DETAIL_Y - theme.STATUS_Y, theme.STATUS_W, 60),
                                theme.font(11.5, 400), theme.color(self._detail_color),
                                theme.DETAIL_LINE_HEIGHT)
+        painter.end()
+
+
+class TrafficReadout(QWidget):
+    """One line under the disc: what the tunnel is carrying right now.
+
+    Hidden unless the tunnel is up, so the idle window keeps the approved
+    layout exactly as it was.
+    """
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(theme.STATUS_W, theme.TRAFFIC_H)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._text = traffic.format_sample(None)
+        self.setVisible(False)
+
+    def set_sample(self, sample: traffic.TrafficSample | None) -> None:
+        self._text = traffic.format_sample(sample)
+        self.update()
+
+    def text(self) -> str:
+        return self._text
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt API
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        # Rates are numbers and Latin units: pinned left-to-right so an Arabic
+        # window does not reorder them into "MB/s 94.1 ↑".
+        text = self._text
+        if i18n.is_rtl():
+            text = "\u202a" + text + "\u202c"
+        paint.draw_text(painter, text, QRectF(0, 0, theme.STATUS_W, theme.TRAFFIC_H),
+                        theme.font(10.5, 400, mono=True), theme.color(theme.SUB),
+                        Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter)
         painter.end()
 
 

@@ -1,32 +1,91 @@
-name: Build and release
+name: Build
 
+# Builds the two release artefacts on the hosts that can build them.
+#
+# A successful run can also publish what it built, so a green build leaves a
+# downloadable file behind instead of an artifact that expires. That is what the
+# two dispatch inputs decide:
+#
+#   publish       on by default: publish the artifacts as a GitHub release.
+#                 Unchecked, the run leaves artifacts only, and nothing appears
+#                 on the releases page.
+#   release_type  "prerelease" (default) keeps the build out of "latest", so the
+#                 app's update check never offers it. "release" makes it the
+#                 latest version, which every user is then offered: it is only
+#                 accepted on main, because that is the release path.
+#
+# A real release can still be made by hand with scripts/release.py. There is no
+# tag trigger, because a release is not made by pushing a tag.
 on:
-  push:
-    tags:
-      - 'v*.*.*'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publish the built artifacts as a GitHub release (uncheck for artifacts only)'
+        type: boolean
+        default: true
+      release_type:
+        description: 'prerelease: not offered to users. release: becomes the latest version, main only'
+        type: choice
+        options:
+          - prerelease
+          - release
+        default: prerelease
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   appimage:
-    runs-on: ubuntu-24.04
+    # The oldest Ubuntu the image has to run on, not the newest: PyInstaller puts
+    # the build host's libstdc++ and X11 stack inside the image, and a copy built
+    # on 24.04 refuses to start on 22.04 (its libstdc++ needs GLIBC_2.38).
+    runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@v4
+      # setup-uv stopped publishing major tags at v8, so this one is pinned to a release.
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Install build dependencies
+        # The X11 libraries are here so the image can carry them: Qt's xcb
+        # plugin links them, a bare desktop does not have them, and PyInstaller
+        # can only collect what this host can resolve. xvfb runs the packaged
+        # image without a real display. A user needs none of these.
         run: |
           sudo apt-get update
-          sudo apt-get install -y python3-venv python3-dev pkg-config libegl1
+          sudo apt-get install -y python3-venv python3-dev pkg-config libegl1 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-render-util0 libxcb-shape0 libxcb-util1 libxcb-xkb1 \
+            libxkbcommon-x11-0 xvfb
       - name: Build AppImage
         run: ./scripts/build-appimage.sh "${GITHUB_REF_NAME#v}"
-      - uses: actions/upload-artifact@v4
+      - name: Start the image with the host's X11 libraries hidden
+        # The build script opens the window from the extracted image, but this
+        # host has the libraries, so a copy the image forgot could still be
+        # loaded from here. Hide them and start it again: this is what a bare
+        # desktop looks like, and it is the only way to prove the image carries
+        # its own.
+        run: |
+          set -eu
+          image="${PWD}/$(ls TunnelConnect-*-x86_64.AppImage)"
+          work="$(mktemp -d)"
+          ( cd "${work}" && "${image}" --appimage-extract >/dev/null )
+          cat > "${work}/prove.sh" <<'PROVE'
+          set -eu
+          root="$1"
+          masked=0
+          for path in $(ldconfig -p | awk '/libxcb-(cursor|icccm|image|keysyms|render-util|shape|util|xkb)\.so|libxkbcommon-x11\.so/ {print $NF}'); do
+            mount --bind /dev/null "$(readlink -f "${path}")"
+            masked=$((masked+1))
+          done
+          [ "${masked}" -ge 9 ] || { echo "hid ${masked} libraries, expected at least 9: the host is not what this check assumes" >&2; exit 1; }
+          xvfb-run -a env QT_QPA_PLATFORM=xcb "${root}/AppRun" --smoke
+          PROVE
+          sudo unshare -m --propagation private bash "${work}/prove.sh" "${work}/squashfs-root"
+      - uses: actions/upload-artifact@v7
         with:
           name: tunnelconnect-appimage
           path: '*.AppImage'
@@ -35,13 +94,14 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: astral-sh/setup-uv@v4
+      # setup-uv stopped publishing major tags at v8, so this one is pinned to a release.
+      - uses: astral-sh/setup-uv@v10.4.2
       - name: Install Inno Setup
         run: choco install innosetup --yes
       - name: Build the Windows app and installer
@@ -53,44 +113,168 @@ jobs:
         run: .\dist\TunnelConnect\TunnelConnect.exe --smoke
       # The installer is the only Windows artefact: the app folder is built and
       # checked here, then packed by Inno Setup.
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: tunnelconnect-windows-installer
           path: '*-windows-x64-setup.exe'
           if-no-files-found: error
 
-  github-bot-release:
-    if: startsWith(github.ref, 'refs/tags/v')
+  publish:
+    # Publishes what the two build jobs produced, when the run was asked to.
+    # Both inputs are read once, in the first step, so every later step and the
+    # report agree on what this run decided.
     needs: [appimage, windows]
+    if: |
+      !startsWith(github.ref, 'refs/tags/') &&
+      (github.event_name != 'workflow_dispatch' || github.event.inputs.publish != 'false')
     runs-on: ubuntu-24.04
+    permissions:
+      # The build jobs read the repository; only this one may write a release.
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Decide what this run publishes
+        id: decide
+        env:
+          # Passed through the environment, never interpolated into the script:
+          # an input is a value here, not something that can become code.
+          INPUT_PUBLISH: ${{ github.event.inputs.publish }}
+          INPUT_TYPE: ${{ github.event.inputs.release_type }}
+        run: |
+          set -eu
+          publish="${INPUT_PUBLISH:-true}"
+          kind="${INPUT_TYPE:-prerelease}"
+          if [ "${publish}" != "true" ]; then
+            echo "publish is off for this run: artifacts only, nothing on the releases page"
+            echo "publish=no" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+          case "${kind}" in
+            prerelease|release) ;;
+            *) echo "::error::unknown release_type '${kind}'"; exit 1 ;;
+          esac
+          if [ "${kind}" = "release" ] && [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::release_type=release is only allowed on main, and this run is on ${GITHUB_REF_NAME}. A full release becomes 'latest', which every user's update check offers, so it is not published from a branch. Run it on main, or choose prerelease."
+            exit 1
+          fi
+          echo "publish=yes" >> "${GITHUB_OUTPUT}"
+          echo "kind=${kind}" >> "${GITHUB_OUTPUT}"
+          echo "this run publishes a ${kind}"
+      - if: steps.decide.outputs.publish == 'yes'
+        uses: actions/download-artifact@v7
         with:
-          name: tunnelconnect-appimage
-      - uses: actions/download-artifact@v4
-        with:
-          name: tunnelconnect-windows-installer
-      - name: Publish GitHub release as github-actions[bot]
-        uses: softprops/action-gh-release@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          generate_release_notes: true
-          files: '*'
-
-  aur:
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v4
-      - name: Update AUR package version
-        run: sed -i "s/^pkgver=.*/pkgver=${GITHUB_REF_NAME#v}/" packaging/aur/PKGBUILD
-      - name: Publish package to AUR
-        uses: KSXGitHub/github-actions-aur@v2.2.1
-        with:
-          pkgname: tunnelconnect
-          pkgbuild: ./packaging/aur/PKGBUILD
-          commit_username: ${{ secrets.AUR_USERNAME }}
-          commit_email: ${{ secrets.AUR_EMAIL }}
-          ssh_private_key: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          commit_message: "release: ${GITHUB_REF_NAME}"
+          path: artefacts
+      - name: Collect the builds and write their checksums
+        if: steps.decide.outputs.publish == 'yes'
+        run: |
+          set -eu
+          mkdir -p release
+          find artefacts -type f \( -name '*.AppImage' -o -name '*-windows-x64-setup.exe' \) \
+            -exec cp {} release/ \;
+          cd release
+          ls -l
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Work out the tag
+        id: tag
+        if: steps.decide.outputs.publish == 'yes'
+        run: |
+          set -eu
+          appimage="$(ls release/*.AppImage | head -1)"
+          version="$(basename "${appimage}" | sed -e 's/^TunnelConnect-//' -e 's/-x86_64\.AppImage$//')"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          if [ "${{ steps.decide.outputs.kind }}" = "release" ]; then
+            # The same tag and title scripts/release.py uses, so the two ways of
+            # making a release cannot produce two different shapes.
+            echo "tag=v${version}" >> "${GITHUB_OUTPUT}"
+            echo "title=TunnelConnect ${version}" >> "${GITHUB_OUTPUT}"
+          else
+            # A run number alone is reused when a run is re-run; the attempt
+            # makes the tag unique, and no tag can look like a version.
+            echo "tag=build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" >> "${GITHUB_OUTPUT}"
+            echo "title=Build ${GITHUB_RUN_NUMBER} · $(printf '%s' "${GITHUB_SHA}" | cut -c1-7) · ${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          fi
+          echo "resolved: $(cat "${GITHUB_OUTPUT}" | tail -3)"
+      - name: Write the notes
+        if: steps.decide.outputs.publish == 'yes'
+        run: |
+          set -eu
+          short="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+          {
+            if [ "${{ steps.decide.outputs.kind }}" = "release" ]; then
+              echo "TunnelConnect ${{ steps.tag.outputs.version }}."
+            else
+              echo "Automated build ${GITHUB_RUN_NUMBER} of \`${GITHUB_REF_NAME}\` at \`${short}\`."
+            fi
+            echo
+            echo "Commit: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/commit/${GITHUB_SHA}"
+            echo "Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo
+            if [ "${{ steps.decide.outputs.kind }}" != "release" ]; then
+              echo "**This is a build, not a release.** It is a pre-release, so it is never"
+              echo "offered as the latest version: the app's update check skips pre-releases."
+              echo
+            fi
+            echo "Assets:"
+            echo "- \`TunnelConnect-<version>-x86_64.AppImage\` - Linux, chmod +x and run it."
+            echo "- \`TunnelConnect-<version>-windows-x64-setup.exe\` - Windows installer."
+            echo "- \`SHA256SUMS\` - sha256sum format, the same file the update check verifies."
+            echo
+            echo "The Windows installer is not code-signed, so SmartScreen asks before it runs."
+          } > notes.md
+          cat notes.md
+      - name: Publish
+        if: steps.decide.outputs.publish == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="${{ steps.tag.outputs.tag }}"
+          if gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "::error::a release tagged ${tag} already exists; nothing was overwritten"
+            exit 1
+          fi
+          if [ "${{ steps.decide.outputs.kind }}" = "release" ]; then
+            gh release create "${tag}" release/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${{ steps.tag.outputs.title }}" \
+              --notes-file notes.md \
+              --latest
+          else
+            # --latest=false is explicit, not implied by --prerelease: a build
+            # must never become "latest", because that is what the app's update
+            # check reads and it would offer a dev build to every user.
+            gh release create "${tag}" release/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${{ steps.tag.outputs.title }}" \
+              --notes-file notes.md \
+              --prerelease \
+              --latest=false
+          fi
+          gh release view "${tag}" --repo "${GITHUB_REPOSITORY}" --json url,tagName,isPrerelease,assets \
+            --jq '{url, tag: .tagName, prerelease: .isPrerelease, assets: [.assets[].name]}'
+      - name: Make sure no build became the latest release
+        if: steps.decide.outputs.publish == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="${{ steps.tag.outputs.tag }}"
+          # Exactly what the app's update check reads.
+          latest="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+          echo "latest release: ${latest}"
+          case "${latest}" in
+            build-*)
+              # This is the one state that reaches users: a build offered as an
+              # update. Put it back and fail, so it cannot pass unnoticed.
+              echo "::error::the latest release is ${latest}, a build. Marking it a pre-release again."
+              gh release edit "${latest}" --repo "${GITHUB_REPOSITORY}" --prerelease --latest=false
+              exit 1
+              ;;
+          esac
+          if [ "${{ steps.decide.outputs.kind }}" = "release" ]; then
+            [ "${latest}" = "${tag}" ] || { echo "::error::published ${tag} but latest is ${latest}"; exit 1; }
+          else
+            [ "${latest}" = "${tag}" ] && { echo "::error::${tag} is a pre-release but became latest"; exit 1; }
+          fi

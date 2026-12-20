@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import shutil
-
 from tunnelconnect import bundled
 from tunnelconnect.profile import ConnectionKind, ConnectionProfile
 
 
 def check_profile_dependencies(profile: ConnectionProfile) -> tuple[bool, str]:
     if profile.kind in {ConnectionKind.VMESS, ConnectionKind.VLESS, ConnectionKind.TROJAN}:
-        binary = shutil.which("xray") or shutil.which("v2ray")
+        binary = bundled.core_binary("xray")
+        if binary is None and not bundled.frozen():
+            binary = bundled.core_binary("v2ray")
         if binary is None:
             return False, "missing dependency: " + bundled.missing_core_detail(
                 "xray", "install xray or v2ray-core and put it on PATH")
