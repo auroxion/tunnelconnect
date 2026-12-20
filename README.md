@@ -144,12 +144,11 @@ sudo nft delete table inet tunnelconnect
 sudo rm -f /run/tunnelconnect/killswitch
 ```
 
-The kill switch is not the only thing a crash can leave behind. The system proxy
-and the resolver are written outside the app's own directory, so a crash can
-leave the machine with a proxy pointing at a port nothing is listening on, or
-with DNS pointing somewhere it cannot reach. The app puts both back the next
-time it starts. To do it without the window, or to undo everything the app has
-ever changed on the machine:
+The kill switch is not the only thing a crash can leave behind. The resolver is
+written outside the app's own directory, so a crash can leave the machine with
+DNS pointing somewhere it cannot reach. The app puts it back the next time it
+starts. To do it without the window, or to undo everything the app has ever
+changed on the machine:
 
 ```bash
 tunnelconnect --recover                # put back what a crash left behind
@@ -157,15 +156,14 @@ tunnelconnect --uninstall --dry-run    # list every system change it would remov
 tunnelconnect --uninstall              # remove them, and nothing of yours
 ```
 
-`--recover` restores the proxy values that were there before the app changed
-them, hands DNS back, and removes the kill-switch table if it is ours. It is
-idempotent: running it twice does nothing the second time. `--uninstall` also
+`--recover` hands DNS back and removes the kill-switch table if it is ours. It
+is idempotent: running it twice does nothing the second time. `--uninstall` also
 removes the record of all of this and any boot job an earlier build installed;
 your profiles and settings are left where they are.
 
 Both need root for the two steps that touch the machine's own files - the
-resolver and the firewall table - so run them with `sudo`. Without it they do
-the proxy and report the rest as left to the elevated helper.
+resolver and the firewall table - so run them with `sudo`. Without it they
+report both as left to the elevated helper.
 
 There is no boot-time job, on purpose: an AppImage is meant to be movable, and a
 systemd unit naming a path you may have moved is worse than no unit. Nothing is
@@ -292,17 +290,16 @@ names, the Windows version resource and the About dialog.
 A release is made by hand, with one command:
 
 ```bash
-python3 scripts/release.py            # build, collect, checksum, draft the notes
+python3 scripts/release.py            # build, collect, draft the notes
 python3 scripts/release.py --publish  # ...and create the GitHub release
 ```
 
 It starts the build workflow on the current branch, waits for it, downloads both
-artefacts into `release/<version>/`, writes `SHA256SUMS` beside them, and drafts
-`release-notes.md` from the commits since the last tag. It needs a GitHub token,
-from `GITHUB_TOKEN` or an existing `gh auth login`. Nothing is published without
-`--publish`, and the notes are a file you can edit first. `--skip-build` collects
-artefacts you already have, and `--run-id` collects a build that is already
-running or finished.
+artefacts into `release/<version>/` and drafts `release-notes.md` from the commits
+since the last tag. It needs a GitHub token, from `GITHUB_TOKEN` or an existing
+`gh auth login`. Nothing is published without `--publish`, and the notes are a
+file you can edit first. `--skip-build` collects artefacts you already have, and
+`--run-id` collects a build that is already running or finished.
 
 ## Security and limitations
 

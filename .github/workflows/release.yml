@@ -163,17 +163,14 @@ jobs:
         uses: actions/download-artifact@v7
         with:
           path: artefacts
-      - name: Collect the builds and write their checksums
+      - name: Collect the builds
         if: steps.decide.outputs.publish == 'yes'
         run: |
           set -eu
           mkdir -p release
           find artefacts -type f \( -name '*.AppImage' -o -name '*-windows-x64-setup.exe' \) \
             -exec cp {} release/ \;
-          cd release
-          ls -l
-          sha256sum * > SHA256SUMS
-          cat SHA256SUMS
+          ls -l release
       - name: Work out the tag
         id: tag
         if: steps.decide.outputs.publish == 'yes'
@@ -217,7 +214,6 @@ jobs:
             echo "Assets:"
             echo "- \`TunnelConnect-<version>-x86_64.AppImage\` - Linux, chmod +x and run it."
             echo "- \`TunnelConnect-<version>-windows-x64-setup.exe\` - Windows installer."
-            echo "- \`SHA256SUMS\` - sha256sum format, the same file the update check verifies."
             echo
             echo "The Windows installer is not code-signed, so SmartScreen asks before it runs."
           } > notes.md

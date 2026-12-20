@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""Build, collect, checksum and note a TunnelConnect release, in one run.
+"""Build, collect and note a TunnelConnect release, in one run.
 
-    python3 scripts/release.py                  # build in CI, collect, checksum, note
+    python3 scripts/release.py                  # build in CI, collect, note
     python3 scripts/release.py --publish        # ...and create the GitHub release
     python3 scripts/release.py --skip-build     # use artefacts already in --out
 
 A Windows installer cannot be built on Linux, so the two artefacts are built by
 the "Build" workflow on the hosts that can build them, and this script drives
-that run, waits for it, downloads both artefacts, writes SHA256SUMS beside them
-and drafts the release notes from the commits since the last tag. Nothing is
-published unless --publish is given, and the notes are written to a file either
-way so they can be edited before they are.
+that run, waits for it, downloads both artefacts and drafts the release notes
+from the commits since the last tag. Nothing is published unless --publish is
+given, and the notes are written to a file either way so they can be edited
+before they are.
 
 Only the standard library is used, and the token comes from GITHUB_TOKEN or from
 an existing `gh auth login`, so the script runs the same on Linux and Windows.
@@ -19,12 +19,10 @@ an existing `gh auth login`, so the script runs the same on Linux and Windows.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import shutil
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.parse
@@ -201,20 +199,6 @@ def collect(slug: str, run_id: int, token_value: str, out: Path) -> list[Path]:
     return written
 
 
-def write_checksums(files: list[Path]) -> Path:
-    """A SHA256SUMS file in sha256sum's own format, beside the artefacts."""
-    lines = []
-    for path in sorted(files, key=lambda p: p.name):
-        digest = hashlib.sha256()
-        with open(path, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        lines.append(f"{digest.hexdigest()}  {path.name}")
-    target = files[0].parent / "SHA256SUMS"
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return target
-
-
 def release_notes(version: str, files: list[Path]) -> str:
     """Notes drafted from the commits since the last tag, plus what was built."""
     try:
@@ -239,12 +223,7 @@ def release_notes(version: str, files: list[Path]) -> str:
     for path in sorted(files, key=lambda p: p.name):
         size = path.stat().st_size
         lines.append(f"- {path.name} ({size:,} bytes)")
-    lines += [
-        "",
-        "Every file above is listed in SHA256SUMS beside it. The app checks a",
-        "download against that file when the release publishes one.",
-        "",
-    ]
+    lines.append("")
     return "\n".join(lines)
 
 
@@ -301,23 +280,21 @@ def main(argv: list[str] | None = None) -> int:
         wait_for_build(slug, run_id, token_value)
         files = collect(slug, run_id, token_value, out)
 
-    checksums = write_checksums(files)
     notes = release_notes(version, files)
     notes_path = out / "release-notes.md"
     notes_path.write_text(notes, encoding="utf-8")
 
     print()
     print(notes)
-    print(f"checksums: {checksums}")
     print(f"notes:     {notes_path}")
 
     if args.publish:
-        url = publish(slug, version, [*files, checksums], notes, token())
+        url = publish(slug, version, files, notes, token())
         print(f"released: {url}")
     else:
         print()
         print("Nothing was published. To publish this exact set:")
-        names = " ".join(str(p) for p in [*files, checksums])
+        names = " ".join(str(p) for p in files)
         print(f"  gh release create v{version} {names} --title 'TunnelConnect {version}' --notes-file {notes_path}")
     return 0
 
