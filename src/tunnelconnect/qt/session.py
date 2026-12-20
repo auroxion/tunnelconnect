@@ -502,6 +502,11 @@ class SessionController(QObject):
         self._emit(self.profiles_changed)
         self._persist()
 
+    #: A config is text - a share link, a small JSON object, or an encrypted
+    #: blob. Anything this large is not one, and reading it whole to find that
+    #: out only freezes the window for as long as the decode takes.
+    MAX_CONFIG_BYTES = 8 * 1024 * 1024
+
     def load_files(self, paths: list[str]) -> None:
         """Parse config files off the UI thread (the codec is the entry point)."""
 
@@ -516,10 +521,17 @@ class SessionController(QObject):
                 name = os.path.basename(path)
                 try:
                     with open(path, "rb") as handle:
-                        data = handle.read()
+                        # One byte past the limit is enough to know it is over it,
+                        # and works for a pipe or a file that grew since stat().
+                        data = handle.read(self.MAX_CONFIG_BYTES + 1)
                 except OSError as exc:
                     problem = f"{name}: {exc}"
                     self.log_line(f"could not read {path}: {exc}")
+                    continue
+                if len(data) > self.MAX_CONFIG_BYTES:
+                    problem = (f"{name}: larger than {self.MAX_CONFIG_BYTES // (1024 * 1024)} MB, "
+                               "which is too big to be a config; nothing was imported")
+                    self.log_line(problem)
                     continue
                 try:
                     result = load_from_bytes(data, filename=name)
