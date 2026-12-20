@@ -31,6 +31,7 @@ promises the parent's environment reaches the child.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import shutil
@@ -401,18 +402,60 @@ def emergency_teardown(log: Callable[[str], None] | None = None) -> str:
     return "; ".join(notes)
 
 
-def _validated_job(job: dict[str, Any]) -> dict[str, Any]:
-    """The job with its interface and endpoints checked, or a refusal.
+def _is_loopback(host: str) -> bool:
+    """Whether a host names this machine's own loopback."""
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
-    Both are written into a root-owned nftables script on Linux, and both arrive
-    in a file the unprivileged window wrote, so neither is used as it arrives.
+
+def _validated_job(job: dict[str, Any], directory: Path) -> dict[str, Any]:
+    """The job with its fields checked, or a refusal.
+
+    Everything in here arrives in a file the unprivileged window wrote, so
+    nothing is used as it arrives. The interface and the endpoints are written
+    into a root-owned firewall script on Linux. The upstream is the one outbound
+    the elevated core is given: if it named anything but this machine's own
+    loopback connector, every application's traffic and DNS would go through
+    whatever it named, and the health probe would still pass because the probe
+    takes the same path. The session directory has to be the one this helper was
+    started with, so a job cannot send its files somewhere else.
     """
     try:
         interface = killswitch.checked_interface(str(job.get("interface") or TUN_INTERFACE))
         endpoints = killswitch.checked_endpoints(job.get("endpoints") or [])
     except killswitch.KillSwitchError as exc:
         raise TunError(str(exc)) from exc
-    return {**job, "interface": interface, "endpoints": endpoints}
+
+    host = str(job.get("upstream_host") or "")
+    if not _is_loopback(host):
+        raise TunError(
+            f"refusing a job whose upstream is not this machine's loopback: {host!r}"
+        )
+    try:
+        port = int(job.get("upstream_port"))
+    except (TypeError, ValueError) as exc:
+        raise TunError(
+            f"refusing a job whose upstream port is not a number: {job.get('upstream_port')!r}"
+        ) from exc
+    if not 1 <= port <= 65535:
+        raise TunError(f"refusing a job whose upstream port is outside 1-65535: {port}")
+
+    claimed = str(job.get("session_dir") or "")
+    if claimed and Path(claimed) != Path(directory):
+        raise TunError(f"refusing a job that names a different session directory: {claimed!r}")
+
+    return {
+        **job,
+        "interface": interface,
+        "endpoints": endpoints,
+        "upstream_host": host,
+        "upstream_port": port,
+        "session_dir": str(directory),
+    }
 
 
 def _session_directory_problem(directory: Path, owner_uid: int) -> str:
@@ -425,8 +468,8 @@ def _session_directory_problem(directory: Path, owner_uid: int) -> str:
         info = os.lstat(directory)
     except OSError as exc:
         return f"cannot read the session directory {directory}: {exc}"
-    if stat.S_ISLNK(info.st_mode):
-        return f"the session directory {directory} is a symlink; refusing to use it"
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+        return f"the session directory {directory} is a link or a junction; refusing to use it"
     if not stat.S_ISDIR(info.st_mode):
         return f"the session directory {directory} is not a directory"
     if hasattr(os, "getuid"):
@@ -630,7 +673,7 @@ class _Helper:
 
     def _start(self, job: dict[str, Any]) -> None:
         try:
-            job = _validated_job(job)
+            job = _validated_job(job, self.directory)
         except TunError as exc:
             self.status.log(f"job refused: {exc}")
             self.status.emit("error", reason=str(exc))

@@ -37,6 +37,7 @@ import os
 import shutil
 import subprocess
 import stat
+import secrets
 import sys
 import tempfile
 import time
@@ -107,51 +108,63 @@ def helper_path() -> Path:
 
 
 def session_directory() -> Path:
-    """A directory both the unprivileged window and the elevated helper can write.
+    """A fresh directory both the unprivileged window and the elevated helper can write.
 
-    Windows: under ProgramData, because an elevated helper may run as a
-    different administrator account that cannot write the user's %TEMP%.
-    Everywhere else: a fresh directory in the temp dir, which the window owns.
+    Windows: directly under ProgramData, because an elevated helper may run as a
+    different administrator account that cannot write the user's %TEMP%, and
+    because ProgramData gives the creator full control of what it creates there
+    while other users cannot delete it.
+    Everywhere else: directly in the temp directory, whose sticky bit does the
+    same job. Not in a shared subdirectory either way: a subdirectory another
+    user could create first is a subdirectory they own.
+
+    The name carries 128 random bits and the directory is created here, never
+    adopted. That is what stops another local user from pre-creating it: the
+    elevated helper reads the job in this directory, and a directory someone
+    else made is a directory someone else can fill.
     """
     if sys.platform == "win32":
-        base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "TunnelConnect"
-        name = f"session-{os.getpid()}"
+        base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData")
+        prefix = "TunnelConnect-session-"
     else:
-        # Directly in the temp directory, not in a shared subdirectory of it:
-        # /tmp carries the sticky bit, so another user cannot replace this
-        # entry, while a subdirectory they could create first would let them
-        # put anything inside it.
         base = Path(tempfile.gettempdir())
-        name = f"tunnelconnect-session-{os.getpid()}"
-    return _private_directory(base / name)
+        prefix = "tunnelconnect-session-"
+    for _attempt in range(8):
+        candidate = base / f"{prefix}{os.getpid()}-{secrets.token_hex(16)}"
+        try:
+            candidate.mkdir(mode=0o700)
+        except FileExistsError:
+            # Taken, by a coincidence or by someone. Never use what is there.
+            continue
+        except OSError as exc:
+            raise PrivilegeError(
+                "session directory unavailable", f"cannot create a session directory in {base}: {exc}"
+            ) from exc
+        return _private_directory(candidate)
+    raise PrivilegeError(
+        "session directory unavailable",
+        f"could not create a private session directory in {base} after several attempts",
+    )
 
 
 def _private_directory(path: Path) -> Path:
-    """Create ``path`` so only this user can write it, or refuse what is there.
+    """Check that ``path`` is a plain directory only this user can write.
 
-    The elevated helper reads the files in here as root. A directory another
-    user created first, or a symlink at the same name, is that user choosing
-    what root reads, so neither is used.
+    The elevated helper reads the files in here as root, so a link, a junction
+    or a directory owned by someone else is not used. This is the second look:
+    the directory was created a moment ago, and this is what proves it is the
+    one that was created.
     """
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    except OSError:  # the check below reports anything that matters
-        pass
-    try:
-        path.mkdir(mode=0o700)
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        raise PrivilegeError("session directory unavailable", f"cannot create {path}: {exc}") from exc
     try:
         info = path.lstat()
     except OSError as exc:
         raise PrivilegeError("session directory unavailable", f"cannot read {path}: {exc}") from exc
-    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
         raise PrivilegeError(
-            "session directory refused",
-            f"{path} exists and is not a plain directory this app created; remove it and try again",
+            "session directory refused", f"{path} is a link or a junction, not a directory"
         )
+    if not stat.S_ISDIR(info.st_mode):
+        raise PrivilegeError("session directory refused", f"{path} is not a directory")
     if hasattr(os, "getuid"):
         if info.st_uid != os.getuid():
             raise PrivilegeError(
