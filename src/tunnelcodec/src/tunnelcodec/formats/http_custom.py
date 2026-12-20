@@ -760,6 +760,10 @@ class HttpCustomFormat(FormatDecoder):
         if newest is not None:
             return newest
 
+        text_config = _decode_text_config(data, self.format_id, self.format_label)
+        if text_config is not None:
+            return text_config
+
         raise DecodingError("Could not recover the outer payload envelope.", format_name=self.format_id)
 
     def _decode_legacy_shell(self, outer: dict[str, Any]) -> DecodedConfig:
@@ -866,3 +870,129 @@ class HttpCustomFormat(FormatDecoder):
 
 
 FORMAT = HttpCustomFormat()
+
+
+# -- the text config shape -----------------------------------------------------
+#
+# Not every .hc is a binary envelope. Some are plain text: a header comment and a
+# [payload] section, or an INI-style document with [connection], [payload] and
+# [ssh]. Both were distributed as .hc files, and both used to end at "could not
+# recover the outer payload envelope", which says nothing about a file anybody
+# can read with their eyes.
+
+_TEXT_SECTION = re.compile(r"^[ \t]*\[([A-Za-z][A-Za-z0-9 ._-]*)\][ \t]*$")
+_TEXT_KEY = re.compile(r"^[ \t]*([A-Za-z][A-Za-z0-9_.-]*)[ \t]*=[ \t]*(.*?)[ \t]*$")
+_TEXT_COMMENT_STARTS = ("#", ";", "//")
+
+
+def _text_sections(data: bytes) -> tuple[list[str], dict[str, dict[str, Any]]] | None:
+    """Split a text config into its leading comments and its sections.
+
+    A ``[name]`` line opens a section. Inside one, ``key = value`` lines become
+    entries and every other line is kept as the section's body, which is what a
+    payload is. ``None`` for anything that is not text.
+    """
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    if "\x00" in text:
+        return None
+
+    comments: list[str] = []
+    sections: dict[str, dict[str, Any]] = {}
+    current: dict[str, Any] | None = None
+    for line in text.splitlines():
+        header = _TEXT_SECTION.match(line)
+        if header is not None:
+            current = sections.setdefault(header.group(1).strip().lower(), {"keys": {}, "body": []})
+            continue
+        stripped = line.strip()
+        if stripped.startswith(_TEXT_COMMENT_STARTS):
+            if current is None and stripped:
+                comments.append(stripped.lstrip("#;/ ").strip())
+            continue
+        if current is None:
+            continue
+        entry = _TEXT_KEY.match(line)
+        if entry is not None:
+            current["keys"][entry.group(1).strip().lower()] = entry.group(2)
+            continue
+        current["body"].append(line.rstrip())
+
+    if not sections:
+        return None
+    return comments, sections
+
+
+def _text_payload(body: list[str]) -> str:
+    """A payload written over several lines, in the token form the codec uses."""
+    lines = list(body)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    if not lines:
+        return ""
+    payload = "[crlf]".join(lines)
+    if not payload.endswith("[crlf][crlf]") and not payload.endswith("\r\n\r\n"):
+        # A request has to end with a blank line. The file's own trailing blank
+        # line was the one that did it, and it was stripped above.
+        payload = payload.rstrip() + "[crlf][crlf]"
+    return payload
+
+
+def _text_truth(value: object, default: bool = False) -> bool:
+    text = str(value if value is not None else "").strip().lower()
+    if not text:
+        return default
+    return text in {"true", "1", "yes", "on"}
+
+
+def _decode_text_config(data: bytes, format_id: str, format_label: str) -> DecodedConfig | None:
+    """Read a text .hc, or ``None`` when this is not one.
+
+    The result carries the same ``config`` shape the binary envelopes produce, so
+    one profile builder serves every shape: ``sshField`` in its
+    ``host:port@user:pass`` form, ``payload``, ``sni`` and the SSL switch in
+    ``connection_settings.methods``.
+    """
+    parsed = _text_sections(data)
+    if parsed is None:
+        return None
+    comments, sections = parsed
+
+    named = any("http custom" in comment.lower() for comment in comments)
+    if not named and not {"ssh", "payload"} <= set(sections):
+        # A random text file with one bracket line in it is not a config.
+        return None
+
+    connection = sections.get("connection", {}).get("keys", {})
+    ssh = sections.get("ssh", {}).get("keys", {})
+    payload = _text_payload(sections.get("payload", {}).get("body", []))
+    if not _text_truth(connection.get("use_payload"), default=True):
+        payload = ""
+
+    host = str(ssh.get("host", "")).strip()
+    port = str(ssh.get("port", "")).strip()
+    username = str(ssh.get("username", ssh.get("user", ""))).strip()
+    password = str(ssh.get("password", ssh.get("pass", ""))).strip()
+    ssh_field = f"{host}:{port or 22}@{username}:{password}" if host else ""
+
+    methods = ["SSL"] if _text_truth(connection.get("use_ssl")) else []
+    config: dict[str, Any] = {
+        "name": (comments[0] if comments else "") or "HTTP Custom profile",
+        "sshField": ssh_field,
+        "payload": payload,
+        "sni": str(connection.get("sni", "")).strip(),
+        "connection_settings": {"methods": methods},
+        # What the file said, kept as it was read so nothing is lost on the way.
+        "text_config": {
+            name: {"keys": dict(section["keys"]), "body": list(section["body"])}
+            for name, section in sections.items()
+        },
+    }
+    return DecodedConfig(
+        format_id=format_id,
+        format_label=format_label,
+        data={"config": config, "text_shape": True},
+        warnings=("This .hc is a text config, not one of the binary envelopes.",),
+    )

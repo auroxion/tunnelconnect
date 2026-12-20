@@ -29,6 +29,7 @@ from tunnelconnect import bundled, i18n, retry, storage
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
 from tunnelconnect.dependencies import check_profile_dependencies
 from tunnelconnect.health import check_through_tun
+from tunnelconnect.exceptions import PassphraseRejected, PassphraseRequired
 from tunnelconnect.loader import load_from_bytes
 from tunnelconnect.profile import ConnectionKind, ConnectionProfile
 from tunnelconnect.qt.privilege import PrivilegedSession, PrivilegeError, elevation_command
@@ -240,6 +241,8 @@ class SessionController(QObject):
     busy_changed = Signal(bool)
     reconnecting = Signal(int, str)      # attempt number, why the last one failed
     load_failed = Signal(str)            # nothing usable came out of the file that was opened
+    needs_passphrase = Signal(str, str)  # path, name: the file is locked, ask for its passphrase
+    passphrase_rejected = Signal(str, str, str)  # path, name, why it did not open
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -507,11 +510,21 @@ class SessionController(QObject):
     #: out only freezes the window for as long as the decode takes.
     MAX_CONFIG_BYTES = 8 * 1024 * 1024
 
-    def load_files(self, paths: list[str]) -> None:
-        """Parse config files off the UI thread (the codec is the entry point)."""
+    def load_files(self, paths: list[str], *, passphrase: str | None = None) -> None:
+        """Parse config files off the UI thread (the codec is the entry point).
+
+        A locked config does not fail here: it is reported through
+        :attr:`needs_passphrase` so the window can ask, and the same path comes
+        back with ``passphrase`` set. A passphrase that does not open it is
+        reported through :attr:`passphrase_rejected`.
+        """
 
         def worker() -> None:
             loaded: list[ConnectionProfile] = []
+            # A locked file and a wrong passphrase are not "could not read this":
+            # each one has its own way forward, so they are kept apart.
+            locked: list[tuple[str, str, str]] = []
+            rejected: list[tuple[str, str, str]] = []
             # The last thing that went wrong, so a file that produced nothing can
             # say why on screen instead of only in the log window.
             problem = ""
@@ -534,7 +547,15 @@ class SessionController(QObject):
                     self.log_line(problem)
                     continue
                 try:
-                    result = load_from_bytes(data, filename=name)
+                    result = load_from_bytes(data, filename=name, passphrase=passphrase)
+                except PassphraseRequired as exc:
+                    locked.append((path, name, str(exc)))
+                    self.log_line(f"{name}: locked, its passphrase is needed")
+                    continue
+                except PassphraseRejected as exc:
+                    rejected.append((path, name, str(exc)))
+                    self.log_line(f"{name}: {exc}")
+                    continue
                 except Exception as exc:
                     problem = f"{name}: {exc}"
                     self.log_line(f"{name}: {exc}")
@@ -544,13 +565,20 @@ class SessionController(QObject):
                               f"{len(result.profiles)} profile(s)")
                 for warning in result.warnings:
                     self.log_line(f"warning: {warning}")
+            if loaded:
+                added = self.add_profiles(loaded)
+                self.log_line(f"{added} new profile(s) added, {len(self.profiles)} loaded")
+            if locked:
+                path, name, _reason = locked[0]
+                self.needs_passphrase.emit(path, name)
+                return
+            if rejected:
+                self.passphrase_rejected.emit(*rejected[0])
+                return
             if not loaded:
                 reason = problem or "nothing in that file that TunnelConnect can use"
                 self.log_line(reason)
                 self.load_failed.emit(reason)
-                return
-            added = self.add_profiles(loaded)
-            self.log_line(f"{added} new profile(s) added, {len(self.profiles)} loaded")
 
         self._start_load_thread(worker, "tunnelconnect-load")
 

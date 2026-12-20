@@ -19,7 +19,6 @@
     <glob pattern="*.hat" weight="50"/>
     <glob pattern="*.ha" weight="40"/>
     <glob pattern="*.slip" weight="50"/>
-    <glob pattern="*.ssc" weight="50"/>
     <glob pattern="*.dark" weight="50"/>
     <glob pattern="*.darkcloud" weight="50"/>
     <glob pattern="*.darktunnel" weight="50"/>

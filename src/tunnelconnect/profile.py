@@ -591,6 +591,19 @@ def _from_hat(decoded: DecodedConfig) -> list[ConnectionProfile]:
             profiles.append(embedded)
 
     if not profiles:
+        v5 = config.get("profilev5")
+        if isinstance(v5, dict) and v5:
+            # The newer app shape: a server, SNI fields and a payload in an
+            # encoding this build does not know, and no SSH login anywhere in
+            # it. HA Tunnel Plus writes its own warning into such a file,
+            # saying a newer version of that app is needed to read it.
+            raise ProfileError(
+                "This HA Tunnel Plus file is in the app's newer v5 profile shape. It names a server "
+                "and carries a payload in an encoding TunnelConnect does not know, and it holds no "
+                "SSH login to connect with, so there is nothing here it can use yet. HA Tunnel Plus "
+                "itself warns that a file in this shape needs a newer version of that app. Only .hat "
+                "files that hold an Xray or V2Ray configuration can be used so far."
+            )
         ssh_like = any(key in config for key in ("sshHost", "host", "server", "payload", "sshUser", "username"))
         if ssh_like:
             raise ProfileError(
@@ -912,6 +925,11 @@ def _from_http_custom(decoded: DecodedConfig) -> list[ConnectionProfile]:
             profiles.append(profile)
 
     if not profiles:
+        if data.get("text_shape"):
+            raise ProfileError(
+                "This .hc is a text config. It carries a payload but no server, port and login "
+                "together, so there is nothing in it to connect to."
+            )
         raise ProfileError("HTTP Custom config has no usable SSH, proxy, or V2Ray fields.")
     return profiles
 

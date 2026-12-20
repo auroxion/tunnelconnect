@@ -21,11 +21,22 @@ from pathlib import Path
 from tunnelcodec import EXTENSION_MAP
 from tunnelconnect.profile import NOT_IMPORTED_FORMATS
 
+#: Suffixes the codec carries but this app does not offer anywhere: nothing has
+#: ever been decoded with the .ssc decoder, so neither a file dialog nor a file
+#: manager should invite one in only to fail. The decoder and its profile
+#: mapping stay in place; only the invitation is gone.
+NOT_OFFERED_SUFFIXES: frozenset[str] = frozenset({".ssc"})
+
 #: Suffixes this app opens, taken from the codec so a format added there cannot
 #: be forgotten here - minus the formats the codec reads but this app does not
-#: import, which it should not offer in a file dialog either.
+#: import, and minus the ones it does not offer, which a file dialog should not
+#: offer either.
 CONFIG_SUFFIXES: tuple[str, ...] = tuple(
-    sorted(suffix for suffix, fmt in EXTENSION_MAP.items() if fmt.format_id not in NOT_IMPORTED_FORMATS)
+    sorted(
+        suffix
+        for suffix, fmt in EXTENSION_MAP.items()
+        if fmt.format_id not in NOT_IMPORTED_FORMATS and suffix not in NOT_OFFERED_SUFFIXES
+    )
 )
 
 #: The file dialog filter. The bare ``*.json``/``*.txt`` are there because the

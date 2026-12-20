@@ -19,7 +19,9 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
@@ -307,6 +309,8 @@ class MainWindow(QWidget):
         self.controller.reconnecting.connect(self._on_reconnecting)
         self.controller.profiles_changed.connect(self._sync_profiles)
         self.controller.load_failed.connect(self._on_load_failed)
+        self.controller.needs_passphrase.connect(self._ask_passphrase)
+        self.controller.passphrase_rejected.connect(self._on_passphrase_rejected)
         self.controller.log.connect(self._on_log)
 
         shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
@@ -682,6 +686,87 @@ class MainWindow(QWidget):
     def _on_load_failed(self, reason: str) -> None:
         """Nothing usable came out of the file that was opened: say so, don't just log."""
         self._message(i18n.tr("Cannot open that file"), reason)
+
+    def _ask_passphrase(self, path: str, name: str, problem: str = "") -> None:
+        """Ask for a locked config's passphrase and hand it back to the loader.
+
+        The field is masked and the dialog is modal: the file cannot be used
+        without the passphrase, so there is nothing else to do until this is
+        answered or dismissed.
+        """
+        dialog = QDialog(self)
+        dialog.setWindowTitle(i18n.tr("This config is locked"))
+        dialog.setFixedSize(340, 210)
+        dialog.setStyleSheet(f"QDialog {{ background: {theme.BODY}; }}")
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(10)
+
+        heading = QLabel(name, dialog)
+        heading.setFont(theme.font(11.5, 600))
+        heading.setStyleSheet(f"color: {theme.TEXT};")
+        heading.setWordWrap(True)
+        heading.setAlignment(
+            Qt.AlignmentFlag.AlignRight if i18n.is_rtl() else Qt.AlignmentFlag.AlignLeft
+        )
+        layout.addWidget(heading)
+
+        prompt = QLabel(i18n.tr("Enter the passphrase this config was exported with."), dialog)
+        prompt.setWordWrap(True)
+        prompt.setFont(theme.font(11.5, 400))
+        prompt.setStyleSheet(f"color: {theme.DIM};")
+        layout.addWidget(prompt)
+
+        field = QLineEdit(dialog)
+        field.setEchoMode(QLineEdit.EchoMode.Password)
+        field.setStyleSheet(
+            f"QLineEdit {{ background: {theme.BTN}; color: {theme.TEXT}; border: 1px solid {theme.LINE};"
+            f" border-radius: 8px; padding: 6px 8px; }}"
+        )
+        layout.addWidget(field)
+
+        if problem:
+            wrong = QLabel(problem, dialog)
+            wrong.setWordWrap(True)
+            wrong.setFont(theme.font(11, 400))
+            wrong.setStyleSheet(f"color: {theme.RED};")
+            wrong.setAlignment(
+                Qt.AlignmentFlag.AlignRight if i18n.is_rtl() else Qt.AlignmentFlag.AlignLeft
+            )
+            layout.addWidget(wrong)
+
+        layout.addStretch(1)
+        row = QHBoxLayout()
+        cancel = QPushButton(i18n.tr("Cancel"), dialog)
+        cancel.clicked.connect(dialog.reject)
+        unlock = QPushButton(i18n.tr("Unlock"), dialog)
+        unlock.setDefault(True)
+        unlock.clicked.connect(dialog.accept)
+        for button in (cancel, unlock):
+            button.setStyleSheet(
+                f"QPushButton {{ background: {theme.BTN}; color: {theme.TEXT}; border: 1px solid {theme.LINE};"
+                f" border-radius: 8px; padding: 6px 16px; }}"
+                f"QPushButton:hover {{ background: {theme.BTN_HOVER}; }}"
+            )
+        row.addWidget(cancel)
+        row.addWidget(unlock)
+        layout.addLayout(row)
+
+        field.setFocus()
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self.controller.log_line(f"{name}: left locked, no passphrase entered")
+            return
+        typed = field.text()
+        if not typed:
+            self.controller.log_line(f"{name}: left locked, no passphrase entered")
+            return
+        self.controller.load_files([path], passphrase=typed)
+
+    def _on_passphrase_rejected(self, path: str, name: str, reason: str) -> None:
+        """The passphrase was wrong: say so on the same dialog, don't start over."""
+        self._ask_passphrase(
+            path, name, problem=i18n.tr("That passphrase did not open this config. Try again.")
+        )
 
     def _paste_config(self) -> None:
         text = QGuiApplication.clipboard().text()

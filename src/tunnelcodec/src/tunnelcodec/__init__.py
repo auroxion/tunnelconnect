@@ -1,10 +1,18 @@
 """tunnelcodec — decode proprietary VPN/SSH-tunnel client config formats.
 
 Supported formats: HTTP Custom (.hc), HTTP Injector / EHI (.ehi),
-NPV Tunnel (.npvt, plus the .npvs / .npv4 export containers), SSC (.ssc),
-Dark Tunnel (.dark / darktunnel:// links), TLS Tunnel (.tls),
-HA Tunnel Plus (.hat / .ha), SlipNet (.slip / slipnet:// links) and Soar
-(soar:// links).
+NPV Tunnel (.npvt, plus .npvs export containers, open or passphrase-protected,
+and app-key ones only where this build carries the matching key tables),
+Dark Tunnel (.dark / darktunnel:// links), TLS Tunnel (.tls), HA Tunnel Plus
+(.hat / .ha), SlipNet (.slip / slipnet:// links) and Soar (soar:// links). The
+legacy .npv4 one-liners are recognised as NPV Tunnel and refused as not opened.
+
+Two are carried but not proven. SSC (.ssc) decodes only files this library
+builds itself, so it is not listed above as supported. HTTP Injector .ehi is
+implemented for plain and password-protected exports, but no real export has
+opened yet: the ones found are from version 4.5.8, whose outer layer this build
+does not carry. HA Tunnel Plus files in the app's newer v5 profile shape decrypt
+and are then refused, because the v5 payload encoding is not known.
 
 Typical usage::
 
@@ -27,12 +35,14 @@ from pathlib import Path
 from tunnelcodec.exceptions import (
     DecodingError,
     MissingDependencyError,
+    PassphraseRequired,
     TunnelCodecError,
     UnsupportedFormatError,
+    WrongPassphrase,
 )
 from tunnelcodec.formats import BY_ID, EXTENSION_MAP, REGISTRY, DecodedConfig, FormatDecoder
 
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 __all__ = [
     "EXTENSION_MAP",
@@ -40,10 +50,13 @@ __all__ = [
     "DecodingError",
     "FormatDecoder",
     "MissingDependencyError",
+    "PassphraseRequired",
     "TunnelCodecError",
     "UnsupportedFormatError",
+    "WrongPassphrase",
     "decode",
     "decode_file",
+    "decode_with_passphrase",
     "detect_format",
     "supported_formats",
 ]
@@ -220,3 +233,94 @@ def decode_file(path: str | Path, *, format_id: str | None = None, try_all_on_fa
     path = Path(path)
     data = path.read_bytes()
     return decode(data, filename=path.name, format_id=format_id, try_all_on_failure=try_all_on_failure)
+
+
+def decode_with_passphrase(
+    data: bytes,
+    passphrase: str,
+    *,
+    filename: str | None = None,
+    format_id: str | None = None,
+) -> DecodedConfig:
+    """Decode bytes that are locked behind a passphrase.
+
+    The formats that can be locked are the ones that carry a
+    ``decode_with_passphrase``: today the NPV Tunnel containers (both
+    generations) and SlipNet's encrypted bundles. Everything else has no
+    passphrase to take, and asking one of them with this call is an error
+    rather than a quiet decode.
+
+    A wrong passphrase raises :class:`WrongPassphrase`, which is the one
+    failure that says the passphrase was the problem and not the file.
+
+    Args:
+        data: Raw file bytes.
+        passphrase: What the person typed, exactly as typed.
+        filename: Original filename, used for extension-based detection.
+            Ignored if ``format_id`` is given.
+        format_id: Force a specific format, skipping detection entirely.
+
+    Returns:
+        The decoded configuration.
+
+    Raises:
+        WrongPassphrase: The passphrase did not open this file.
+        PassphraseRequired: The file is locked and the format found nothing to
+            unlock it with.
+        UnsupportedFormatError: This file's format does not take a passphrase.
+        MissingDependencyError: The matching format needs an optional
+            dependency that is not installed.
+    """
+    if not data:
+        raise UnsupportedFormatError("No data provided.", filename=filename)
+
+    if format_id is not None:
+        fmt = BY_ID.get(format_id)
+        if fmt is None:
+            valid = ", ".join(sorted(BY_ID))
+            raise UnsupportedFormatError(f"Unknown format_id {format_id!r}. Valid options: {valid}")
+        candidates = [fmt]
+    else:
+        named = _claimants_by_extension(filename)
+        candidates = named + [fmt for fmt in _claimants_by_sniff(data) if fmt not in named]
+
+    errors: list[Exception] = []
+    asked_any = False
+    for fmt in candidates:
+        opener = getattr(fmt, "decode_with_passphrase", None)
+        if opener is None:
+            continue
+        asked_any = True
+        try:
+            return opener(data, passphrase)
+        except (WrongPassphrase, MissingDependencyError):
+            # The format identified this file and gave its own verdict on the
+            # passphrase; another decoder has nothing better to say about it.
+            raise
+        except DecodingError as exc:
+            errors.append(exc)
+
+    if not asked_any:
+        raise UnsupportedFormatError(
+            "This file's format does not take a passphrase.", filename=filename
+        )
+
+    if errors:
+        raise errors[0]
+
+    # The file named no format that takes a passphrase: ask every decoder that
+    # does, rather than guess which one it was meant to be.
+    for candidate in REGISTRY:
+        opener = getattr(candidate, "decode_with_passphrase", None)
+        if opener is None:
+            continue
+        try:
+            return opener(data, passphrase)
+        except (DecodingError, MissingDependencyError):
+            continue
+
+    raise UnsupportedFormatError(
+        "No decoder could open this file with a passphrase. It does not identify as "
+        "any supported format that takes one.",
+        filename=filename,
+    )

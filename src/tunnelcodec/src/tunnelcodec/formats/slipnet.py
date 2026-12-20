@@ -38,7 +38,7 @@ from typing import Any
 
 from Crypto.Cipher import AES
 
-from tunnelcodec.exceptions import DecodingError
+from tunnelcodec.exceptions import DecodingError, PassphraseRequired, WrongPassphrase
 from tunnelcodec.formats.base import DecodedConfig, FormatDecoder
 
 _PLAIN_SCHEME = "slipnet://"
@@ -364,7 +364,7 @@ def _decode_bundle(payload: str, passphrase: str) -> list[dict[str, Any]]:
             sealed[:-_TAG_SIZE], sealed[-_TAG_SIZE:]
         )
     except ValueError as exc:
-        raise DecodingError(
+        raise WrongPassphrase(
             "The passphrase did not open this SlipNet bundle (wrong passphrase, or a damaged file).",
             format_name="slipnet",
         ) from exc
@@ -409,10 +409,9 @@ class SlipNetFormat(FormatDecoder):
             )
 
         if lowered.startswith(_BUNDLE_SCHEME):
-            raise DecodingError(
+            raise PassphraseRequired(
                 "This is a password-protected SlipNet backup (slipnet-bundle-enc://). It opens with the "
-                "password it was exported with, which is not stored in the file, and this build has no "
-                "prompt for it yet.",
+                "password it was exported with, which is not stored in the file.",
                 format_name=self.format_id,
             )
 
@@ -430,10 +429,9 @@ class SlipNetFormat(FormatDecoder):
         """Open a password-protected SlipNet backup bundle."""
         text = data.decode("utf-8", errors="replace").strip()
         if not text.lower().startswith(_BUNDLE_SCHEME):
-            raise DecodingError(
-                "Only slipnet-bundle-enc:// backups take a passphrase.",
-                format_name=self.format_id,
-            )
+            # Every other SlipNet export carries no passphrase; the passphrase
+            # given here has nothing to open, so decode it as it is.
+            return self.decode(data)
         profiles = _decode_bundle(text[len(_BUNDLE_SCHEME) :], passphrase)
         return self._result(profiles, "bundle")
 

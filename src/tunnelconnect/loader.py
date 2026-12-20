@@ -21,7 +21,7 @@ from tunnelcodec.exceptions import TunnelCodecError
 
 import tunnelcodec
 from tunnelconnect import storage
-from tunnelconnect.exceptions import ProfileError
+from tunnelconnect.exceptions import PassphraseRejected, PassphraseRequired, ProfileError
 from tunnelconnect.profile import ConnectionProfile, build_profiles, build_profiles_from_text
 
 
@@ -48,10 +48,22 @@ def _too_deep() -> ProfileError:
     )
 
 
-def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
+def load_from_bytes(
+    data: bytes, *, filename: str | None = None, passphrase: str | None = None
+) -> LoadResult:
     """Load profiles from file bytes, trying encrypted-config decoding first.
 
+    Args:
+        data: The file's bytes.
+        filename: The name it arrived under, for extension-based detection.
+        passphrase: The passphrase for a locked container. Without one, a
+            locked file raises :class:`PassphraseRequired` so the caller can
+            ask for it and call again; with a wrong one it raises
+            :class:`PassphraseRejected`.
+
     Raises:
+        PassphraseRequired: The config is locked and no passphrase was given.
+        PassphraseRejected: The passphrase did not open the config.
         ProfileError: Neither tunnelcodec nor the plain-text importer could
             make sense of the input.
     """
@@ -60,7 +72,15 @@ def load_from_bytes(data: bytes, *, filename: str | None = None) -> LoadResult:
 
     decode_error: Exception | None = None
     try:
-        decoded = tunnelcodec.decode(data, filename=filename)
+        if passphrase is None:
+            decoded = tunnelcodec.decode(data, filename=filename)
+        else:
+            decoded = tunnelcodec.decode_with_passphrase(data, passphrase, filename=filename)
+    except tunnelcodec.PassphraseRequired as exc:
+        # Not a dead end: the file is fine, it is just locked.
+        raise PassphraseRequired(str(exc)) from exc
+    except tunnelcodec.WrongPassphrase as exc:
+        raise PassphraseRejected(str(exc)) from exc
     except TunnelCodecError as exc:
         decode_error = exc
     else:

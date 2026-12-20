@@ -248,7 +248,7 @@ class ProfileManager(QDialog):
 
     def _import(self) -> None:
         paths, _filter = QFileDialog.getOpenFileNames(
-            self, i18n.tr("Import config"), "", "*.json *.txt *.hc *.ehi *.npvt *.npvs *.npv4 *.tls *.hat *.ha *.ssc *.dark *.slip *.nm;;*"
+            self, i18n.tr("Import config"), "", "*.json *.txt *.hc *.ehi *.npvt *.npvs *.npv4 *.tls *.hat *.ha *.dark *.slip *.nm;;*"
         )
         if paths:
             self._controller.load_files(paths)

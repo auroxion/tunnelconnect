@@ -195,7 +195,7 @@ tunnelconnect formats                      # list what this build can read
 tunnelconnect batch ./configs -r           # decode every config in a directory
 ```
 
-`TunnelConnect.exe` on Windows and the AppImage on Linux work the same way: `TunnelConnect.exe decode profile.hc`, `./TunnelConnect-1.1.0-x86_64.AppImage formats`. A bare `tunnelconnect`, a config path, or any app option still opens the window, so double-clicking a file and `tunnelconnect profile.tls` behave exactly as before. On Windows the release executable is built without a console of its own: started from cmd or PowerShell it attaches to that window to print, and the shell does not wait for it, so use `start /wait` when a script needs the exit code.
+`TunnelConnect.exe` on Windows and the AppImage on Linux work the same way: `TunnelConnect.exe decode profile.hc`, `./TunnelConnect-1.1.1-x86_64.AppImage formats`. A bare `tunnelconnect`, a config path, or any app option still opens the window, so double-clicking a file and `tunnelconnect profile.tls` behave exactly as before. On Windows the release executable is built without a console of its own: started from cmd or PowerShell it attaches to that window to print, and the shell does not wait for it, so use `start /wait` when a script needs the exit code.
 
 TunnelConnect recognizes these codec formats:
 
@@ -207,12 +207,17 @@ TunnelConnect recognizes these codec formats:
 | NPVS                | NPV Tunnel export containers (`.npvs`, `.npv4`)       |
 | HAT                 | HA Tunnel Plus profiles such as `.hat`                |
 | SLIP                | SlipNet profiles and links (`.slip`, `slipnet://`)    |
-| SSC                 | SSC binary or hexadecimal profiles                    |
 | Dark Tunnel         | Dark Tunnel files and supported `darktunnel://` links |
 | TLS Tunnel          | TLS Tunnel exports such as `.tls`                     |
 | Text imports        | V2Ray JSON exports and VMess/VLESS/Trojan links       |
 
-An NPVS container can be locked. One protected with a passphrase needs that passphrase, and the app does not ask for one yet, so such a file is reported as locked rather than guessed at. Some older exports also carry a V2Ray profile without the protocol number that says which protocol it is; those decode but produce no profile, and the log says why.
+An NPVS container can be locked. A passphrase-protected one asks for its passphrase when you import it, and a passphrase that does not open it says so instead of reading as a damaged file. One locked with an app-key table this build does not carry cannot be opened outside NPV Tunnel, and the legacy `.npv4` one-liners are recognised but not opened. Some older exports also carry a V2Ray profile without the protocol number that says which protocol it is; those decode but produce no profile, and the log says why.
+
+Three of these need a caveat, because the list above is about what the codec recognises, not about what has been proven against a real file from the app:
+- HTTP Injector `.ehi` is implemented for plain and password-protected exports, but no real HTTP Injector export has opened yet. The ones found so far come from version 4.5.8, whose outer layer this build does not carry, and the working paths are checked against files this project builds itself.
+- SSC is not in the list: the codec carries a decoder, but nothing has ever been decoded with it, so it is not claimed as supported.
+- HA Tunnel Plus files in the app's newer v5 profile shape decrypt and then import nothing, because the v5 payload encoding is not known. Only `.hat` files holding an Xray or V2Ray configuration import today.
+- A `.hc` saved as a text config, rather than as one of the binary envelopes, is not read.
 
 Decoded profiles are normalized into connection profiles. A decoded configuration may contain more than one usable profile; review the selected host, port, protocol, and transport before connecting.
 
