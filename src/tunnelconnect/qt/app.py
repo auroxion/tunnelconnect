@@ -13,7 +13,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from tunnelconnect import __version__, bundled, codec_cli, i18n, lifetime, opening
+from tunnelconnect import __version__, bundled, codec_cli, i18n, lifetime, opening, recovery_cli
 from tunnelconnect.qt.icons import (  # noqa: F401 - re-exported for callers and tests
     TRAY_SIZES,
     TRAY_STATE_COLOURS,
@@ -233,10 +233,15 @@ def install_tray(app: QApplication, window, controller, bring_to_front) -> QSyst
 
 
 def run(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else list(argv)[1:]
+    if recovery_cli.wanted(arguments):
+        # First of all, before the cores go on PATH and before anything Qt:
+        # these run on a machine where the window will not open, and they should
+        # act on the tools the person's own environment provides, not on ours.
+        return recovery_cli.main(arguments)
     # Before anything looks a core up: the cores that shipped with this build
     # come first on PATH, so a release never needs one installed or fetched.
     bundled.install()
-    arguments = sys.argv[1:] if argv is None else list(argv)[1:]
     if "--selftest" in arguments:
         from tunnelconnect.selftest import main as selftest
 

@@ -144,6 +144,33 @@ sudo nft delete table inet tunnelconnect
 sudo rm -f /run/tunnelconnect/killswitch
 ```
 
+The kill switch is not the only thing a crash can leave behind. The system proxy
+and the resolver are written outside the app's own directory, so a power cut can
+leave the machine with a proxy pointing at a port nothing is listening on, or
+with no DNS at all. The app puts both back the next time it starts. If it never
+starts again, the command line does it without the window:
+
+```bash
+tunnelconnect --recover                # put back what a crash left behind
+tunnelconnect --uninstall --dry-run    # list every system change it would remove
+tunnelconnect --uninstall              # remove them, and nothing of yours
+```
+
+`--recover` restores the proxy values that were there before the app changed
+them, hands DNS back, and removes the kill-switch table if it is ours. It is
+idempotent: running it twice does nothing the second time. `--uninstall` also
+removes the boot job below and the record of all of this; your profiles and
+settings are left where they are.
+
+```bash
+sudo tunnelconnect --install-boot      # recover automatically, before the network
+```
+
+That installs a oneshot systemd unit ordered before `network-pre.target`, so a
+machine that never runs the app again still comes back to normal networking by
+itself. It needs root because it writes a unit into `/etc/systemd/system`. On
+Windows the same command registers a logon task instead, and needs no elevation.
+
 ## Usage
 
 Launch the graphical application with:
