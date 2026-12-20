@@ -240,6 +240,12 @@ def run(argv: list[str] | None = None) -> int:
         from tunnelconnect.selftest import main as selftest
 
         return selftest()
+    if "--session-acl-selftest" in arguments:
+        # The one Windows behaviour a build can actually prove: the session
+        # directory's ACL, read back from the filesystem after it is set.
+        from tunnelconnect import winsession
+
+        return winsession.selftest()
     if "--privileged-helper" in arguments:
         # Running as the elevated helper under pkexec on Linux. Skip the GUI
         # and run the privileged loop directly.

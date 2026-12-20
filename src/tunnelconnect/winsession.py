@@ -1,0 +1,517 @@
+"""A session directory on Windows that only its own user can write.
+
+The window hands the elevated helper a directory to work in, and the helper
+reads the job in it as administrator. On Windows the ownership check the POSIX
+path uses does not exist, and an inherited permission is what actually decides
+who can write: a directory another user owns, with an inheritable entry on it,
+stays writable by them no matter who owns the child. So this does not check
+permissions, it sets them: the directory gets an explicit protected DACL that
+inherits nothing, naming the invoking user, SYSTEM and Administrators, and the
+owner is set to that user.
+
+It is the helper that does this, before it reads anything, because only the
+elevated side can take ownership of a directory someone else created. The
+parent is secured as well as the session directory: a parent another user owns
+could otherwise have its child deleted and replaced.
+
+Everything here is Windows-only. ``ensure_private_directory`` raises
+:class:`SessionDirectoryError` on any other platform, so a wrong call is loud
+rather than silently doing nothing.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+#: What a directory this module made must look like, read back afterwards.
+USER_ACCESS = 0x1301BF        # Modify: read, write, execute, delete
+FULL_ACCESS = 0x1F01FF        # Full control
+SYSTEM_SID = "S-1-5-18"
+ADMINISTRATORS_SID = "S-1-5-32-544"
+
+# Windows API constants, spelled out so the selftest can assert them without a
+# Windows interpreter.
+FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+SE_FILE_OBJECT = 1
+OWNER_SECURITY_INFORMATION = 0x00000001
+DACL_SECURITY_INFORMATION = 0x00000004
+PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+SE_DACL_PROTECTED = 0x1000
+ACL_REVISION = 2
+OBJECT_INHERIT_ACE = 0x1
+CONTAINER_INHERIT_ACE = 0x2
+ACCESS_ALLOWED_ACE_TYPE = 0x0
+AclSizeInformation = 2
+TOKEN_QUERY = 0x0008
+TOKEN_ADJUST_PRIVILEGES = 0x0020
+SE_PRIVILEGE_ENABLED = 0x00000002
+ERROR_ACCESS_DENIED = 5
+ERROR_ALREADY_EXISTS = 183
+
+
+class SessionDirectoryError(RuntimeError):
+    """The directory could not be made private, or did not come out private."""
+
+
+def on_windows() -> bool:
+    """Whether the Windows calls apply here. A function so a test can say so."""
+    return sys.platform == "win32"
+
+
+def _require_windows() -> None:
+    if not on_windows():
+        raise SessionDirectoryError("the Windows session directory is Windows only")
+
+
+# -- the calls ---------------------------------------------------------------
+
+
+def _api():
+    """The kernel32/advapi32 entry points, with their types declared."""
+    import ctypes
+    from ctypes import wintypes
+
+    class ACL(ctypes.Structure):
+        _fields_ = [
+            ("AclRevision", ctypes.c_ubyte),
+            ("Sbz1", ctypes.c_ubyte),
+            ("AclSize", wintypes.WORD),
+            ("AceCount", wintypes.WORD),
+            ("Sbz2", wintypes.WORD),
+        ]
+
+    class ACE_HEADER(ctypes.Structure):
+        _fields_ = [("AceType", ctypes.c_ubyte), ("AceFlags", ctypes.c_ubyte), ("AceSize", wintypes.WORD)]
+
+    class ACCESS_ALLOWED_ACE(ctypes.Structure):
+        _fields_ = [
+            ("Header", ACE_HEADER),
+            ("Mask", wintypes.DWORD),
+            ("SidStart", wintypes.DWORD),
+        ]
+
+    class ACL_SIZE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("AceCount", wintypes.DWORD),
+            ("AclBytesInUse", wintypes.DWORD),
+            ("AclBytesFree", wintypes.DWORD),
+        ]
+
+    class LUID(ctypes.Structure):
+        _fields_ = [("LowPart", wintypes.DWORD), ("HighPart", wintypes.LONG)]
+
+    class LUID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("Luid", LUID), ("Attributes", wintypes.DWORD)]
+
+    class TOKEN_PRIVILEGES(ctypes.Structure):
+        _fields_ = [("PrivilegeCount", wintypes.DWORD), ("Privileges", LUID_AND_ATTRIBUTES * 1)]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+    advapi32.ConvertStringSidToSidW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+    advapi32.GetLengthSid.restype = wintypes.DWORD
+    advapi32.InitializeAcl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+    advapi32.InitializeAcl.restype = wintypes.BOOL
+    advapi32.AddAccessAllowedAceEx.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p
+    ]
+    advapi32.AddAccessAllowedAceEx.restype = wintypes.BOOL
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi32.GetSecurityDescriptorControl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)
+    ]
+    advapi32.GetSecurityDescriptorControl.restype = wintypes.BOOL
+    advapi32.GetAclInformation.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int]
+    advapi32.GetAclInformation.restype = wintypes.BOOL
+    advapi32.GetAce.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.GetAce.restype = wintypes.BOOL
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.LookupPrivilegeValueW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.POINTER(LUID)]
+    advapi32.LookupPrivilegeValueW.restype = wintypes.BOOL
+    advapi32.AdjustTokenPrivileges.argtypes = [
+        wintypes.HANDLE, wintypes.BOOL, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p
+    ]
+    advapi32.AdjustTokenPrivileges.restype = wintypes.BOOL
+    kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetFileAttributesW.restype = wintypes.DWORD
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+
+    return {
+        "ctypes": ctypes, "wintypes": wintypes, "kernel32": kernel32, "advapi32": advapi32,
+        "ACL": ACL, "ACCESS_ALLOWED_ACE": ACCESS_ALLOWED_ACE,
+        "ACL_SIZE_INFORMATION": ACL_SIZE_INFORMATION,
+        "LUID_AND_ATTRIBUTES": LUID_AND_ATTRIBUTES, "TOKEN_PRIVILEGES": TOKEN_PRIVILEGES,
+    }
+
+
+def _sid(api, text: str):
+    sid = api["ctypes"].c_void_p()
+    if not api["advapi32"].ConvertStringSidToSidW(text, api["ctypes"].byref(sid)):
+        raise SessionDirectoryError(f"cannot read the SID {text!r}")
+    return sid
+
+
+def _sid_text(api, sid) -> str:
+    out = api["wintypes"].LPWSTR()
+    if not api["advapi32"].ConvertSidToStringSidW(sid, api["ctypes"].byref(out)):
+        raise SessionDirectoryError("cannot read a SID as text")
+    try:
+        return str(out.value)
+    finally:
+        api["kernel32"].LocalFree(out)
+
+
+def current_user_sid() -> str:
+    """The SID of the user this process runs as, as text."""
+    _require_windows()
+    api = _api()
+    ctypes = api["ctypes"]
+    token = api["wintypes"].HANDLE()
+    if not api["advapi32"].OpenProcessToken(
+        api["kernel32"].GetCurrentProcess(), TOKEN_QUERY, ctypes.byref(token)
+    ):
+        raise SessionDirectoryError("cannot open this process's token")
+    try:
+        size = api["wintypes"].DWORD(0)
+        api["advapi32"].GetTokenInformation(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+        if not size.value:
+            raise SessionDirectoryError("cannot size the token's user information")
+        buffer = ctypes.create_string_buffer(size.value)
+        if not api["advapi32"].GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)):
+            raise SessionDirectoryError("cannot read the token's user information")
+        # TOKEN_USER is one SID_AND_ATTRIBUTES: a pointer then a DWORD.
+        sid = ctypes.c_void_p.from_buffer(buffer).value
+        return _sid_text(api, sid)
+    finally:
+        api["kernel32"].CloseHandle(token)
+
+
+def _enable(privilege: str) -> bool:
+    """Turn on one of this process's privileges. False when it does not have it."""
+    api = _api()
+    ctypes = api["ctypes"]
+    token = api["wintypes"].HANDLE()
+    if not api["advapi32"].OpenProcessToken(
+        api["kernel32"].GetCurrentProcess(), TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES, ctypes.byref(token)
+    ):
+        return False
+    try:
+        luid = api["LUID_AND_ATTRIBUTES"].Luid
+        if not api["advapi32"].LookupPrivilegeValueW(None, privilege, ctypes.byref(luid)):
+            return False
+        privileges = api["TOKEN_PRIVILEGES"]()
+        privileges.PrivilegeCount = 1
+        privileges.Privileges[0].Luid = luid
+        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+        api["advapi32"].AdjustTokenPrivileges(
+            token, False, ctypes.byref(privileges), 0, None, None
+        )
+        return ctypes.get_last_error() == 0
+    finally:
+        api["kernel32"].CloseHandle(token)
+
+
+def _refuse_reparse(path: Path) -> None:
+    """Refuse a directory that is really a link to somewhere else."""
+    api = _api()
+    attributes = api["kernel32"].GetFileAttributesW(str(path))
+    if attributes == 0xFFFFFFFF:  # INVALID_FILE_ATTRIBUTES: it does not exist yet
+        return
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT:
+        raise SessionDirectoryError(f"{path} is a reparse point (a junction or a link), not a directory")
+
+
+def _private_acl(api, owner_sid: str):
+    """A protected ACL: the user may modify, SYSTEM and Administrators may do anything."""
+    ctypes = api["ctypes"]
+    size = 1024
+    buffer = ctypes.create_string_buffer(size)
+    acl = ctypes.cast(buffer, ctypes.c_void_p)
+    if not api["advapi32"].InitializeAcl(acl, size, ACL_REVISION):
+        raise SessionDirectoryError("cannot build an ACL")
+    flags = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    for sid_text, mask in ((owner_sid, USER_ACCESS), (SYSTEM_SID, FULL_ACCESS),
+                           (ADMINISTRATORS_SID, FULL_ACCESS)):
+        sid = _sid(api, sid_text)
+        try:
+            if not api["advapi32"].AddAccessAllowedAceEx(acl, ACL_REVISION, flags, mask, sid):
+                raise SessionDirectoryError(f"cannot add {sid_text} to the ACL")
+        finally:
+            api["kernel32"].LocalFree(sid)
+    return acl, buffer
+
+
+def _apply(path: Path, owner_sid: str) -> None:
+    """Set the owner and the protected DACL, taking ownership if it is not ours."""
+    api = _api()
+    ctypes = api["ctypes"]
+    owner = _sid(api, owner_sid)
+    try:
+        code = api["advapi32"].SetNamedSecurityInfoW(
+            str(path), SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            owner, None, None, None,
+        )
+        if code == ERROR_ACCESS_DENIED:
+            # Not ours yet. The elevated helper can take it.
+            _enable("SeTakeOwnershipPrivilege")
+            _enable("SeRestorePrivilege")
+            code = api["advapi32"].SetNamedSecurityInfoW(
+                str(path), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, owner, None, None, None
+            )
+            if code == 0:
+                code = api["advapi32"].SetNamedSecurityInfoW(
+                    str(path), SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None, None, None, None,
+                )
+        if code != 0:
+            raise SessionDirectoryError(f"cannot set the permissions on {path} (error {code})")
+        acl, _buffer = _private_acl(api, owner_sid)
+        code = api["advapi32"].SetNamedSecurityInfoW(
+            str(path), SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            None, None, acl, None,
+        )
+        if code != 0:
+            raise SessionDirectoryError(f"cannot set the ACL on {path} (error {code})")
+    finally:
+        api["kernel32"].LocalFree(owner)
+
+
+def describe(path: Path) -> dict:
+    """What the directory's security actually is: owner, inheritance, every ACE.
+
+    This is the read-back the selftest asserts on, so it reports what the
+    filesystem says rather than what was asked for.
+    """
+    _require_windows()
+    api = _api()
+    ctypes = api["ctypes"]
+    owner = ctypes.c_void_p()
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    code = api["advapi32"].GetNamedSecurityInfoW(
+        str(path), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+        ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(descriptor),
+    )
+    if code != 0:
+        raise SessionDirectoryError(f"cannot read the security of {path} (error {code})")
+    try:
+        control = api["wintypes"].WORD()
+        revision = api["wintypes"].DWORD()
+        api["advapi32"].GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision))
+        entries: list[tuple[str, int]] = []
+        if dacl.value:
+            info = api["ACL_SIZE_INFORMATION"]()
+            if api["advapi32"].GetAclInformation(
+                dacl, ctypes.byref(info), ctypes.sizeof(info), AclSizeInformation
+            ):
+                for index in range(info.AceCount):
+                    ace = ctypes.c_void_p()
+                    if not api["advapi32"].GetAce(dacl, index, ctypes.byref(ace)):
+                        continue
+                    entry = ctypes.cast(ace, ctypes.POINTER(api["ACCESS_ALLOWED_ACE"])).contents
+                    if entry.Header.AceType != ACCESS_ALLOWED_ACE_TYPE:
+                        entries.append(("(not an allow entry)", int(entry.Mask)))
+                        continue
+                    sid = ctypes.c_void_p(ace.value + api["ACCESS_ALLOWED_ACE"].SidStart.offset)
+                    entries.append((_sid_text(api, sid), int(entry.Mask)))
+        return {
+            "owner": _sid_text(api, owner),
+            "inheritance_blocked": bool(control.value & SE_DACL_PROTECTED),
+            "entries": entries,
+        }
+    finally:
+        api["kernel32"].LocalFree(descriptor)
+
+
+def expected_entries(owner_sid: str) -> list[tuple[str, int]]:
+    """The ACE set a private session directory must have, in the order it is set."""
+    return [(owner_sid, USER_ACCESS), (SYSTEM_SID, FULL_ACCESS), (ADMINISTRATORS_SID, FULL_ACCESS)]
+
+
+def ensure_private_directory(path: Path, *, owner_sid: str | None = None) -> str:
+    """Make ``path`` and its parent private to ``owner_sid``, then prove it.
+
+    Creates what is missing, takes ownership of what is already there, replaces
+    the permissions with a protected DACL, reads the result back and refuses
+    anything that is not what was asked for. A reparse point is refused before
+    it is touched, so a junction cannot redirect the write.
+    """
+    _require_windows()
+    owner = owner_sid or current_user_sid()
+    parent = path.parent
+    for target in (parent, path):
+        _refuse_reparse(target)
+        try:
+            target.mkdir()
+        except FileExistsError:
+            pass
+        except OSError as exc:
+            raise SessionDirectoryError(f"cannot create {target}: {exc}") from exc
+        _refuse_reparse(target)
+        if not target.is_dir():
+            raise SessionDirectoryError(f"{target} is not a directory")
+        _apply(target, owner)
+        problem = check(target, owner)
+        if problem:
+            raise SessionDirectoryError(problem)
+    return f"{path} is private to {owner}"
+
+
+def check(path: Path, owner_sid: str) -> str:
+    """Why ``path`` is not private to ``owner_sid``, or "" when it is."""
+    try:
+        found = describe(path)
+    except SessionDirectoryError as exc:
+        return str(exc)
+    if found["owner"] != owner_sid:
+        return f"{path} is owned by {found['owner']}, not by {owner_sid}"
+    if not found["inheritance_blocked"]:
+        return f"{path} still inherits permissions from its parent"
+    if sorted(found["entries"]) != sorted(expected_entries(owner_sid)):
+        return f"{path} has {found['entries']}, expected {expected_entries(owner_sid)}"
+    return ""
+
+
+def remove_directory(path: Path) -> None:
+    """Delete a session directory and its files. Never raises."""
+    import shutil
+
+    try:
+        shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
+# -- the selftest the Windows build runs -------------------------------------
+
+
+def selftest() -> int:
+    """Create, secure, read back, and prove the refusal. Windows only.
+
+    Runs in the build, on a real Windows machine, because that is the only place
+    these calls exist. Prints one line per check as JSON and returns 0 only when
+    every check passed.
+    """
+    import json
+    import tempfile
+
+    if not on_windows():
+        print(json.dumps({"ok": False, "detail": "not Windows: the session directory calls do not exist here"}))
+        return 2
+
+    checks: list[dict] = []
+    ok = True
+
+    def record(name: str, passed: bool, detail: str = "") -> None:
+        nonlocal ok
+        ok = ok and passed
+        checks.append({"check": name, "ok": passed, "detail": detail})
+
+    root = Path(tempfile.mkdtemp(prefix="tunnelconnect-acl-"))
+    try:
+        owner = current_user_sid()
+        target = root / "parent" / "session-1"
+        try:
+            detail = ensure_private_directory(target, owner_sid=owner)
+            record("created and secured", True, detail)
+        except SessionDirectoryError as exc:
+            record("created and secured", False, str(exc))
+            raise SystemExit(_report(checks, ok))
+
+        for name, path in (("parent", target.parent), ("session", target)):
+            found = describe(path)
+            record(f"{name} owner is the invoking user", found["owner"] == owner, found["owner"])
+            record(f"{name} inherits nothing", found["inheritance_blocked"], str(found["inheritance_blocked"]))
+            record(
+                f"{name} ACEs are exactly user/SYSTEM/Administrators",
+                sorted(found["entries"]) == sorted(expected_entries(owner)),
+                str(found["entries"]),
+            )
+
+        # A directory that already exists with inherited permissions is claimed,
+        # not refused: that is the case on an existing install.
+        claimed = root / "parent" / "session-2"
+        claimed.mkdir()
+        try:
+            ensure_private_directory(claimed, owner_sid=owner)
+            found = describe(claimed)
+            record(
+                "an existing directory is claimed and re-secured",
+                found["owner"] == owner and found["inheritance_blocked"],
+                str(found),
+            )
+        except SessionDirectoryError as exc:
+            record("an existing directory is claimed and re-secured", False, str(exc))
+
+        # A junction is refused rather than followed.
+        real = root / "real"
+        real.mkdir()
+        link = root / "parent" / "link"
+        made = _make_junction(link, real)
+        if made:
+            try:
+                ensure_private_directory(link, owner_sid=owner)
+                record("a junction is refused", False, "it was accepted")
+            except SessionDirectoryError as exc:
+                record("a junction is refused", True, str(exc))
+        else:
+            record("a junction is refused", False, "could not create a junction to test with")
+    finally:
+        remove_directory(root)
+    return _report(checks, ok)
+
+
+def _make_junction(link: Path, target: Path) -> bool:
+    """Create a directory junction. Needs no privilege on Windows.
+
+    Through ``winproc`` like every other child this app starts, so the console
+    the command would otherwise open never appears.
+    """
+    from tunnelconnect import winproc
+
+    try:
+        result = winproc.run(
+            ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        return result.returncode == 0 and link.exists()
+    except (OSError, Exception):  # noqa: BLE001 - a selftest step, never a crash
+        return False
+
+
+def _report(checks: list[dict], ok: bool) -> int:
+    import json
+
+    for check in checks:
+        print(json.dumps(check))
+    print(json.dumps({"ok": ok, "checks": len(checks)}))
+    return 0 if ok else 1

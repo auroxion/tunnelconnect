@@ -93,6 +93,13 @@ if ($smokeExit -ne 0) { Fail "the built app could not build its window (exit $sm
 $formatsExit = Invoke-App "formats"
 if ($formatsExit -ne 0) { Fail "the built app did not answer its codec command line (exit $formatsExit), so a terminal cannot use it." "Run: .\dist\TunnelConnect\TunnelConnect.exe formats" }
 
+# The session directory the elevated helper reads is made private with a DACL
+# through ctypes. A green compile says nothing about that, so the build creates
+# one, sets it, reads it back from the filesystem and checks the ACEs, the owner
+# and that inheritance is off. It also proves a junction is refused.
+$aclExit = Invoke-App "--session-acl-selftest"
+if ($aclExit -ne 0) { Fail "the session directory could not be made private (exit $aclExit; the checks above name which one failed)." "The Windows ACL calls are in src\tunnelconnect\winsession.py" }
+
 # The version lives in one place: the package itself.
 $version = (Select-String -Path src\tunnelconnect\__init__.py -Pattern '^__version__ = "(.+)"').Matches[0].Groups[1].Value
 

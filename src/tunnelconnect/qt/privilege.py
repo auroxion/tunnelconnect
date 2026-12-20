@@ -124,8 +124,13 @@ def session_directory() -> Path:
     else made is a directory someone else can fill.
     """
     if sys.platform == "win32":
-        base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData")
-        prefix = "TunnelConnect-session-"
+        # Not created here: the elevated helper creates it, with a DACL that
+        # names only this user, SYSTEM and Administrators. A directory this side
+        # made would inherit whatever the parent allows, which is the hole the
+        # audit found. Per-user parent, so two users on one machine never fight
+        # over the same ACL.
+        base = Path(os.environ.get("PROGRAMDATA") or r"C:\ProgramData") / "TunnelConnect" / _windows_user_key()
+        return base / f"TunnelConnect-session-{os.getpid()}-{secrets.token_hex(16)}"
     else:
         base = Path(tempfile.gettempdir())
         prefix = "tunnelconnect-session-"
@@ -145,6 +150,16 @@ def session_directory() -> Path:
         "session directory unavailable",
         f"could not create a private session directory in {base} after several attempts",
     )
+
+
+def _windows_user_key() -> str:
+    """A per-user name for the session parent: the account's SID, or its name."""
+    from tunnelconnect import winsession
+
+    try:
+        return winsession.current_user_sid()
+    except Exception:  # noqa: BLE001 - a name is enough to keep users apart
+        return os.environ.get("USERNAME") or "user"
 
 
 def _private_directory(path: Path) -> Path:
@@ -183,8 +198,15 @@ def _helper_arguments(session_dir: Path) -> tuple[str, ...]:
     down when it goes, which is what stops a Ctrl+C in a terminal from leaving
     the kill switch in place with the machine offline.
     """
-    return ("--session-dir", str(session_dir), "--parent-pid", str(os.getpid()),
-            "--owner-uid", str(os.getuid() if hasattr(os, "getuid") else 0))
+    arguments = ["--session-dir", str(session_dir), "--parent-pid", str(os.getpid()),
+                 "--owner-uid", str(os.getuid() if hasattr(os, "getuid") else 0)]
+    if sys.platform == "win32":
+        # The SID the helper must make the directory private to: the window's own
+        # token, never one read back from the filesystem.
+        from tunnelconnect import winsession
+
+        arguments += ["--owner-sid", winsession.current_user_sid()]
+    return tuple(arguments)
 
 
 def elevation_command(session_dir: Path) -> Elevation:
@@ -279,7 +301,10 @@ class PrivilegedSession:
                 "again (permission is asked at start, not at connect)",
             )
 
-        self.directory.mkdir(parents=True, exist_ok=True)
+        if sys.platform != "win32":
+            # On Windows the helper creates this directory itself, with its own
+            # DACL; creating it here would leave the permissions to inheritance.
+            self.directory.mkdir(parents=True, exist_ok=True)
         self._log(f"starting the privileged helper: {elevation.detail}")
         self._offset = 0
         if sys.platform == "win32":
@@ -412,6 +437,31 @@ class PrivilegedSession:
                 process.terminate()
         try:
             (self.directory / _PID).unlink(missing_ok=True)
+        except OSError:
+            pass
+        # The session is over. The window owns this directory (it chose the path
+        # and, on Windows, the helper made it), and it is the side that knows the
+        # helper has finished with it, so it is the side that removes it. Files
+        # nobody reads again are how these accumulated in ProgramData.
+        self._remove_session_directory()
+
+    def _remove_session_directory(self) -> None:
+        """Delete the session directory and everything in it. Never raises."""
+        directory = self._directory
+        if directory is None:
+            return
+        if sys.platform == "win32":
+            from tunnelconnect import winsession
+
+            winsession.remove_directory(directory)
+            return
+        try:
+            for item in sorted(directory.glob("*"), reverse=True):
+                try:
+                    item.unlink()
+                except OSError:
+                    continue
+            directory.rmdir()
         except OSError:
             pass
 
