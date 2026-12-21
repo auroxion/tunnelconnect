@@ -50,7 +50,7 @@ from typing import Any, Callable
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tunnelconnect import bundled, killswitch, lifetime, resolver, winproc
+from tunnelconnect import build_info, bundled, killswitch, lifetime, resolver, winproc
 from tunnelconnect.tun import (
     TUN_INTERFACE,
     TunBridge,
@@ -664,6 +664,10 @@ class _Helper:
         # the janitor to try instead of telling it all is well.
         self._torn_down = True
 
+    def log_build(self) -> None:
+        """Put the build line at the top of the helper's own log."""
+        self.status.log(build_info.describe())
+
     # -- jobs ----------------------------------------------------------------
 
     def serve(self) -> int:
@@ -681,6 +685,10 @@ class _Helper:
             handle.write(str(os.getpid()))
         self.status.emit("helper", pid=os.getpid(), platform=sys.platform, parent_pid=self._parent_pid)
         self.status.log(f"helper started as uid {getattr(os, 'geteuid', lambda: 'n/a')()} on {sys.platform}")
+        # Which build this helper is. The DNS chain's lines live in this file, and
+        # until now nothing here said which build wrote them, so a helper log
+        # could not be tied to an artefact the way a session log now can.
+        self.log_build()
         # Before anything can be installed: from here on every way out of this
         # process runs the teardown.
         if lifetime.set_parent_death_signal():
