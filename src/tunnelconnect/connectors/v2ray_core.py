@@ -455,30 +455,6 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
     return config
 
 
-def pin_server_address(config: dict[str, Any], host: str, address: str) -> list[str]:
-    """Dial the tunnel server by address, so the core never resolves it itself.
-
-    Once DNS goes through the tunnel, a core that resolves its own server
-    address would ask the tunnel to resolve the host it needs in order to reach
-    the tunnel. Pinning the address breaks that loop; the TLS server name and the
-    WebSocket Host header still carry the real hostname.
-    """
-    notes: list[str] = []
-    if not host or not address:
-        return notes
-    lowered = host.strip().lower()
-    for outbound in config.get("outbounds") or []:
-        settings = outbound.get("settings") if isinstance(outbound, dict) else None
-        if not isinstance(settings, dict):
-            continue
-        for key in ("vnext", "servers"):
-            for server in settings.get(key) or []:
-                if isinstance(server, dict) and str(server.get("address", "")).strip().lower() == lowered:
-                    server["address"] = address
-                    notes.append(f"dialling {host} by its resolved address, so the core needs no DNS of its own")
-    return notes
-
-
 def prepare_core_config(profile: ConnectionProfile, *, local_port: int,
                         notes: list[str] | None = None) -> dict[str, Any]:
     """Build the config and refuse to hand the core one it cannot load."""
@@ -584,9 +560,15 @@ class V2RayCoreConnector(BaseConnector):
         listen_port = self.local_port or self._pick_free_port()
         notes: list[str] = []
         config = prepare_core_config(self.profile, local_port=listen_port, notes=notes)
-        address = self._resolved_server_address()
-        if address:
-            notes.extend(pin_server_address(config, self.profile.connect_host, address))
+        # The address the config names stays a name. Pinning it to an IP was ours,
+        # not the config's, and it cost the config its own server selection: a
+        # hostname that rotates or fails over became one address for the session.
+        # The core resolves the name itself, which is what a config carrying a
+        # hostname expects it to do.
+        if self.profile.connect_host and not _is_ip_literal(self.profile.connect_host):
+            notes.append(
+                f"the core resolves {self.profile.connect_host} itself; the address is left as the config wrote it"
+            )
         for note in notes:
             self.log(note)
 
