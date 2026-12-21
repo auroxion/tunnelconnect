@@ -21,11 +21,14 @@ from pathlib import Path
 from tunnelcodec import EXTENSION_MAP
 from tunnelconnect.profile import NOT_IMPORTED_FORMATS
 
-#: Suffixes the codec carries but this app does not offer anywhere: nothing has
-#: ever been decoded with the .ssc decoder, so neither a file dialog nor a file
-#: manager should invite one in only to fail. The decoder and its profile
-#: mapping stay in place; only the invitation is gone.
-NOT_OFFERED_SUFFIXES: frozenset[str] = frozenset({".ssc"})
+#: Suffixes the codec carries but this app does not offer anywhere, because a
+#: file dialog or a file manager should not invite one in only to fail. Nothing
+#: has ever been decoded with the .ssc decoder, and .npv4 is NPV Tunnel's legacy
+#: one-liner, which is recognised and then refused as not opened. The decoders
+#: and their profile mappings stay in place; only the invitation is gone. Soar
+#: needs no entry here: the app refuses to import it at all, so
+#: NOT_IMPORTED_FORMATS already keeps it out of the list below.
+NOT_OFFERED_SUFFIXES: frozenset[str] = frozenset({".ssc", ".npv4"})
 
 #: Suffixes this app opens, taken from the codec so a format added there cannot
 #: be forgotten here - minus the formats the codec reads but this app does not

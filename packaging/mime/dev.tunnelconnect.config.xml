@@ -9,13 +9,14 @@
   <mime-type type="application/x-tunnelconnect-config">
     <comment>TunnelConnect configuration</comment>
     <icon name="dev.tunnelconnect.App"/>
-    <!-- The suffixes the bundled codec reads from a client export. -->
+    <!-- The suffixes the bundled codec can attempt. A type that never opens is not
+         listed: .npv4 is refused as not opened, .ssc has never been decoded, and
+         Soar is decoded by the codec but the app does not import it. -->
     <glob pattern="*.tls" weight="50"/>
     <glob pattern="*.hc" weight="50"/>
     <glob pattern="*.ehi" weight="50"/>
     <glob pattern="*.npvt" weight="50"/>
     <glob pattern="*.npvs" weight="50"/>
-    <glob pattern="*.npv4" weight="40"/>
     <glob pattern="*.hat" weight="50"/>
     <glob pattern="*.ha" weight="40"/>
     <glob pattern="*.slip" weight="50"/>
