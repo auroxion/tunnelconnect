@@ -29,8 +29,12 @@ DEFAULT_PROVIDERS: tuple[str, ...] = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
 DOT_PORT = 853
 
 #: How long the tunnel endpoint's own name stays pinned to the address the
-#: system resolver gave for it at connect time.
-BOOTSTRAP_TTL_SECONDS = 60.0
+#: system resolver gave for it. It lasts as long as the resolver does, which is
+#: the session: the kill switch's endpoint rules are built from that same
+#: address, so letting the pin lapse would let a reconnect resolve the name to
+#: an address the rules do not allow, and the tunnel would be reset by its own
+#: kill switch.
+BOOTSTRAP_TTL_SECONDS = None
 
 #: Answers are kept at most this long, and never longer than their own TTL.
 MAX_CACHE_SECONDS = 600.0
@@ -208,11 +212,16 @@ class DnsChain:
         with contextlib.suppress(OSError):
             sock.sendto(reply, peer)
 
-    def add_bootstrap(self, name: str, address: str, ttl: float = BOOTSTRAP_TTL_SECONDS) -> None:
-        """Pin the tunnel endpoint's own name to the address it resolved to."""
+    def add_bootstrap(self, name: str, address: str, ttl: float | None = BOOTSTRAP_TTL_SECONDS) -> None:
+        """Pin the tunnel endpoint's own name to the address it resolved to.
+
+        ``ttl`` of None means the pin lasts as long as this resolver, which is
+        the session. A number is for tests that need to see it lapse.
+        """
         key = name.strip().rstrip(".").lower()
         if key and address:
-            self._bootstrap[key] = (time.monotonic() + ttl, address)
+            expiry = float("inf") if ttl is None else time.monotonic() + ttl
+            self._bootstrap[key] = (expiry, address)
 
     def resolve(self, packet: bytes) -> bytes | None:
         """Answer one query, from the cache or from the first resolver that replies."""
@@ -324,7 +333,7 @@ def _bootstrap_answer(packet: bytes, address: str) -> bytes:
     end = offset + 5
     question = packet[12:end]
     header = packet[:2] + bytes([0x81, 0x80]) + bytes([0, 1, 0, 1, 0, 0, 0, 0])
-    record = b"\xc0\x0c\x00\x01\x00\x01" + int(BOOTSTRAP_TTL_SECONDS).to_bytes(4, "big") + b"\x00\x04" + socket.inet_aton(address)
+    record = b"\xc0\x0c\x00\x01\x00\x01" + (60).to_bytes(4, "big") + b"\x00\x04" + socket.inet_aton(address)
     return header + question + record
 
 

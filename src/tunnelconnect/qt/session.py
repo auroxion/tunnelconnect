@@ -815,7 +815,7 @@ class SessionController(QObject):
                 upstream_host=host,
                 upstream_port=port,
                 upstream_supports_udp=profile_supports_udp(profile),
-                endpoints=self._kill_switch_endpoints(profile),
+                endpoints=self._kill_switch_endpoints(profile, extra=tuple(bootstrap.values())),
                 generation=session,
                 dns_server=getattr(profile, "dns_server", "") or "",
                 bootstrap=bootstrap,
@@ -939,7 +939,7 @@ class SessionController(QObject):
                 raise classify_failure(self.current(), self._connector_error)
         return None
 
-    def _kill_switch_endpoints(self, profile: ConnectionProfile) -> list[tuple[str, int]]:
+    def _kill_switch_endpoints(self, profile: ConnectionProfile, extra: tuple[str, ...] = ()) -> list[tuple[str, int]]:
         """The connector's own upstream addresses, which must stay reachable.
 
         The connector pins one address when it dials, and a fresh lookup here can
@@ -954,6 +954,11 @@ class SessionController(QObject):
             raise ConnectError("cannot resolve",
                                f"could not resolve {profile.connect_host} for the kill switch: {exc}") from exc
         addresses = {str(info[4][0]) for info in infos}
+        # The address the tunnel's own resolver will hand the core for this name.
+        # It is pinned for the session, so the rules and the answer cannot drift
+        # apart: a deny-by-default table that did not list it would cut the
+        # tunnel's own connection.
+        addresses.update(str(item) for item in extra if str(item).strip())
         pinned = self._connector.upstream_address if self._connector is not None else ""
         if pinned:
             addresses.add(pinned)
