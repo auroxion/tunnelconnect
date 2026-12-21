@@ -160,6 +160,9 @@ class DnsChain:
         # through the tunnel that is being built.
         self._bootstrap: dict[str, tuple[float, str]] = {}
         self._connections: dict[str, socket.socket] = {}
+        #: Failed lookups in a row per upstream, so the log carries a count
+        #: instead of a line for every query.
+        self._failures: dict[str, int] = {}
         self.port = 0
 
     # -- lifecycle -----------------------------------------------------------
@@ -237,11 +240,32 @@ class DnsChain:
         for provider in self.providers:
             answer = self._ask(provider, packet)
             if answer is None:
-                self._on_log(f"dns: {provider} did not answer; trying the next resolver")
+                self._note_failure(provider)
                 continue
+            self._note_recovery(provider)
             self._remember(question, answer)
             return answer
         return None
+
+    def _note_failure(self, provider: str) -> None:
+        """One line per failing upstream, not one per query.
+
+        A tunnel whose upstream is unreachable answers every lookup by failing
+        over, and a line for each of them buries everything else in the log
+        within a second. The count is what carries the information, and it is
+        repeated only when it changes by an order of magnitude.
+        """
+        count = self._failures.get(provider, 0) + 1
+        self._failures[provider] = count
+        if count == 1:
+            self._on_log(f"dns: {provider} did not answer; trying the next resolver")
+        elif count in (10, 100) or count % 1000 == 0:
+            self._on_log(f"dns: {provider} is still not answering ({count} failed lookups)")
+
+    def _note_recovery(self, provider: str) -> None:
+        count = self._failures.pop(provider, 0)
+        if count:
+            self._on_log(f"dns: {provider} is answering again, after {count} failed lookup(s)")
 
     def _remember(self, question: tuple[str, int], answer: bytes) -> None:
         ttl = answer_ttl(answer)
