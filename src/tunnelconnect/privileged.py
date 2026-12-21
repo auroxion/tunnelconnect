@@ -72,18 +72,31 @@ _PID = "helper.pid"
 _LOG = "helper.log"
 
 
-def _open_owned(path: Path, flags: int) -> int:
-    """Open one of the helper's own files without following a planted link.
+#: The mode the helper's own files are created with. The directory they live in
+#: is 0700 and belongs to the window's user, so 0644 means "the window and root",
+#: not "everybody": nobody else can traverse the directory to reach them.
+_HELPER_FILE_MODE = 0o644
+
+
+def _open_owned(path: Path, flags: int, *, allowed_uids: tuple[int, ...] = ()) -> int:
+    """Open one of the session directory's files without following a planted link.
 
     The session directory belongs to the unprivileged user, who can replace any
-    file in it with a symlink to something root would not otherwise write. The
+    file in it with a symlink to something root would not otherwise write. A
     link is refused rather than followed, and so is anything that is not a plain
-    file with a single link that this process's own user owns.
+    file with a single link.
+
+    Ownership is checked against the two processes that legitimately put files
+    here: this one (root, for the status channel and the pid) and the window
+    (``allowed_uids``, for the job it writes). Checking only for this process
+    was wrong in the other direction: it refused the window's job file, and the
+    files root created were 0600 and unreadable by the window, so a Linux
+    full-device connect could never start.
     """
     fd = os.open(
         path,
         flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-        0o600,
+        _HELPER_FILE_MODE,
     )
     try:
         info = os.fstat(fd)
@@ -91,17 +104,21 @@ def _open_owned(path: Path, flags: int) -> int:
             raise OSError(f"{path} is not a regular file")
         if info.st_nlink != 1:
             raise OSError(f"{path} has {info.st_nlink} hard links, so it is not ours alone")
-        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
-            raise OSError(f"{path} belongs to uid {info.st_uid}, not to this process")
+        if hasattr(os, "geteuid"):
+            permitted = {os.geteuid(), *allowed_uids}
+            if info.st_uid not in permitted:
+                raise OSError(
+                    f"{path} belongs to uid {info.st_uid}, which is neither this process nor the window"
+                )
     except OSError:
         os.close(fd)
         raise
     return fd
 
 
-def _read_owned(path: Path) -> str:
-    """Read one of the helper's own files, refusing a link to somebody else's."""
-    fd = _open_owned(path, os.O_RDONLY)
+def _read_owned(path: Path, *, allowed_uids: tuple[int, ...] = ()) -> str:
+    """Read one of the session directory's files, refusing a link to somebody else's."""
+    fd = _open_owned(path, os.O_RDONLY, allowed_uids=allowed_uids)
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
         return handle.read()
 
@@ -113,14 +130,19 @@ class _Abandoned(RuntimeError):
 class _Status:
     """Append-only status channel back to the window."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, allowed_uids: tuple[int, ...] = ()) -> None:
         self.path = directory / _STATUS
         self.log_path = directory / _LOG
+        self.allowed_uids = allowed_uids
 
     def emit(self, event: str, **fields: Any) -> None:
         line = json.dumps({"event": event, "ts": time.time(), **fields}, ensure_ascii=False)
         with os.fdopen(
-            _open_owned(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a", encoding="utf-8"
+            _open_owned(
+                self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, allowed_uids=self.allowed_uids
+            ),
+            "a",
+            encoding="utf-8",
         ) as handle:
             handle.write(line + "\n")
             handle.flush()
@@ -129,7 +151,11 @@ class _Status:
     def log(self, message: str) -> None:
         try:
             with os.fdopen(
-                _open_owned(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a", encoding="utf-8"
+                _open_owned(
+                    self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, allowed_uids=self.allowed_uids
+                ),
+                "a",
+                encoding="utf-8",
             ) as handle:
                 handle.write(f"{time.strftime('%H:%M:%S')}  {message}\n")
         except OSError:
@@ -524,9 +550,12 @@ def _session_directory_problem(directory: Path, owner_uid: int) -> str:
 
 
 class _Helper:
-    def __init__(self, directory: Path, parent_pid: int = 0) -> None:
+    def __init__(self, directory: Path, parent_pid: int = 0, owner_uid: int = 0) -> None:
         self.directory = directory
-        self.status = _Status(directory)
+        #: The uid of the window that asked. Its files are the job it writes and
+        #: the session directory itself; the helper's own files belong to root.
+        self._owner_uids: tuple[int, ...] = (owner_uid,) if owner_uid else ()
+        self.status = _Status(directory, allowed_uids=self._owner_uids)
         self._bridge: Any = None
         #: The client's number for the connect attempt that owns the tunnel. A
         #: stop naming an older attempt is refused: the attempt it belonged to
@@ -555,7 +584,13 @@ class _Helper:
     def serve(self) -> int:
         self.directory.mkdir(parents=True, exist_ok=True)
         with os.fdopen(
-            _open_owned(self.directory / _PID, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w", encoding="utf-8"
+            _open_owned(
+                self.directory / _PID,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                allowed_uids=self._owner_uids,
+            ),
+            "w",
+            encoding="utf-8",
         ) as handle:
             handle.write(str(os.getpid()))
         self.status.emit("helper", pid=os.getpid(), platform=sys.platform, parent_pid=self._parent_pid)
@@ -685,7 +720,7 @@ class _Helper:
         except OSError:
             return None
         try:
-            payload = json.loads(_read_owned(self.directory / _JOB_TAKEN))
+            payload = json.loads(_read_owned(self.directory / _JOB_TAKEN, allowed_uids=self._owner_uids))
         except (OSError, ValueError) as exc:
             self.status.emit("error", reason=f"could not read the job: {exc}")
             return None
@@ -910,7 +945,7 @@ def main(argv: list[str] | None = None) -> int:
         ok, message = check_tun_prerequisites()
         print(json.dumps({"ok": ok, "detail": message, "platform": sys.platform}))
         return 0 if ok else 1
-    return _Helper(directory, parent_pid=args.parent_pid).serve()
+    return _Helper(directory, parent_pid=args.parent_pid, owner_uid=args.owner_uid).serve()
 
 
 if __name__ == "__main__":
