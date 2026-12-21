@@ -820,6 +820,7 @@ class SessionController(QObject):
                 dns_server=getattr(profile, "dns_server", "") or "",
                 bootstrap=bootstrap,
                 resolvers=config_resolvers,
+                **self._routing_for_job(profile),
             )
             if session != self._session:
                 self._privileged.stop_tunnel(generation=session)
@@ -938,6 +939,45 @@ class SessionController(QObject):
                     return self._endpoint
                 raise classify_failure(self.current(), self._connector_error)
         return None
+
+    def _routing_for_job(self, profile: ConnectionProfile) -> dict[str, object]:
+        """The profile's own routing, for the full-device config.
+
+        Full-device mode used to build its own table, so the same config split
+        traffic one way in proxy mode and another way with the device routed.
+        The rules are carried across as the profile wrote them and translated on
+        the privileged side, which is where the sing-box config is built.
+        """
+        core = profile.core_config if isinstance(profile.core_config, dict) else {}
+        route = core.get("routing") if isinstance(core.get("routing"), dict) else {}
+        raw_rules = route.get("rules")
+        rules = (
+            [rule for rule in raw_rules if isinstance(rule, dict)]
+            if isinstance(raw_rules, list)
+            else []
+        )
+        outbounds = core.get("outbounds") if isinstance(core.get("outbounds"), list) else []
+        selected = profile.outbound if isinstance(profile.outbound, dict) else {}
+        tag = selected.get("tag")
+        known = [
+            item.get("tag")
+            for item in outbounds
+            if isinstance(item, dict) and isinstance(item.get("tag"), str) and item.get("tag")
+        ]
+        blackholes = [
+            item.get("tag")
+            for item in outbounds
+            if isinstance(item, dict)
+            and item.get("protocol") == "blackhole"
+            and isinstance(item.get("tag"), str)
+            and item.get("tag")
+        ]
+        return {
+            "routing_rules": rules,
+            "tunnel_tag": tag if isinstance(tag, str) and tag else "proxy-out",
+            "blackhole_tags": blackholes,
+            "known_tags": known,
+        }
 
     def _kill_switch_endpoints(self, profile: ConnectionProfile, extra: tuple[str, ...] = ()) -> list[tuple[str, int]]:
         """The connector's own upstream addresses, which must stay reachable.

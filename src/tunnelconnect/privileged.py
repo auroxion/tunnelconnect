@@ -64,6 +64,10 @@ from tunnelconnect.tun import (
     windows_interface_index,
 )
 
+#: A config's routing table is a routing table, not a payload: this is a limit
+#: on what a job can make the privileged side parse, well past any real config.
+_MAX_ROUTING_RULES = 4000
+
 _POLL_SECONDS = 0.1
 _JOB = "job.json"
 _JOB_TAKEN = "job.taken"
@@ -350,6 +354,7 @@ class _WindowsTun:
         # The same builder, the same arguments as the POSIX bridge, with the
         # adapter name as the only difference. Two config builders is how the
         # server-address exclusion went missing on Windows once already.
+        windows_notes: list[str] = []
         config = build_tun_config(
             upstream_host=self.job["upstream_host"],
             upstream_port=int(self.job["upstream_port"]),
@@ -357,7 +362,14 @@ class _WindowsTun:
             sing_box_version=_sing_box_version_tuple(),
             exclude_addresses=excluded,
             interface_name=self.interface,
+            profile_rules=self.job.get("routing_rules") or [],
+            tunnel_tag=str(self.job.get("tunnel_tag") or "proxy-out"),
+            blackhole_tags=self.job.get("blackhole_tags") or [],
+            known_tags=self.job.get("known_tags") or [],
+            notes=windows_notes,
         )
+        for note in windows_notes:
+            self.status.log(note)
         directory = Path(self.job["session_dir"])
         self._config_path = directory / "sing-box-windows.json"
         # Written through the same check as the helper's other files: this runs
@@ -560,12 +572,36 @@ def _validated_job(job: dict[str, Any], directory: Path) -> dict[str, Any]:
     if not 1 <= port <= 65535:
         raise TunError(f"refusing a job whose upstream port is outside 1-65535: {port}")
 
+    routing_rules = job.get("routing_rules")
+    if routing_rules is not None and not isinstance(routing_rules, list):
+        raise TunError("refusing a job whose routing_rules is not a list")
+    if isinstance(routing_rules, list):
+        if len(routing_rules) > _MAX_ROUTING_RULES:
+            raise TunError(
+                f"refusing a job with {len(routing_rules)} routing rules; the limit is {_MAX_ROUTING_RULES}"
+            )
+        if not all(isinstance(rule, dict) for rule in routing_rules):
+            raise TunError("refusing a job whose routing rules are not all objects")
+    tunnel_tag = job.get("tunnel_tag")
+    if tunnel_tag is not None and not isinstance(tunnel_tag, str):
+        raise TunError("refusing a job whose tunnel_tag is not a string")
+    for field in ("blackhole_tags", "known_tags"):
+        value = job.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise TunError(f"refusing a job whose {field} is not a list of names")
+
     claimed = str(job.get("session_dir") or "")
     if claimed and Path(claimed) != Path(directory):
         raise TunError(f"refusing a job that names a different session directory: {claimed!r}")
 
     return {
         **job,
+        "routing_rules": list(routing_rules or []),
+        "tunnel_tag": str(tunnel_tag or "proxy-out"),
+        "blackhole_tags": list(job.get("blackhole_tags") or []),
+        "known_tags": list(job.get("known_tags") or []),
         "interface": interface,
         "endpoints": endpoints,
         "upstream_host": host,
@@ -855,6 +891,12 @@ class _Helper:
                     # A config that names its own resolver keeps it, tried first.
                     dns_server=str(job.get("dns_server") or ""),
                     bootstrap={str(k): str(v) for k, v in (job.get("bootstrap") or {}).items()},
+                    # The profile's own routing, so the device is split the way
+                    # the config says rather than the way we would have chosen.
+                    profile_rules=job.get("routing_rules") or [],
+                    tunnel_tag=str(job.get("tunnel_tag") or "proxy-out"),
+                    blackhole_tags=job.get("blackhole_tags") or [],
+                    known_tags=job.get("known_tags") or [],
                 )
                 self._bridge.start()
                 self._running = True

@@ -495,7 +495,11 @@ class PrivilegedSession:
                      upstream_supports_udp: bool, endpoints: list[tuple[str, int]],
                      generation: int | None = None, dns_server: str = "",
                      bootstrap: dict[str, str] | None = None,
-                     resolvers: tuple[str, ...] = ()) -> str:
+                     resolvers: tuple[str, ...] = (),
+                     routing_rules: list[dict[str, object]] | None = None,
+                     tunnel_tag: str = "proxy-out",
+                     blackhole_tags: list[str] | None = None,
+                     known_tags: list[str] | None = None) -> str:
         job: dict[str, object] = {
             "action": "start",
             "interface": interface,
@@ -507,6 +511,12 @@ class PrivilegedSession:
             "dns_server": dns_server,
             "bootstrap": dict(bootstrap or {}),
             "resolvers": list(resolvers),
+            # The profile's own routing rules, so full-device mode splits the
+            # device the way the config says instead of the way we would have.
+            "routing_rules": list(routing_rules or []),
+            "tunnel_tag": tunnel_tag,
+            "blackhole_tags": list(blackhole_tags or []),
+            "known_tags": list(known_tags or []),
         }
         if generation is not None:
             # The helper remembers this number, and refuses a stop that names an

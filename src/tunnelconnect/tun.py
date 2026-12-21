@@ -18,11 +18,11 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
 from tunnelconnect import bundled
-from tunnelconnect import winproc
+from tunnelconnect import routing, winproc
 from tunnelconnect.dns_chain import DEFAULT_PROVIDERS, DnsChain
 
 TUN_INTERFACE = "tunnelconnect0"
@@ -122,6 +122,12 @@ def build_tun_config(
     exclude_addresses: Sequence[str] = (),
     interface_name: str = TUN_INTERFACE,
     dns_port: int = 0,
+    profile_rules: Sequence[dict[str, object]] | None = None,
+    tunnel_tag: str = "proxy-out",
+    tunnel_outbound: str = "proxy-out",
+    blackhole_tags: Iterable[str] = (),
+    known_tags: Iterable[str] | None = None,
+    notes: list[str] | None = None,
 ) -> dict[str, object]:
     """Build the sing-box TUN configuration without starting a process.
 
@@ -186,9 +192,32 @@ def build_tun_config(
     else:
         outbounds.append({"type": "dns", "tag": "dns-out"})
         rules.append({"protocol": "dns", "outbound": "dns-out"})
-    rules.append({"ip_cidr": list(_DIRECT_CIDRS) + excluded, "outbound": "direct"})
-    # Do not send the local SOCKS endpoint back through the TUN.
+    # Do not send the local SOCKS endpoint back through the TUN. This comes
+    # before the profile's rules, not after: a profile whose first rule sends
+    # everything through the tunnel would otherwise route the tunnel's own dial
+    # into the tunnel, and nothing would ever come up.
     rules.append(endpoint_rule)
+    # The profile's own rules, translated. They sit here, ahead of our LAN
+    # defaults, because a config that means "send 10.0.0.0/8 through the tunnel"
+    # is asking for exactly that; where the profile says nothing about a
+    # destination, the defaults below still keep the LAN on the physical link.
+    translated, profile_notes = routing.translate_rules(
+        profile_rules,
+        tunnel_tag=tunnel_tag,
+        blackhole_tags=blackhole_tags,
+        known_tags=known_tags,
+        modern_actions=modern_actions,
+        inbound_tag="tun-in",
+        block_tag="block-out",
+        outbound=tunnel_outbound,
+    )
+    if notes is not None:
+        notes.extend(profile_notes)
+    if translated:
+        rules.extend(translated)
+        if not modern_actions and any(rule.get("outbound") == "block-out" for rule in translated):
+            outbounds.append({"type": "block", "tag": "block-out"})
+    rules.append({"ip_cidr": list(_DIRECT_CIDRS) + excluded, "outbound": "direct"})
     if not upstream_supports_udp:
         if modern_actions:
             rules.append({"network": "udp", "action": "reject"})
@@ -718,6 +747,10 @@ class TunBridge:
         exclude_addresses: Sequence[str] = (),
         dns_server: str = "",
         bootstrap: dict[str, str] | None = None,
+        profile_rules: Sequence[dict[str, object]] | None = None,
+        tunnel_tag: str = "proxy-out",
+        blackhole_tags: Iterable[str] = (),
+        known_tags: Iterable[str] | None = None,
     ) -> None:
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
@@ -727,6 +760,12 @@ class TunBridge:
         # The tunnel endpoint's own name, already resolved outside the tunnel:
         # the core needs that name before the tunnel it is building exists.
         self.bootstrap = dict(bootstrap or {})
+        #: The profile's own routing rules, so full-device mode splits traffic
+        #: the way the config says instead of the way we would have chosen.
+        self.profile_rules = tuple(profile_rules or ())
+        self.tunnel_tag = tunnel_tag
+        self.blackhole_tags = tuple(blackhole_tags)
+        self.known_tags = None if known_tags is None else tuple(known_tags)
         self._dns_chain: DnsChain | None = None
         self.interface = TUN_INTERFACE
         self._on_log = on_log
@@ -801,6 +840,7 @@ class TunBridge:
 
         last_error: TunError | None = None
         for index, version in enumerate(order):
+            notes: list[str] = []
             candidate = build_tun_config(
                 upstream_host=self.upstream_host,
                 upstream_port=self.upstream_port,
@@ -808,7 +848,14 @@ class TunBridge:
                 sing_box_version=version,
                 exclude_addresses=self.exclude_addresses,
                 dns_port=self._dns_chain_port(),
+                profile_rules=self.profile_rules,
+                tunnel_tag=self.tunnel_tag,
+                blackhole_tags=self.blackhole_tags,
+                known_tags=self.known_tags,
+                notes=notes,
             )
+            for note in notes:
+                self._on_log(note)
             self._write_config(candidate)
             try:
                 self._check_config(binary)
