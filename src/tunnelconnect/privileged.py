@@ -35,6 +35,7 @@ import ipaddress
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import stat
@@ -519,6 +520,73 @@ class _WindowsTun:
         return self._detail or f"adapter {self.interface} is up"
 
 
+#: The cores this app runs, by the name the process carries.
+_CORE_NAMES = frozenset({"sing-box", "xray"})
+
+
+def leftover_cores(directory: Path) -> list[tuple[int, str]]:
+    """Core processes this app started that a crash left behind.
+
+    Only ours are returned: the executable has to be one of the two cores this
+    app runs, and its command line has to name a config this app wrote - a
+    tunnel temp file or a session directory. Anything from the session that is
+    running now is left alone, because the window starts the connector before it
+    asks for the helper.
+    """
+    current = str(Path(directory))
+    found: list[tuple[int, str]] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            raw = Path(f"/proc/{entry}/cmdline").read_bytes()
+        except OSError:
+            continue
+        args = [item.decode("utf-8", "replace") for item in raw.split(b"\0") if item]
+        if not args:
+            continue
+        if os.path.basename(args[0]) not in _CORE_NAMES:
+            continue
+        text = " ".join(args)
+        if "tunnelconnect" not in text:
+            continue
+        if current and current in text:
+            continue
+        found.append((int(entry), text))
+    return found
+
+
+def _gone(pid: int) -> bool:
+    """Whether a process is gone or a zombie waiting for a parent to reap it."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    after_name = stat.rpartition(")")[2].split()
+    return bool(after_name) and after_name[0] == "Z"
+
+
+def stop_process(pid: int, timeout: float = 3.0) -> bool:
+    """Ask a leftover core to stop, then make it. False when it would not go."""
+    for signal_number in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(pid, signal_number)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if _gone(pid):
+                return True
+            time.sleep(0.05)
+    return _gone(pid)
+
+
 def excluded_addresses(job: dict) -> list[str]:
     """The addresses that must never enter the TUN: the tunnel server's own.
 
@@ -782,6 +850,17 @@ class _Helper:
     def _reclaim(self) -> None:
         """Clear what a previous run left behind, now that we are privileged."""
         try:
+            # A core this app started and a crash left behind keeps its own
+            # config: a tunnel whose connector port has since closed, or a
+            # connector nothing points at. Both look alive and lie about the
+            # state - a leaked tunnel writes "connection refused" per connection
+            # into the same helper log as the live one, which is how a working
+            # tunnel came to be read as dead.
+            for pid, detail in leftover_cores(self.directory):
+                if stop_process(pid):
+                    self.status.log(f"stopped a leftover core from an earlier run (pid {pid}): {detail}")
+                else:
+                    self.status.log(f"could not stop a leftover core (pid {pid}): {detail}")
             leftover = resolver.pending()
             if leftover is not None:
                 ok, message = resolver.restore()
