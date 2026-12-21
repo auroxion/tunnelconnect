@@ -46,7 +46,9 @@ def check_store() -> list[dict[str, Any]]:
 
     state_path = storage._STATE_PATH
     if not state_path.exists():
-        return [{"ok": False, "reason": f"no store at {state_path}: nothing has been imported here yet"}]
+        # A machine that has imported nothing yet is not a broken machine, and a
+        # red exit here would read as a bug on a fresh install.
+        return [{"ok": True, "reason": f"no store at {state_path}: nothing has been imported here yet"}]
     try:
         raw = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError) as exc:
@@ -100,8 +102,18 @@ def _line(result: dict[str, Any]) -> str:
     return f"OK    {result['name']}  {result['kind']}  {where}{tail}"
 
 
+#: The only option this command takes. Anything else is a mistake, and printing
+#: the plain listing for `--jsn` is how somebody reads the wrong output and
+#: believes it.
+KNOWN_FLAGS = ("--json",)
+
+
 def main(argv: list[str]) -> int:
     """Print the check, and exit non-zero when anything failed to parse."""
+    unknown = [item for item in argv if item.startswith("-") and item not in KNOWN_FLAGS]
+    if unknown:
+        print(f"profiles: unknown option {unknown[0]}. It takes {' '.join(KNOWN_FLAGS)} and nothing else.")
+        return 2
     as_json = "--json" in argv
     results = check_store()
     if as_json:
