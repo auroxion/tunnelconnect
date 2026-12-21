@@ -43,9 +43,6 @@ VERSION = read_version(ROOT)
 datas = collect_data_files("tunnelcodec") + collect_data_files("tunnelconnect")
 if not CONFIG_ICON.is_file():
     raise SystemExit(f"the config file icon is missing: {CONFIG_ICON}")
-# Beside the executable, not inside PyInstaller's own folder: the installer
-# packs the app folder as it is, and the registry entry names this path.
-datas.append((str(CONFIG_ICON), "."))
 
 # Nothing in a release is GTK any more; these stay out so a stray import in a
 # dependency cannot pull PyGObject, typelibs and schemas into the artefact.
@@ -144,6 +141,10 @@ icons_dst = dist / "icons"
 if icons_dst.exists():
     shutil.rmtree(icons_dst)
 shutil.copytree(icons_src, icons_dst)
+# The config-file icon belongs beside the executable, not in PyInstaller's
+# data folder: since 6.0 that folder is _internal/, and the installer's
+# registry entry names {app}\dev.tunnelconnect.Config.ico.
+shutil.copy2(CONFIG_ICON, dist / CONFIG_ICON.name)
 if CORES.is_dir():
     target = dist / "cores"
     if target.exists():
