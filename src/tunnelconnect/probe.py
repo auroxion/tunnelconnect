@@ -86,6 +86,17 @@ def probe_profile(profile: ConnectionProfile, *, timeout: float = DEFAULT_TIMEOU
     if not host or not port:
         return _fail("no server", "This profile names no server address or port to test.")
 
+    kind = profile.kind
+    if kind is ConnectionKind.SSH_PAYLOAD and _ssh_is_behind_a_payload(profile):
+        # The SSH server here sits behind a payload and a front host. Testing
+        # the front with an SSH login produces a protocol error that describes
+        # nothing real: the front is not an SSH server.
+        return _fail(
+            "not testable",
+            "This kind of profile cannot be tested from here yet: its SSH runs inside a payload, "
+            "so only a real connect can tell whether it works.",
+        )
+
     # The cheap check first: a closed port needs no core and no credentials.
     if ping.ping(host, port, timeout=min(3.0, timeout)) is None:
         return _fail("no answer", f"{host}:{port} did not accept a TCP connection.")
@@ -97,6 +108,15 @@ def probe_profile(profile: ConnectionProfile, *, timeout: float = DEFAULT_TIMEOU
     if kind in (ConnectionKind.SOCKS_PROXY, ConnectionKind.HTTP_PROXY):
         return _probe_relay(profile, timeout=timeout)
     return _fail("not testable", f"A {kind.value} profile has no way to be tested from here.")
+
+
+def _ssh_is_behind_a_payload(profile: ConnectionProfile) -> bool:
+    """Whether an SSH login here would test a front host rather than the server."""
+    if profile.payload:
+        return True
+    front = (profile.connect_host or "").strip()
+    real = (profile.ssh_host or "").strip()
+    return bool(front and real and front.lower() != real.lower())
 
 
 # -- SSH ------------------------------------------------------------------------
