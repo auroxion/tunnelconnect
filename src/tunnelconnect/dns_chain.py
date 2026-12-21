@@ -322,21 +322,33 @@ class DnsChain:
             return None
         return min(cooling, key=lambda item: self._cooldown.get(item, 0.0))
 
-    def _cool_down(self, provider: str, *, both: bool = False) -> None:
+    def _cool_down(self, provider: str, *, both: bool = False, how: str = "") -> None:
         """Leave a provider whose channel would not open alone for a while."""
+        # Said once per outage, not once per failure: the counter below is the
+        # per-lookup count, and a silent DoT exchange has already bumped it.
+        first = provider not in self._cooldown
         length = self._cooldown_length.get(provider, 0.0)
         length = _COOLDOWN_START_SECONDS if length <= 0 else min(_COOLDOWN_MAX_SECONDS, length * 2)
         self._cooldown_length[provider] = length
         self._cooldown[provider] = time.monotonic() + length
         count = self._failures.get(provider, 0) + 1
         self._failures[provider] = count
-        if count == 1:
+        if first:
             dot = f"DoT ({_dot_port(provider)})"
-            reached = f"over {dot} or DoH ({DOH_PORT})" if both else f"over {dot}"
-            self._on_log(
-                f"dns: {provider} could not be reached {reached}; leaving it alone for "
-                f"{length:.0f}s and trying the next resolver"
-            )
+            if how == "silent":
+                # The port answered the connection and then said nothing: worth
+                # saying, because it is a different network problem from a block.
+                reached = f"on {dot}, which opened but did not answer, or over DoH ({DOH_PORT})"
+                self._on_log(
+                    f"dns: {provider} could not be used {reached}; leaving it alone for "
+                    f"{length:.0f}s and trying the next resolver"
+                )
+            else:
+                reached = f"over {dot} or DoH ({DOH_PORT})" if both else f"over {dot}"
+                self._on_log(
+                    f"dns: {provider} could not be reached {reached}; leaving it alone for "
+                    f"{length:.0f}s and trying the next resolver"
+                )
         if self._upstream_state != "unreachable" and all(
             self._cooldown.get(item, 0.0) > time.monotonic() for item in self.providers
         ):
@@ -407,33 +419,46 @@ class DnsChain:
     def _ask(self, provider: str, packet: bytes) -> bytes | None:
         """Ask one provider, over whichever of its two transports works.
 
-        A provider that cannot open a channel on 853 is asked the same question
-        over DoH on 443 before it is given up on, because a network that blocks
-        DoT has usually left HTTPS alone. The choice is remembered per provider
-        and is what the log reports, so a reader can see which transport is
-        actually answering. Both failing is one outage, cooled down once.
+        A provider that cannot open a channel on its DoT port, or that opens one
+        and never answers, is asked the same question over DoH on 443 before it
+        is given up on: a network that blocks DoT usually leaves HTTPS alone, and
+        a network that accepts 853 and then drops the exchange looks like silence
+        rather than a refusal. The choice is remembered per provider and is what
+        the log reports, so a reader can see which transport is answering. Both
+        failing is one outage, cooled down once.
         """
         if self._transport.get(provider) == "doh":
             answer, unreachable = self._ask_doh(provider, packet)
             if answer is None and unreachable:
                 self._cool_down(provider, both=True)
             return answer
-        answer, unreachable = self._ask_dot(provider, packet)
-        if answer is not None or not unreachable:
+        answer, how = self._ask_dot(provider, packet)
+        if answer is not None:
             return answer
-        answer, doh_unreachable = self._ask_doh(provider, packet)
+        answer, _doh_unreachable = self._ask_doh(provider, packet)
         if answer is not None:
             self._transport[provider] = "doh"
+            why = (
+                f"cannot be reached on {_dot_port(provider)} (DoT)"
+                if how == "unreachable"
+                else f"opened on {_dot_port(provider)} (DoT) but did not answer"
+            )
             self._on_log(
-                f"dns: {provider} cannot be reached on {_dot_port(provider)} (DoT), so it is "
-                f"asked over DoH on {DOH_PORT} instead, and that is what is answering"
+                f"dns: {provider} {why}, so it is asked over DoH on {DOH_PORT} instead, and that "
+                "is what is answering"
             )
             return answer
-        self._cool_down(provider, both=True)
+        self._cool_down(provider, both=True, how=how)
         return None
 
-    def _ask_dot(self, provider: str, packet: bytes) -> tuple[bytes | None, bool]:
-        """(answer, channel could not open) for one provider over DoT."""
+    def _ask_dot(self, provider: str, packet: bytes) -> tuple[bytes | None, str]:
+        """(answer, how it failed) for one provider over DoT.
+
+        "unreachable" means no channel could be opened at all; "silent" means one
+        opened and nothing usable came back. The log keeps that distinction
+        because a reader needs it. The decision to try DoH does not, because both
+        mean this provider is not answering.
+        """
         host = provider.partition(":")[0]
         port = _dot_port(provider)
         try:
@@ -441,7 +466,7 @@ class DnsChain:
         except (OSError, ssl.SSLError) as exc:
             # No channel at all: the upstream is absent, not slow.
             self._drop(host, port, exc)
-            return None, True
+            return None, "unreachable"
         for _ in range(2):
             try:
                 connection.sendall(len(packet).to_bytes(2, "big") + packet)
@@ -454,13 +479,14 @@ class DnsChain:
                     connection = self._connection(host, port)
                 except (OSError, ssl.SSLError) as reopen:
                     self._drop(host, port, reopen)
-                    return None, True
+                    return None, "unreachable"
                 continue
             if answer is None:
                 self._note_failure(provider)
-            return answer, False
+                return None, "silent"
+            return answer, "ok"
         self._note_failure(provider)
-        return None, False
+        return None, "silent"
 
     def _ask_doh(self, provider: str, packet: bytes) -> tuple[bytes | None, bool]:
         """(answer, channel could not open) for one provider over DoH on 443."""
