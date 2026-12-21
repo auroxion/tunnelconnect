@@ -250,6 +250,12 @@ class SshPayloadConnector(BaseConnector):
             self._authenticate(transport)
             transport = self._connect_jump_chain(transport)
             self._transport = transport
+        except paramiko.AuthenticationException as exc:
+            # A rejected login is neither a banner nor a gateway problem. Filed
+            # under ssh_banner it sent the reader to the wrong stage.
+            raise ConnectorError(
+                f"stage=ssh_auth: the server rejected these credentials ({exc})"
+            ) from exc
         except paramiko.SSHException as exc:
             message = str(exc)
             lowered = message.lower()
