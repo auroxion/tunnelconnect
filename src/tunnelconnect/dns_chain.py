@@ -470,27 +470,18 @@ class DnsChain:
         except (OSError, ssl.SSLError) as exc:
             self._drop(host, DOH_PORT, exc)
             return None, True
-        request = (
-            f"POST {DOH_PATH} HTTP/1.1\r\n"
-            f"Host: {host}\r\n"
-            "Content-Type: application/dns-message\r\n"
-            "Accept: application/dns-message\r\n"
-            f"Content-Length: {len(packet)}\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode("ascii") + packet
         try:
-            connection.sendall(request)
-            raw = _read_all(connection)
+            answer = doh_ask(connection, host, packet)
         except (OSError, ssl.SSLError) as exc:
             self._drop(host, DOH_PORT, exc)
             return None, True
-        answer = _http_body(raw)
         if answer is None:
             # It answered, and the answer was not a DNS message: that is a
             # broken endpoint, not an absent one.
             self._note_failure(provider)
             return None, False
-        return _with_id(answer, packet[:2]), False
+        return answer, False
+
 
     def _connection(self, host: str, port: int) -> ssl.SSLSocket:
         key = f"{host}:{port}"
@@ -514,6 +505,29 @@ class DnsChain:
             with contextlib.suppress(Exception):
                 connection.close()
             self._on_log(f"dns: {key} connection dropped ({exc})")
+
+
+def doh_ask(connection: socket.socket, host: str, packet: bytes) -> bytes | None:
+    """One DoH exchange over an already-open TLS connection.
+
+    Shared with the bootstrap resolver, so the wire format and the rule about
+    what counts as an answer - a 200 whose body really is a DNS message - exist
+    in one place instead of two that could drift.
+    """
+    request = (
+        f"POST {DOH_PATH} HTTP/1.1\r\n"
+        f"Host: {host}\r\n"
+        "Content-Type: application/dns-message\r\n"
+        "Accept: application/dns-message\r\n"
+        f"Content-Length: {len(packet)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii") + packet
+    connection.sendall(request)
+    raw = _read_all(connection)
+    answer = _http_body(raw)
+    if answer is None:
+        return None
+    return _with_id(answer, packet[:2])
 
 
 def _read_all(connection: socket.socket, limit: int = 65536) -> bytes:

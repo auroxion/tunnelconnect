@@ -25,7 +25,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from tunnelconnect import bundled, dns_chain, i18n, retry, storage
+from tunnelconnect import bundled, dns_chain, doh_bootstrap, i18n, retry, storage
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
 from tunnelconnect.dependencies import check_profile_dependencies
 from tunnelconnect.health import check_through_tun
@@ -693,18 +693,27 @@ class SessionController(QObject):
             return {}
         except OSError:
             pass
-        try:
-            answers = socket.getaddrinfo(
-                name, profile.connect_port or 443, family=socket.AF_INET, type=socket.SOCK_STREAM
+        # The system resolver first; DoH on 443 when it cannot answer. The name
+        # the config wrote is what the core dials, what the handshake carries and
+        # what the transport sends - only the address behind it is found here.
+        system = doh_bootstrap.system_address(name, profile.connect_port or 443)
+        address = system or doh_bootstrap.doh_address(name)
+        if not address:
+            self.log_line(
+                f"dns: the tunnel endpoint {name} did not resolve outside the tunnel, and DoH had no "
+                "answer for it either"
             )
-        except OSError as exc:
-            self.log_line(f"dns: the tunnel endpoint {name} did not resolve outside the tunnel: {exc}")
             return {}
-        address = answers[0][4][0]
-        self.log_line(
-            f"dns: the tunnel endpoint {name} resolves to {address} outside the tunnel; that one lookup is "
-            "the endpoint itself"
-        )
+        if system:
+            self.log_line(
+                f"dns: the tunnel endpoint {name} resolves to {address} outside the tunnel; that one "
+                "lookup is the endpoint itself"
+            )
+        else:
+            self.log_line(
+                f"dns: this machine's resolver did not answer for the tunnel endpoint {name}, so its "
+                f"address ({address}) came from DoH on 443; the name the config wrote is unchanged"
+            )
         return {name: address}
 
     # -- connect / disconnect ------------------------------------------------
@@ -1019,12 +1028,12 @@ class SessionController(QObject):
         already using, which reads as the peer resetting it. Both go in, and the
         list is logged so a reset right after install can be traced.
         """
-        try:
-            infos = socket.getaddrinfo(profile.connect_host, profile.connect_port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise ConnectError("cannot resolve",
-                               f"could not resolve {profile.connect_host} for the kill switch: {exc}") from exc
-        addresses = {str(info[4][0]) for info in infos}
+        # The same lookup every other caller gets: the machine's resolver first,
+        # DoH on 443 when it cannot answer. Raising here on a blocked lookup
+        # would undo the bootstrap that just succeeded.
+        addresses = set(
+            doh_bootstrap.resolve_all(profile.connect_host, port=profile.connect_port or 443)
+        )
         # The address the tunnel's own resolver will hand the core for this name.
         # It is pinned for the session, so the rules and the answer cannot drift
         # apart: a deny-by-default table that did not list it would cut the

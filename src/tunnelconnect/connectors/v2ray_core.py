@@ -35,7 +35,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from tunnelconnect import winproc
+from tunnelconnect import doh_bootstrap, winproc
 from tunnelconnect.connectors.base import BaseConnector, ConnectorStatus
 from tunnelconnect.core_config import (
     outbound_tags,
@@ -1271,18 +1271,16 @@ class V2RayCoreConnector(BaseConnector):
             self.log(text)
 
     def _resolved_server_address(self) -> str:
-        """The server's IPv4 address, resolved once before the tunnel owns DNS."""
+        """The server's IPv4 address, resolved once before the tunnel owns DNS.
+
+        The system resolver first, DoH on 443 when it cannot answer, so a blocked
+        or poisoned lookup does not stop a config from dialling. The name itself
+        is untouched: the core still dials it and the handshake still carries it.
+        """
         host = (self.profile.connect_host or "").strip()
         if not host:
             return ""
-        try:
-            infos = socket.getaddrinfo(host, self.profile.connect_port or 443, type=socket.SOCK_STREAM)
-        except OSError:
-            return ""
-        for family, _type, _proto, _canonical, sockaddr in infos:
-            if family == socket.AF_INET:
-                return str(sockaddr[0])
-        return ""
+        return doh_bootstrap.resolve(host, port=self.profile.connect_port or 443)
 
     @staticmethod
     def _pick_free_port() -> int:
