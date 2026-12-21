@@ -36,6 +36,7 @@ _current = DEFAULT
 #: English is the source text: an entry is only needed for the others.
 CATALOG: dict[str, dict[str, str]] = {
     "ar": {
+        "TunnelConnect {version} is saved to\n{path}\n\nIt could not be checked against the digest GitHub reports, so it was not opened. Verify it before running it.": "حُفظ TunnelConnect {version} في\n{path}\n\nتعذّر التحقق منه مقابل البصمة التي يعلنها GitHub، لذلك لم يُفتح. تحقّق منه قبل تشغيله.",
         # the header and the menu
         "Menu": "القائمة",
         "Back": "رجوع",
@@ -173,6 +174,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "All files": "كل الملفات",
     },
     "fr": {
+        "TunnelConnect {version} is saved to\n{path}\n\nIt could not be checked against the digest GitHub reports, so it was not opened. Verify it before running it.": "TunnelConnect {version} est enregistré dans\n{path}\n\nIl n'a pas pu être vérifié par rapport à l'empreinte annoncée par GitHub, il n'a donc pas été ouvert. Vérifiez-le avant de l'exécuter.",
         "Menu": "Menu",
         "Back": "Retour",
         "Logs": "Journaux",
@@ -305,6 +307,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "All files": "Tous les fichiers",
     },
     "es": {
+        "TunnelConnect {version} is saved to\n{path}\n\nIt could not be checked against the digest GitHub reports, so it was not opened. Verify it before running it.": "TunnelConnect {version} se guardó en\n{path}\n\nNo se pudo comprobar con la huella que publica GitHub, así que no se abrió. Verifícalo antes de ejecutarlo.",
         "Menu": "Menú",
         "Back": "Atrás",
         "Logs": "Registros",
