@@ -304,6 +304,39 @@ def _certificate_names(certificate: dict) -> list[str]:
     return names
 
 
+def _names_in_der(der: bytes) -> list[str]:
+    """The names a certificate covers, read from its bytes.
+
+    ``getpeercert()`` returns an empty dict when the connection was not asked to
+    verify anything, which is exactly the case here: the refusal has to name the
+    certificate it saw, so it is parsed from the DER instead. Without
+    ``cryptography`` the answer is empty and the message says it covers no
+    names, which is why this is not the only place names come from.
+    """
+    try:
+        from cryptography import x509
+    except ImportError:  # pragma: no cover - cryptography is a hard dependency
+        return []
+    try:
+        certificate = x509.load_der_x509_certificate(der)
+    except Exception:  # noqa: BLE001 - a certificate we cannot parse is not a crash
+        return []
+    names: list[str] = []
+    try:
+        san = certificate.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    except x509.ExtensionNotFound:
+        san = None
+    if san is not None:
+        names += [str(value) for value in san.get_values_for_type(x509.DNSName)]
+        names += [str(value) for value in san.get_values_for_type(x509.IPAddress)]
+    if not names:
+        names += [
+            str(attribute.value)
+            for attribute in certificate.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
+        ]
+    return names
+
+
 def _name_covered(name: str, covered: list[str]) -> bool:
     """Whether one of the certificate's names covers ``name``, wildcards included."""
     name = name.strip().lower().rstrip(".")
@@ -1383,7 +1416,10 @@ class V2RayCoreConnector(BaseConnector):
             connection.settimeout(timeout)
             with context.wrap_socket(connection, server_hostname=layer.name or None) as tls:
                 presented = tls.getpeercert(binary_form=True) or b""
-                names = _certificate_names(tls.getpeercert() or {})
+                # getpeercert() is empty here by design (nothing was verified),
+                # so the names come from the bytes: the message has to say what
+                # the certificate really covers, or a reader cannot judge it.
+                names = _certificate_names(tls.getpeercert() or {}) or _names_in_der(presented)
         except (OSError, ssl.SSLError):
             return ""
         finally:
