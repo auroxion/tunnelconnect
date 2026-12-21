@@ -264,6 +264,63 @@ def build_tun_config(
 # -- interface and route inspection -----------------------------------------
 
 
+#: The table and rule preference sing-box uses for its own auto_route. We read
+#: them rather than assume them, but they are the fallback when nothing is
+#: there yet and we have to install the route ourselves.
+_FALLBACK_ROUTE_TABLE = "2022"
+_IP_RULE_PREF = "2000"
+
+
+def _route_family(address: str) -> str:
+    return "6" if ":" in address else "4"
+
+
+def _physical_default(family: str) -> tuple[str, str] | None:
+    """(gateway, device) of the physical default route, or None.
+
+    Read, never assumed: the gateway is the machine's, and a wrong one would
+    send the endpoint's traffic somewhere it cannot go.
+    """
+    code, output = _run_ip(f"-{family}", "route", "show", "default")
+    if code != 0:
+        return None
+    for line in output.splitlines():
+        fields = line.split()
+        if not fields or fields[0] != "default" or "dev" not in fields:
+            continue
+        device = fields[fields.index("dev") + 1]
+        gateway = fields[fields.index("via") + 1] if "via" in fields else ""
+        return gateway, device
+    return None
+
+
+def endpoint_route_commands(addresses: Sequence[str], table: str) -> list[list[str]]:
+    """The ip route commands that keep the tunnel endpoint out of the tunnel.
+
+    A connector that dials lazily - every core we run as a connector - makes its
+    upstream connection after the TUN has taken the default route. Without a
+    route of its own the endpoint has no way out, and the dial fails with
+    "network is unreachable" before any firewall rule is consulted.
+    """
+    commands: list[list[str]] = []
+    for family in ("4", "6"):
+        wanted = [address for address in addresses if _route_family(address) == family]
+        if not wanted:
+            continue
+        physical = _physical_default(family)
+        if physical is None:
+            continue
+        gateway, device = physical
+        for address in wanted:
+            prefix = f"{address}/{'32' if family == '4' else '128'}"
+            command = [f"-{family}", "route", "replace", prefix]
+            if gateway:
+                command += ["via", gateway]
+            command += ["dev", device, "table", table]
+            commands.append(command)
+    return commands
+
+
 def _run_ip(*args: str) -> tuple[int, str]:
     try:
         result = winproc.run(
@@ -747,6 +804,7 @@ class TunBridge:
         exclude_addresses: Sequence[str] = (),
         dns_server: str = "",
         bootstrap: dict[str, str] | None = None,
+        endpoint_addresses: Sequence[str] = (),
         profile_rules: Sequence[dict[str, object]] | None = None,
         tunnel_tag: str = "proxy-out",
         blackhole_tags: Iterable[str] = (),
@@ -760,6 +818,10 @@ class TunBridge:
         # The tunnel endpoint's own name, already resolved outside the tunnel:
         # the core needs that name before the tunnel it is building exists.
         self.bootstrap = dict(bootstrap or {})
+        #: Every address the connector's endpoint resolved to. Each one needs a
+        #: route of its own once the tunnel owns the default route, or a
+        #: lazily-dialling connector has nowhere to send its upstream connection.
+        self.endpoint_addresses = tuple(endpoint_addresses)
         #: The profile's own routing rules, so full-device mode splits traffic
         #: the way the config says instead of the way we would have chosen.
         self.profile_rules = tuple(profile_rules or ())
@@ -767,6 +829,11 @@ class TunBridge:
         self.blackhole_tags = tuple(blackhole_tags)
         self.known_tags = None if known_tags is None else tuple(known_tags)
         self._dns_chain: DnsChain | None = None
+        #: Routes we added for the endpoint, as (family, prefix, table), and
+        #: whether we had to install the tunnel's own route and rule.
+        self._endpoint_routes: list[tuple[str, str, str]] = []
+        self._own_route = False
+        self._own_rule = False
         self.interface = TUN_INTERFACE
         self._on_log = on_log
         self._process: subprocess.Popen[str] | None = None
@@ -816,6 +883,7 @@ class TunBridge:
         if not ready:
             self.stop()
             raise TunError(detail)
+        self._install_endpoint_routes()
 
     def _dns_chain_port(self) -> int:
         return self._dns_chain.port if self._dns_chain is not None else 0
@@ -922,7 +990,90 @@ class TunBridge:
             time.sleep(0.1)
         if not interface_present(self.interface):
             return False, f"sing-box started but the {self.interface} interface never appeared"
+        # A route that appears a few hundred milliseconds late is not a missing
+        # route: settle, look again, and only then put one there ourselves.
+        for _ in range(10):
+            time.sleep(0.1)
+            route_ok, route_detail = route_present(self.interface)
+            if route_ok:
+                return True, route_detail
+        if self._install_tunnel_route():
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                route_ok, route_detail = route_present(self.interface)
+                if route_ok:
+                    return True, f"{route_detail} (installed by this app, not by sing-box)"
+                time.sleep(0.1)
         return False, f"sing-box started but traffic is not routed through {self.interface}: {route_detail}"
+
+    def _route_table(self) -> str:
+        """The table holding the tunnel's default route, read not assumed."""
+        found = _route_table_for_interface(self.interface)
+        if found and found != "main":
+            return found
+        return _FALLBACK_ROUTE_TABLE
+
+    def _install_endpoint_routes(self) -> None:
+        """Give the endpoint a way out that does not go through the tunnel."""
+        if not self.endpoint_addresses:
+            return
+        table = self._route_table()
+        installed = 0
+        for command in endpoint_route_commands(self.endpoint_addresses, table):
+            code, output = _run_ip(*command)
+            prefix = command[3]
+            if code == 0:
+                self._endpoint_routes.append((command[0], prefix, table))
+                installed += 1
+            else:
+                self._on_log(f"TUN: could not route {prefix} outside the tunnel: {output.strip()}")
+        if installed:
+            self._on_log(
+                f"TUN: the tunnel endpoint keeps a route of its own in table {table} "
+                f"({installed} address(es)); a connector that dials later can still reach it"
+            )
+
+    def _remove_endpoint_routes(self) -> None:
+        for family, prefix, table in self._endpoint_routes:
+            code, output = _run_ip(family, "route", "del", prefix, "table", table)
+            if code != 0 and "No such process" not in output and "not found" not in output.lower():
+                self._on_log(f"TUN: could not remove the endpoint route {prefix}: {output.strip()}")
+        self._endpoint_routes.clear()
+
+    def _remove_own_route(self) -> None:
+        if self._own_rule:
+            _run_ip("-4", "rule", "del", "pref", _IP_RULE_PREF, "lookup", _FALLBACK_ROUTE_TABLE)
+            self._own_rule = False
+        if self._own_route:
+            _run_ip("-4", "route", "del", "default", "dev", self.interface, "table", _FALLBACK_ROUTE_TABLE)
+            self._own_route = False
+
+    def _install_tunnel_route(self) -> bool:
+        """Install the tunnel's own default route when auto_route did not.
+
+        Only reached when the route is still missing after the wait: sing-box's
+        own auto_route is what normally puts it there, and a retry that reuses
+        the helper can lose it. The caller re-verifies, so this is not a claim
+        that traffic flows.
+        """
+        table = _FALLBACK_ROUTE_TABLE
+        code, output = _run_ip("-4", "route", "replace", "default", "dev", self.interface, "table", table)
+        if code != 0:
+            self._on_log(f"TUN: could not install the tunnel route ourselves: {output.strip()}")
+            return False
+        self._own_route = True
+        code, rules = _run_ip("-4", "rule", "show")
+        if code == 0 and f"lookup {table}" not in rules:
+            code, output = _run_ip("-4", "rule", "add", "pref", _IP_RULE_PREF, "lookup", table)
+            if code != 0:
+                self._on_log(f"TUN: installed the route but not the rule that selects it: {output.strip()}")
+            else:
+                self._own_rule = True
+        self._on_log(
+            "TUN: sing-box did not leave a default route through the interface, so this attempt installed "
+            "one; the traffic check that follows decides whether it works"
+        )
+        return True
 
     def _read_output(self) -> None:
         process = self._process
@@ -938,6 +1089,8 @@ class TunBridge:
         chain, self._dns_chain = self._dns_chain, None
         if chain is not None:
             chain.stop()
+        self._remove_endpoint_routes()
+        self._remove_own_route()
         process = self._process
         self._process = None
         if process is not None and process.poll() is None:

@@ -897,6 +897,10 @@ class _Helper:
                     tunnel_tag=str(job.get("tunnel_tag") or "proxy-out"),
                     blackhole_tags=job.get("blackhole_tags") or [],
                     known_tags=job.get("known_tags") or [],
+                    # Every address the endpoint resolved to: the connector dials
+                    # these after the tunnel owns the default route, so each needs
+                    # a way out of its own.
+                    endpoint_addresses=[str(address) for address, _port in endpoints],
                 )
                 self._bridge.start()
                 self._running = True
