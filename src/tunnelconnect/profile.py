@@ -42,6 +42,26 @@ class ConnectionKind(enum.Enum):
     HTTP_PROXY = "http_proxy"
 
 
+_DNS_KEYS = ("dns", "dns1", "dns2", "dnsserver", "dns_server", "resolver", "nameserver", "name_server")
+
+
+def _dns_server_from(config: object) -> str:
+    """The resolver a config names, as "host" or "host:port", or ""."""
+    if not isinstance(config, dict):
+        return ""
+    for key, value in config.items():
+        name = str(key).strip().lower().replace("-", "_").replace(" ", "_")
+        if name not in _DNS_KEYS:
+            continue
+        text = str(value or "").strip()
+        if not text:
+            continue
+        host, _, port = text.partition(":")
+        if host.count(".") == 3 and all(part.isdigit() for part in host.split(".")):
+            return text if port.isdigit() else host
+    return ""
+
+
 def _split_embedded_port(host: str, port: int) -> tuple[str, int]:
     """Split a host field that kept its port inside it ("1.2.3.4:443").
 
@@ -134,6 +154,11 @@ class ConnectionProfile:
 
     proxy_username: str = ""
     proxy_password: str = ""
+
+    #: A resolver the config itself names. Tried before any built-in one, so a
+    #: config written for one server keeps resolving when that server is all the
+    #: far end can reach.
+    dns_server: str = ""
 
     outbound: dict[str, Any] = dataclasses.field(default_factory=dict)
     core_config: dict[str, Any] = dataclasses.field(default_factory=dict)
@@ -1446,6 +1471,7 @@ def _from_generic_scan(decoded: DecodedConfig) -> list[ConnectionProfile]:
             password=found.get("password") if found.get("password") else None,
             ssh_host=host,
             ssh_port=port,
+            dns_server=_dns_server_from(data),
             sni=str(found.get("sni", "")),
             raw=data,
             extra={"source_config": data},

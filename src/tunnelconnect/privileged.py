@@ -852,6 +852,8 @@ class _Helper:
                     # The server's own addresses stay outside the tunnel, or the
                     # core's dial to the server loops back into the connector.
                     exclude_addresses=excluded_addresses(job),
+                    # A config that names its own resolver keeps it, tried first.
+                    dns_server=str(job.get("dns_server") or ""),
                 )
                 self._bridge.start()
                 self._running = True

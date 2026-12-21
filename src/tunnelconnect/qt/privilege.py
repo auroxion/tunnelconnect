@@ -493,7 +493,7 @@ class PrivilegedSession:
 
     def start_tunnel(self, *, interface: str, upstream_host: str, upstream_port: int,
                      upstream_supports_udp: bool, endpoints: list[tuple[str, int]],
-                     generation: int | None = None) -> str:
+                     generation: int | None = None, dns_server: str = "") -> str:
         job: dict[str, object] = {
             "action": "start",
             "interface": interface,
@@ -502,6 +502,7 @@ class PrivilegedSession:
             "upstream_port": upstream_port,
             "upstream_supports_udp": upstream_supports_udp,
             "endpoints": [[ip, port] for ip, port in endpoints],
+            "dns_server": dns_server,
         }
         if generation is not None:
             # The helper remembers this number, and refuses a stop that names an

@@ -777,6 +777,7 @@ class SessionController(QObject):
                 upstream_supports_udp=profile_supports_udp(profile),
                 endpoints=self._kill_switch_endpoints(profile),
                 generation=session,
+                dns_server=getattr(profile, "dns_server", "") or "",
             )
             if session != self._session:
                 self._privileged.stop_tunnel(generation=session)
