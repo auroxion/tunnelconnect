@@ -303,8 +303,14 @@ def _normalize_tls_settings_for_core(config: dict[str, Any]) -> None:
         if not isinstance(tls, dict):
             continue
         tls.pop("allowInsecure", None)
-        server_name = str(tls.get("serverName", ""))
-        if server_name and _is_ip_literal(server_name):
+        # A name the config pinned is the name it gets, IP literal or not: the
+        # author of a config that asks for an IP has usually done so because the
+        # front serves a certificate for that IP, and substituting the ws Host
+        # domain here changed which certificate the session was expected to
+        # present. The ws host is a fallback for a serverName that is missing,
+        # which is what xray itself would have used.
+        server_name = str(tls.get("serverName", "")).strip()
+        if not server_name:
             host_domain = ""
             ws = stream.get("wsSettings")
             if isinstance(ws, dict):
