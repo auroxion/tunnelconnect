@@ -224,3 +224,4 @@ __marimo__/
 
 # Built release artefacts and the notes drafted beside them
 release/
+src/tunnelconnect/_build_stamp.py

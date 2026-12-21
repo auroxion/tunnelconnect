@@ -8,13 +8,27 @@ from __future__ import annotations
 
 import datetime
 import pathlib
+import re
 import sys
 
-TARGET = pathlib.Path(__file__).resolve().parent.parent / "src" / "tunnelconnect" / "_build_stamp.py"
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+TARGET = ROOT / "src" / "tunnelconnect" / "_build_stamp.py"
+
+
+def _package_version() -> str:
+    """The version the package carries, read from the source without importing it."""
+    for line in (ROOT / "src" / "tunnelconnect" / "__init__.py").read_text(encoding="utf-8").splitlines():
+        if line.startswith("__version__"):
+            return line.split('"')[1] if '"' in line else ""
+    return ""
 
 
 def main(argv: list[str]) -> int:
-    version = argv[1] if len(argv) > 1 else ""
+    given = argv[1] if len(argv) > 1 else ""
+    # A run dispatched from a branch names the branch, not a version. The line
+    # has to name the version the artefact is named after, so anything that is
+    # not a version falls back to the one the package carries.
+    version = given if re.match(r"^\d+\.\d+", given) else _package_version()
     commit = argv[2] if len(argv) > 2 else ""
     built = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     TARGET.write_text(
