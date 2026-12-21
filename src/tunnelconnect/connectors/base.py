@@ -45,6 +45,7 @@ class BaseConnector(abc.ABC):
         max_retries: int = 3,
         retry_backoff: float = 2.0,
         artifact_dir: Path | None = None,
+        endpoint_address: str = "",
     ) -> None:
         self.profile = profile
         self.local_port = local_port
@@ -57,6 +58,12 @@ class BaseConnector(abc.ABC):
         # generated config and the core's own output. None means "wherever is
         # sensible for this backend", which for a subprocess core is a temp dir.
         self.artifact_dir = artifact_dir
+        #: The address the tunnel endpoint's own name resolved to before the
+        #: tunnel existed. Windows has no local resolver answering that name
+        #: once the device is routed, so there the dial goes to this address
+        #: while SNI and Host keep carrying the name the config gave. Everywhere
+        #: else it is unused: the app's own resolver answers the name.
+        self.endpoint_address = endpoint_address
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._status = ConnectorStatus.DISCONNECTED

@@ -66,15 +66,17 @@ Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config"; ValueType: string; V
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\dev.tunnelconnect.Config.ico,0"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
 
-; Opens every shape we have seen: TLS Tunnel, HTTP Custom, NPV Tunnel's .npvt,
-; Dark Tunnel and SlipNet.
-Root: HKA; Subkey: "Software\Classes\.tls"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.hc"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.npvt"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.dark"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.darktunnel"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.darkcloud"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.slip"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
+; Offered in "Open with" for every shape we have seen: TLS Tunnel, HTTP Custom,
+; NPV Tunnel's .npvt, Dark Tunnel and SlipNet. Offered, not taken: no default
+; value is written for any extension, so double-clicking a .tls still opens
+; whatever the person had it set to.
+Root: HKA; Subkey: "Software\Classes\.tls\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.hc\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.npvt\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.dark\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.darktunnel\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.darkcloud\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
+Root: HKA; Subkey: "Software\Classes\.slip\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
 
 ; Some shapes only, or carried but not proven: NPV Tunnel's .npvs (an
 ; app-key-locked container cannot be opened), HA Tunnel Plus (only the Xray

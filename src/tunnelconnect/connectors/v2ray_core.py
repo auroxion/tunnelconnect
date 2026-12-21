@@ -25,6 +25,7 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -368,13 +369,33 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
         if chosen in _LOG_LEVELS:
             level = chosen
     config["log"] = {"loglevel": level}
+    # The listen address and port are ours: a config does not decide where our
+    # proxy listens. Everything else about the inbound is the config's, when it
+    # has an inbound to speak of - a profile built from a share link has none,
+    # and the defaults below are what a client would use anyway.
+    inherited_inbounds = config.get("inbounds")
+    udp = True
+    sniffing: dict[str, Any] = {"enabled": True, "destOverride": ["http", "tls"]}
+    source_inbound = (
+        next((item for item in inherited_inbounds if isinstance(item, dict)), None)
+        if isinstance(inherited_inbounds, list)
+        else None
+    )
+    if source_inbound is not None:
+        source_settings = source_inbound.get("settings")
+        if isinstance(source_settings, dict) and "udp" in source_settings:
+            udp = bool(source_settings["udp"])
+        if isinstance(source_inbound.get("sniffing"), dict):
+            sniffing = json.loads(json.dumps(source_inbound["sniffing"]))
+    # auth stays ours: our clients send no credentials, so a config that asked
+    # for an authenticated inbound would simply refuse every one of them.
     config["inbounds"] = [
         {
             "listen": "127.0.0.1",
             "port": local_port,
             "protocol": "socks",
-            "settings": {"auth": "noauth", "udp": True},
-            "sniffing": {"enabled": True, "destOverride": ["http", "tls"]},
+            "settings": {"auth": "noauth", "udp": udp},
+            "sniffing": sniffing,
         }
     ]
     preserved_outbounds = config.get("outbounds")
@@ -453,6 +474,47 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
     _normalize_tls_settings_for_core(config)
     _normalize_vless_users_for_core(config)
     return config
+
+
+def pin_endpoint_on_windows(
+    config: dict[str, Any], profile: ConnectionProfile, address: str
+) -> list[str]:
+    """Windows only: dial the endpoint by the address it resolved to at connect.
+
+    On Linux the app's own resolver answers the endpoint's name from a pin for
+    the whole session, so the core resolving it never asks the tunnel. Windows
+    has no such resolver: once the device is routed, the system resolver is the
+    adapter's DNS, which is the tunnel, which needs the server's address to
+    exist. That is a loop that fails on the first connect, not a rotation.
+
+    So the address is written into the outbound on Windows alone, and nothing
+    else about the connection changes: tlsSettings.serverName and the WebSocket
+    Host still carry the name the config gave, so certificate verification and
+    the front's routing still see the name. Linux and macOS never reach this,
+    and a config that already names an address is left alone.
+    """
+    notes: list[str] = []
+    if sys.platform != "win32" or not address:
+        return notes
+    host = (profile.connect_host or "").strip()
+    if not host or _is_ip_literal(host):
+        return notes
+    pinned = False
+    for outbound in config.get("outbounds") or []:
+        settings = outbound.get("settings") if isinstance(outbound, dict) else None
+        if not isinstance(settings, dict):
+            continue
+        for key in ("vnext", "servers"):
+            for server in settings.get(key) or []:
+                if isinstance(server, dict) and str(server.get("address", "")).strip().lower() == host.lower():
+                    server["address"] = address
+                    pinned = True
+    if pinned:
+        notes.append(
+            f"dialling {host} at {address} on Windows, because the routed device cannot resolve "
+            "the endpoint's own name; the certificate and the Host header still say " + host
+        )
+    return notes
 
 
 def prepare_core_config(profile: ConnectionProfile, *, local_port: int,
@@ -560,6 +622,7 @@ class V2RayCoreConnector(BaseConnector):
         listen_port = self.local_port or self._pick_free_port()
         notes: list[str] = []
         config = prepare_core_config(self.profile, local_port=listen_port, notes=notes)
+        notes.extend(pin_endpoint_on_windows(config, self.profile, self.endpoint_address))
         # The address the config names stays a name. Pinning it to an IP was ours,
         # not the config's, and it cost the config its own server selection: a
         # hostname that rotates or fails over became one address for the session.

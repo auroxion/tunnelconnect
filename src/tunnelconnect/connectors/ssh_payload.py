@@ -13,6 +13,7 @@ import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 from collections import deque
@@ -187,6 +188,27 @@ class SshPayloadConnector(BaseConnector):
         self._chain_config_path: Path | None = None
         self._chain_output: deque[str] = deque(maxlen=400)
 
+    def _dial_host(self, profile: ConnectionProfile) -> str:
+        """The address to dial: the config's name, except on Windows.
+
+        Windows has no resolver of ours answering the endpoint's own name once
+        the device is routed, so there the dial goes to the address the name
+        resolved to before the tunnel existed. SNI and the Host header still
+        carry the name, so the front and the certificate see what the config
+        said.
+        """
+        address = (self.endpoint_address or "").strip()
+        host = (profile.connect_host or "").strip()
+        if sys.platform == "win32" and address and host and address != host:
+            if not getattr(self, "_said_windows_pin", False):
+                self._said_windows_pin = True
+                self.log(
+                    f"stage=tcp_connect: dialling {host} at {address} on Windows, because the routed device "
+                    f"cannot resolve the endpoint's own name; the Host header and SNI still say {host}"
+                )
+            return address
+        return host
+
     def _connect_and_serve(self, stop_event: threading.Event) -> None:
         profile = self.profile
         if not profile.connect_host or not profile.connect_port:
@@ -210,7 +232,7 @@ class SshPayloadConnector(BaseConnector):
         # config's own selection never got a say. Resolving the tunnel's own
         # server while the tunnel is what does the resolving is a real loop, but
         # it is the resolver's job to break it, not this dial's.
-        dial_host = profile.connect_host
+        dial_host = self._dial_host(profile)
         self.log(f"stage=tcp_connect: connecting to {profile.connect_host}:{profile.connect_port} ...")
         sock = socket.create_connection(
             (dial_host, profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
@@ -637,7 +659,7 @@ class SshPayloadConnector(BaseConnector):
             f"stage=gateway_response: {status_code} for the whole payload; retrying this attempt with the "
             f"last request on its own ({first_line})"
         )
-        dial_host = self.profile.connect_host
+        dial_host = self._dial_host(self.profile)
         try:
             sock = socket.create_connection(
                 (dial_host, self.profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS

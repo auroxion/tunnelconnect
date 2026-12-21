@@ -775,6 +775,7 @@ class SessionController(QObject):
             self.log_line(f"diagnostics for this attempt go to {self._privileged.directory}")
 
             self._emit(self.stage, f"handshake · {endpoint_label(profile)}")
+            bootstrap = self._endpoint_bootstrap(profile)
             connector = create_connector(
                 profile,
                 local_port=0,
@@ -782,6 +783,9 @@ class SessionController(QObject):
                 on_status=lambda status, detail: self._on_connector_status(status, detail),
                 auto_retry=True,
                 artifact_dir=self._privileged.directory,
+                # Windows only, and only when the name was resolved: the routed
+                # device cannot resolve the endpoint's own name there.
+                endpoint_address=bootstrap.get(profile.connect_host, ""),
             )
             self._connector = connector
             self._endpoint = None
@@ -801,7 +805,6 @@ class SessionController(QObject):
             self._privileged.ensure_started()
 
             self._emit(self.stage, full_device_stage())
-            bootstrap = self._endpoint_bootstrap(profile)
             config_resolvers = dns_chain.plain_resolvers(getattr(profile, "dns_server", ""))
             if getattr(profile, "dns_server", "") and not config_resolvers:
                 self.log_line(
