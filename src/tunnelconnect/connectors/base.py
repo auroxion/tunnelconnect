@@ -67,11 +67,11 @@ class BaseConnector(abc.ABC):
 
     @property
     def upstream_address(self) -> str:
-        """The address the connector actually dialled, once it has resolved one.
+        """The address a connector resolved for itself, if any connector does.
 
-        A host behind a rotating DNS record can answer a fresh lookup with a
-        different address than the one this connector is using, so the caller
-        that builds the kill switch reads this instead of trusting a new lookup.
+        No connector pins one any more: the dial goes to the hostname the config
+        named, so the kill switch resolves it itself. The property stays because
+        the caller adds it to the endpoint list when a connector does have one.
         """
         return getattr(self, "_pinned_address", "") or ""
 

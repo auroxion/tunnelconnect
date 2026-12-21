@@ -186,11 +186,6 @@ class SshPayloadConnector(BaseConnector):
         self._chain_process: subprocess.Popen[str] | None = None
         self._chain_config_path: Path | None = None
         self._chain_output: deque[str] = deque(maxlen=400)
-        # Resolved once, on the first attempt (before the tunnel exists) and
-        # reused on every retry: a reconnect while the TUN is up would otherwise
-        # ask the tunnel's DNS to resolve the server the tunnel needs in order
-        # to exist, which is the same self-dial loop by another route.
-        self._pinned_address: str = ""
 
     def _connect_and_serve(self, stop_event: threading.Event) -> None:
         profile = self.profile
@@ -209,14 +204,13 @@ class SshPayloadConnector(BaseConnector):
                 f"when the SSH endpoint is {profile.ssh_host}:{profile.ssh_port}; profile is misconfigured"
             )
 
-        if not self._pinned_address:
-            try:
-                self._pinned_address = socket.gethostbyname(profile.connect_host)
-            except OSError:
-                self._pinned_address = ""
-        dial_host = self._pinned_address or profile.connect_host
-        if dial_host != profile.connect_host:
-            self.log(f"stage=tcp_connect: dialling {profile.connect_host} at {dial_host}, so no DNS is needed")
+        # The config's hostname is dialled as a name. Resolving it here and
+        # dialling the address instead was our decision, not the config's: it
+        # froze one member of a rotating record for the whole session, and the
+        # config's own selection never got a say. Resolving the tunnel's own
+        # server while the tunnel is what does the resolving is a real loop, but
+        # it is the resolver's job to break it, not this dial's.
+        dial_host = profile.connect_host
         self.log(f"stage=tcp_connect: connecting to {profile.connect_host}:{profile.connect_port} ...")
         sock = socket.create_connection(
             (dial_host, profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
@@ -643,7 +637,7 @@ class SshPayloadConnector(BaseConnector):
             f"stage=gateway_response: {status_code} for the whole payload; retrying this attempt with the "
             f"last request on its own ({first_line})"
         )
-        dial_host = self._pinned_address or self.profile.connect_host
+        dial_host = self.profile.connect_host
         try:
             sock = socket.create_connection(
                 (dial_host, self.profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
