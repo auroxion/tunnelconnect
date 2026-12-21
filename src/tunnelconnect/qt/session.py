@@ -206,6 +206,17 @@ def profile_supports_udp(profile: ConnectionProfile | None) -> bool:
     if profile.kind is ConnectionKind.SSH_PAYLOAD:
         helper = profile.extra.get("udp_helper_command") if isinstance(profile.extra, dict) else None
         return bool(profile.enable_udp_forwarding and helper)
+    # The V2Ray family: the config's own inbound says whether its proxy carries
+    # UDP. Reading it in the inbound we build and ignoring it here is how a
+    # config that says udp:false ended up with a TUN forwarding UDP into a proxy
+    # that refuses it - honoured where it was written, ignored where it acts.
+    core = profile.core_config if isinstance(profile.core_config, dict) else {}
+    inbounds = core.get("inbounds")
+    if isinstance(inbounds, list):
+        for inbound in inbounds:
+            settings = inbound.get("settings") if isinstance(inbound, dict) else None
+            if isinstance(settings, dict) and "udp" in settings:
+                return bool(settings["udp"])
     return True
 
 

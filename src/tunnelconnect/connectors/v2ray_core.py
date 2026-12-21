@@ -302,16 +302,18 @@ def _normalize_vless_users_for_core(config: dict[str, Any]) -> None:
                     user["encryption"] = "none"
 
 
-def _normalize_tls_settings_for_core(config: dict[str, Any]) -> None:
+def _normalize_tls_settings_for_core(config: dict[str, Any], notes: list[str] | None = None) -> None:
     """Make preserved tlsSettings acceptable to current xray-core builds.
 
     Recent xray releases removed ``allowInsecure`` outright -- its presence
-    now fails config load instead of just skipping verification -- so the
-    key is stripped wherever it appears. When the pinned serverName is a
-    bare IP but the WebSocket transport carries a real Host domain, the
-    domain is used as serverName instead so certificate verification can
-    actually succeed (the official clients dialed with verification
-    disabled, which is no longer an option).
+    now fails config load instead of just skipping verification -- so the key
+    is stripped wherever it appears, and the caller is told so: a config that
+    asked for no verification will now fail on a certificate, and the log has
+    to be what explains that rather than the certificate.
+
+    A serverName the config pinned is left exactly as it is, IP literal
+    included. The WebSocket Host domain is only used for a config that pins no
+    name at all.
     """
     for outbound in config.get("outbounds", []):
         if not isinstance(outbound, dict):
@@ -322,7 +324,20 @@ def _normalize_tls_settings_for_core(config: dict[str, Any]) -> None:
         tls = stream.get("tlsSettings")
         if not isinstance(tls, dict):
             continue
-        tls.pop("allowInsecure", None)
+        # Only a config that actually asked for no verification gets the note:
+        # the builder fills allowInsecure in as false for everything else, and
+        # a line saying "verification is on" for every config is noise.
+        insecure = str(tls.get("allowInsecure", "")).strip().lower() in {"1", "true", "yes", "on"}
+        if "allowInsecure" in tls:
+            tls.pop("allowInsecure", None)
+            where = str(tls.get("serverName") or "the server")
+            if insecure and notes is not None:
+                # In his terms, because the next thing he sees is a certificate
+                # failure and this line is what tells him it is not the network.
+                notes.append(
+                    f"the config asked for no certificate verification ({where}); this core will not load a "
+                    "config that turns verification off, so verification is on"
+                )
         # A name the config pinned is the name it gets, IP literal or not: the
         # author of a config that asks for an IP has usually done so because the
         # front serves a certificate for that IP, and substituting the ws Host
@@ -471,7 +486,7 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
                          "using the profile's routing unchanged")
     _migrate_ws_host_headers(config)
     _normalize_mux_settings_for_core(config)
-    _normalize_tls_settings_for_core(config)
+    _normalize_tls_settings_for_core(config, notes)
     _normalize_vless_users_for_core(config)
     return config
 
