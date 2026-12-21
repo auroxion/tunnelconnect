@@ -63,8 +63,10 @@ jobs:
       - name: Record which build this is
         # The app prints this once at the top of its session log. Every
         # pre-release asset has the same filename, so this line is what ties a
-        # log to the artefact it came from.
-        run: python scripts/build-stamp.py "${GITHUB_REF_NAME#v}" "${GITHUB_SHA}"
+        # log to the artefact it came from. The values are substituted before
+        # the shell sees them: a Windows step is PowerShell, where ${NAME#v} is
+        # not an expansion and would have written an empty commit.
+        run: python scripts/build-stamp.py "${{ github.ref_name }}" "${{ github.sha }}"
       - name: Build AppImage
         run: ./scripts/build-appimage.sh "${GITHUB_REF_NAME#v}"
       - name: Start the image with the host's X11 libraries hidden
@@ -90,6 +92,8 @@ jobs:
           xvfb-run -a env QT_QPA_PLATFORM=xcb "${root}/AppRun" --smoke
           PROVE
           sudo unshare -m --propagation private bash "${work}/prove.sh" "${work}/squashfs-root"
+      - name: Check the build says which build it is
+        run: python scripts/check-build-stamp.py dist/TunnelConnect/TunnelConnect
       - uses: actions/upload-artifact@v7
         with:
           name: tunnelconnect-appimage
@@ -112,8 +116,10 @@ jobs:
       - name: Record which build this is
         # The app prints this once at the top of its session log. Every
         # pre-release asset has the same filename, so this line is what ties a
-        # log to the artefact it came from.
-        run: python scripts/build-stamp.py "${GITHUB_REF_NAME#v}" "${GITHUB_SHA}"
+        # log to the artefact it came from. The values are substituted before
+        # the shell sees them: a Windows step is PowerShell, where ${NAME#v} is
+        # not an expansion and would have written an empty commit.
+        run: python scripts/build-stamp.py "${{ github.ref_name }}" "${{ github.sha }}"
       - name: Build the Windows app and installer
         run: powershell -ExecutionPolicy Bypass -File scripts\build-windows.ps1
       - name: Smoke test the window
@@ -121,6 +127,8 @@ jobs:
         # build that crashed on its first startup line still passed it. This
         # builds everything a launch builds and exits without a window.
         run: .\dist\TunnelConnect\TunnelConnect.exe --smoke
+      - name: Check the build says which build it is
+        run: python scripts/check-build-stamp.py dist\TunnelConnect\TunnelConnect.exe
       # The installer is the only Windows artefact: the app folder is built and
       # checked here, then packed by Inno Setup.
       - uses: actions/upload-artifact@v7
