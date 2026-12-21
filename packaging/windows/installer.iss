@@ -66,6 +66,18 @@ Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config"; ValueType: string; V
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\dev.tunnelconnect.Config.ico,0"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
 
+; An install made before this change wrote itself as the default for the seven
+; extensions below. That was our takeover, not the person's choice, so an upgrade
+; undoes it - but only where the value is still exactly ours. Anything else is
+; left alone: that is somebody's decision, or another app's.
+Root: HKA; Subkey: "Software\Classes\.tls"; ValueType: string; ValueName: ""; ValueData: ""; Flags: deletevalue; Check: TookOverType('.tls')
+Root: HKA; Subkey: "Software\Classes\.hc"; ValueType: string; ValueName: ""; ValueData: ""; Flags: deletevalue; Check: TookOverType('.hc')
+Root: HKA; Subkey: "Software\Classes\.npvt"; ValueType: string; ValueName: ""; ValueData: ""; Flags: deletevalue; Check: TookOverType('.npvt')
+Root: HKA; Subkey: "Software\Classes\.dark"; ValueType: string; ValueName: ""; ValueData: ""; Flags: deletevalue; Check: TookOverType('.dark')
+Root: HKA; Subkey: "Software\Classes\.darktunnel"; ValueType: string; ValueName: ""; ValueData: ""; Flags: deletevalue; Check: TookOverType('.darktunnel')
+Root: HKA; Subkey: "Software\Classes\.darkcloud"; ValueType: string; ValueName: ""; ValueData: ""; Flags: deletevalue; Check: TookOverType('.darkcloud')
+Root: HKA; Subkey: "Software\Classes\.slip"; ValueType: string; ValueName: ""; ValueData: ""; Flags: deletevalue; Check: TookOverType('.slip')
+
 ; Offered in "Open with" for every shape we have seen: TLS Tunnel, HTTP Custom,
 ; NPV Tunnel's .npvt, Dark Tunnel and SlipNet. Offered, not taken: no default
 ; value is written for any extension, so double-clicking a .tls still opens
@@ -113,4 +125,15 @@ Root: HKA; Subkey: "Software\Classes\Applications\{#MyAppExeName}\SupportedTypes
 function InitializeSetup(): Boolean;
 begin
   Result := True;
+end;
+
+function TookOverType(const Extension: String): Boolean;
+var
+  Current: String;
+begin
+  // True only when the default value for this extension is still this app's
+  // own progid, which is the value an earlier install wrote over the person's
+  // choice. A different value belongs to them or to another app and is kept.
+  Result := RegQueryStringValue(HKA, 'Software\Classes\' + Extension, '', Current)
+    and (CompareText(Current, 'TunnelConnect.Config') = 0);
 end;
