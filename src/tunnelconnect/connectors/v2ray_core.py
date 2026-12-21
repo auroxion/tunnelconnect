@@ -116,6 +116,43 @@ _XRAY_REFUSES_ALLOW_INSECURE = (
     '"pinnedPeerCertSha256"(pcs) and "verifyPeerCertByName"(vcn)'
 )
 
+#: And its words for the transport it no longer has. A config using it cannot
+#: start on xray at all, whatever its TLS settings say.
+_XRAY_HAS_NO_H2 = (
+    "The feature HTTP transport (without header padding, etc.) has been removed "
+    "and migrated to XHTTP stream-one H2 & H3"
+)
+
+#: The transports xray 26 cannot carry and sing-box can. Not a preference: on
+#: xray the config does not start.
+_XRAY_LOST_TRANSPORTS = frozenset({"http", "h2"})
+
+#: Nothing this app ships can run these: xray removed them and sing-box has no
+#: such transport.
+_NO_CORE_TRANSPORTS = frozenset({"quic"})
+
+
+def _network(profile: ConnectionProfile) -> str:
+    return str(_stream_settings(profile).get("network") or "tcp").lower()
+
+
+def _xray_lost_the_transport(profile: ConnectionProfile) -> bool:
+    """Whether this profile's transport is one xray 26 removed."""
+    return _network(profile) in _XRAY_LOST_TRANSPORTS
+
+
+def _singbox_reason(profile: ConnectionProfile) -> str | None:
+    """Why this profile needs sing-box: the config's own request, or its transport.
+
+    The flag comes first because it is the config's own choice about trust; the
+    transport comes second because it is a fact about the core, not a request.
+    """
+    if wants_no_verification(profile):
+        return "verification"
+    if _xray_lost_the_transport(profile):
+        return "transport"
+    return None
+
 
 def _find_binary(profile: ConnectionProfile | None = None) -> tuple[str, list[str], list[str]]:
     """Return (binary_path, run_args, test_args) for the core this profile needs.
@@ -125,20 +162,35 @@ def _find_binary(profile: ConnectionProfile | None = None) -> tuple[str, list[st
     config keeps the core it had. Deciding it once for the whole session would
     change which core an unrelated config runs on.
     """
-    if profile is not None and wants_no_verification(profile):
-        # The shape is checked here, before anything is dialled, so a config the
-        # core cannot carry is refused with its transport named instead of
-        # failing later as a timeout.
-        _singbox_outbound(profile)
-        singbox = bundled.core_binary("sing-box")
-        if singbox:
-            return str(singbox), ["run", "-c"], ["check", "-c"]
-        raise PermanentConnectorError(
-            "this config asks to skip certificate checks (allowInsecure), and xray refuses "
-            f'that setting: {_XRAY_REFUSES_ALLOW_INSECURE}. sing-box honours it and is not '
-            "installed next to the app, so this profile cannot connect the way it asks; "
-            "installing sing-box-core (or a release that ships it) runs this config unchanged."
-        )
+    if profile is not None:
+        network = _network(profile)
+        if network in _NO_CORE_TRANSPORTS:
+            raise PermanentConnectorError(
+                f"this config uses the {network!r} transport, which xray 26 removed and "
+                "sing-box does not have, so no core this app ships can run this profile."
+            )
+        reason = _singbox_reason(profile)
+        if reason is not None:
+            # The shape is checked here, before anything is dialled, so a config
+            # the core cannot carry is refused with its transport named instead
+            # of failing later as a timeout.
+            _singbox_outbound(profile)
+            singbox = bundled.core_binary("sing-box")
+            if singbox:
+                return str(singbox), ["run", "-c"], ["check", "-c"]
+            if reason == "transport":
+                raise PermanentConnectorError(
+                    f"this config uses the {network!r} transport, which xray 26 no longer has: "
+                    f"{_XRAY_HAS_NO_H2}. sing-box carries it and is not installed next to the "
+                    "app, so this profile cannot start as it asks; installing sing-box-core "
+                    "(or a release that ships it) runs this config unchanged."
+                )
+            raise PermanentConnectorError(
+                "this config asks to skip certificate checks (allowInsecure), and xray refuses "
+                f'that setting: {_XRAY_REFUSES_ALLOW_INSECURE}. sing-box honours it and is not '
+                "installed next to the app, so this profile cannot connect the way it asks; "
+                "installing sing-box-core (or a release that ships it) runs this config unchanged."
+            )
     xray = bundled.core_binary("xray")
     if xray:
         return str(xray), ["run", "-c"], ["run", "-test", "-c"]
@@ -604,6 +656,11 @@ def _singbox_outbound(profile: ConnectionProfile) -> dict[str, Any]:
     stream = _stream_settings(profile)
     outbound = _build_outbound(profile)
     network = str(stream.get("network") or "tcp").lower()
+    if network in _NO_CORE_TRANSPORTS:
+        raise PermanentConnectorError(
+            f"this config uses the {network!r} transport, which xray 26 removed and sing-box "
+            "does not have, so no core this app ships can run this profile."
+        )
     if network not in _SINGBOX_TRANSPORTS:
         raise PermanentConnectorError(
             f"this config asks to skip certificate checks and uses the {network!r} transport, "
@@ -657,8 +714,10 @@ def _singbox_outbound(profile: ConnectionProfile) -> dict[str, Any]:
         tls: dict[str, Any] = {
             "enabled": True,
             "server_name": str(tls_settings.get("serverName") or profile.connect_host or ""),
-            # The profile's own request, carried across unchanged.
-            "insecure": True,
+            # The profile's own request, carried across unchanged - and absent
+            # when it made none, so a config routed here for its transport still
+            # verifies the certificate it asked to verify.
+            "insecure": wants_no_verification(profile),
         }
         alpn = tls_settings.get("alpn")
         if isinstance(alpn, list) and alpn:
@@ -846,12 +905,18 @@ class V2RayCoreConnector(BaseConnector):
         listen_port = self.local_port or self._pick_free_port()
         notes: list[str] = []
         if on_singbox:
-            # In the config's own terms: it asked to skip certificate checks,
-            # this core honours that, and the one it used to run on does not.
-            self.log(
-                "this config asks to skip certificate checks (allowInsecure); xray refuses that "
-                "setting and sing-box honours it, so this profile runs on sing-box"
-            )
+            # In the config's own terms, and only for the reason that applies:
+            # a request about trust, or a transport the other core no longer has.
+            if wants_no_verification(self.profile):
+                self.log(
+                    "this config asks to skip certificate checks (allowInsecure); xray refuses "
+                    "that setting and sing-box honours it, so this profile runs on sing-box"
+                )
+            if _xray_lost_the_transport(self.profile):
+                self.log(
+                    f"this config uses the {_network(self.profile)!r} transport, which xray 26 "
+                    "no longer has and sing-box does, so this profile runs on sing-box"
+                )
             config = build_singbox_config(self.profile, local_port=listen_port)
         else:
             config = prepare_core_config(self.profile, local_port=listen_port, notes=notes)
