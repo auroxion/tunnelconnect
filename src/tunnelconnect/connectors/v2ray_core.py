@@ -19,6 +19,7 @@ proxy port. If neither binary is on ``PATH``, it raises
 
 from __future__ import annotations
 
+import dataclasses
 import ipaddress
 import json
 import os
@@ -111,15 +112,55 @@ def wants_no_verification(profile: ConnectionProfile) -> bool:
     return False
 
 
-def _tls_layer(profile: ConnectionProfile) -> tuple[str, list[str], bool] | None:
-    """(server name, ALPN, verify) of the TLS this config asks for, or None.
+#: The handshake gets its own budget. A connect timeout is about reaching the
+#: proxy's listener; a handshake is about reaching the server, and on mobile data
+#: where this app is used one round trip can be 2-3 seconds, so a TLS 1.2
+#: handshake alone can take longer than a connect timeout allows.
+_PROBE_HANDSHAKE_SECONDS = 12.0
+
+#: What a server that accepted none of the offered protocols is asked for on a
+#: second try, before the refusal is believed.
+_WIDENED_ALPN = ("h2", "http/1.1")
+
+#: Transports carried over h2, so the handshake has to offer it.
+_H2_TRANSPORTS = frozenset({"h2", "http", "grpc"})
+
+
+@dataclasses.dataclass(frozen=True)
+class _TlsLayer:
+    """The TLS a config asks for, read from the block its core is handed."""
+
+    name: str
+    alpn: tuple[str, ...]
+    verify: bool
+    reality: bool = False
+    #: The config's own uTLS fingerprint, or "" when it names none. The core
+    #: presents it; Python's OpenSSL ClientHello does not, so a server or
+    #: middlebox that only completes for a known fingerprint would refuse this
+    #: probe and accept the core.
+    fingerprint: str = ""
+
+    @property
+    def own_handshake(self) -> bool:
+        """Whether the core presents something this probe cannot."""
+        return self.reality or bool(self.fingerprint)
+
+    def described(self) -> str:
+        if self.reality:
+            return "reality's handshake"
+        if self.fingerprint:
+            return f"the {self.fingerprint} uTLS fingerprint"
+        return "TLS"
+
+
+def _tls_layer(profile: ConnectionProfile) -> _TlsLayer | None:
+    """The TLS this config asks for, or None when it asks for none.
 
     Read from the same stream block the core is handed, so the probe asks for
     exactly the handshake the config claims: its server name, its ALPN, and the
-    certificate check it asked for. Reality is the exception - its handshake is
-    authenticated with a key this app cannot present, so completion is all that
-    can be proven from here, and the decoy certificate is not something to
-    verify against the name it was borrowed from.
+    certificate check it asked for. Reality and a uTLS fingerprint are recorded
+    rather than reproduced: this probe cannot present either, and a refusal of
+    something the core would not have sent is not evidence about the config.
     """
     try:
         stream = _build_stream_settings(profile)
@@ -145,33 +186,88 @@ def _tls_layer(profile: ConnectionProfile) -> tuple[str, list[str], bool] | None
     ).strip()
     alpn = [str(item) for item in (tls_settings.get("alpn") or []) if str(item).strip()]
     network = str(stream.get("network") or profile.network or "tcp").strip().lower()
-    if not alpn and network in {"h2", "http"}:
+    if not alpn and network in _H2_TRANSPORTS:
         alpn = ["h2"]
-    return name, alpn, security != "reality" and not no_verification
+    reality = security == "reality"
+    fingerprint = str(tls_settings.get("fingerprint") or reality_settings.get("fingerprint") or "")
+    return _TlsLayer(
+        name=name,
+        alpn=tuple(alpn),
+        verify=not reality and not no_verification,
+        reality=reality,
+        fingerprint=fingerprint,
+    )
 
 
-def _probe_tls(
-    connection: socket.socket, name: str, alpn: list[str], verify: bool, timeout: float
-) -> str:
+def _probe_context() -> ssl.SSLContext:
+    """The context the probe would verify certificates with.
+
+    A frozen build can carry CA paths that do not exist on the user's machine, so
+    the context can load nothing at all - and then every certificate fails while
+    the core, which carries its own store, connects fine. The store is therefore
+    checked rather than assumed, and no certificates loaded means the handshake
+    is completed without a certificate check instead of refused.
+    """
+    return ssl.create_default_context()
+
+
+def _handshake(connection: socket.socket, layer: _TlsLayer, timeout: float) -> tuple[str, str]:
     """Complete, over the core's own socket, the handshake the core would do.
 
-    The caller owns the socket and closes it; this only hands it to TLS and
-    reports the version that came back. A refusal raises, which is the answer
-    the caller needs - it is the same refusal the core would meet a moment
-    later, with a tunnel already routed over it.
+    Returns the protocol version and how the certificate was treated, for the
+    log. Anything the handshake raises is left to the caller to judge, because
+    not every refusal is evidence about the config.
     """
-    context = ssl.create_default_context()
-    if not verify:
+    context = _probe_context()
+    has_store = bool(context.get_ca_certs())
+    checked = layer.verify and has_store
+    if not checked:
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
-    if alpn:
+    if layer.alpn:
         try:
-            context.set_alpn_protocols(list(alpn))
+            context.set_alpn_protocols(list(layer.alpn))
         except NotImplementedError:  # an OpenSSL too old to offer ALPN; the handshake still runs
             pass
     connection.settimeout(timeout)
-    with context.wrap_socket(connection, server_hostname=name or None) as tls:
-        return tls.version() or "TLS"
+    with context.wrap_socket(connection, server_hostname=layer.name or None) as tls:
+        version = tls.version() or "TLS"
+    if checked:
+        certificate = "certificate checked"
+    elif layer.reality:
+        certificate = "reality, proved by completion"
+    elif layer.verify:
+        certificate = "certificate not checked: no CA certificates are loaded here"
+    else:
+        certificate = "certificate not checked, as the config asks"
+    return version, certificate
+
+
+def _is_no_protocol(exc: BaseException) -> bool:
+    """The server answered the handshake by refusing every protocol offered."""
+    text = str(exc).lower()
+    return "no_application_protocol" in text or "no application protocol" in text
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or "timed out" in str(exc).lower()
+
+
+def _is_answer(exc: BaseException) -> bool:
+    """Whether the server said no in a way that will not change on a retry.
+
+    A TLS alert is the server's own verdict on this handshake - the name, the
+    protocol version, the ciphers - so asking again only repeats it. A stream
+    that ended or was reset says nothing about the config, and is retried.
+    """
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    if isinstance(exc, (ssl.SSLEOFError, ConnectionError)):
+        return False
+    text = str(exc).lower()
+    if "timed out" in text or "reset" in text or "eof" in text:
+        return False
+    return isinstance(exc, ssl.SSLError) or "alert" in text
 
 
 #: xray's own words, quoted rather than paraphrased: it is the reason a profile
@@ -1033,7 +1129,13 @@ class V2RayCoreConnector(BaseConnector):
                 )
             stop_event.wait(1.0)
 
-    def verify_upstream(self, *, timeout: float = 8.0, attempts: int = 3) -> str | None:
+    def verify_upstream(
+        self,
+        *,
+        timeout: float = 8.0,
+        attempts: int = 3,
+        handshake_timeout: float = _PROBE_HANDSHAKE_SECONDS,
+    ) -> str | None:
         """Ask the core, through its own listener, to reach the config's server.
 
         A core dials when traffic first needs it, so a listening port says
@@ -1051,6 +1153,14 @@ class V2RayCoreConnector(BaseConnector):
         itself claims: when it asks for TLS, the handshake with its own server
         name has to complete, and a config that asks for no TLS is still proved
         by the connection alone.
+
+        A refusal is only believed when it is one the config would have met too.
+        This handshake is Python's OpenSSL ClientHello, not the core's, and the
+        certificate store is this interpreter's, not the core's: a config that
+        presents its own uTLS fingerprint or uses reality is never refused on
+        the handshake, a store that loaded no certificates is not allowed to fail
+        everything, and a server that answered "no protocol in common" is asked
+        again with the wider set before that is believed.
         """
         host = (self.profile.connect_host or "").strip()
         port = int(self.profile.connect_port or 0)
@@ -1060,7 +1170,10 @@ class V2RayCoreConnector(BaseConnector):
             return "the connector has no listening port yet"
         layer = _tls_layer(self.profile)
         last = ""
-        for attempt in range(1, max(1, attempts) + 1):
+        attempt = 0
+        timeouts = 0
+        while attempt < max(1, attempts):
+            attempt += 1
             try:
                 connection = socks_connect("127.0.0.1", self.local_port, host, port, timeout)
             except OSError as exc:
@@ -1076,24 +1189,52 @@ class V2RayCoreConnector(BaseConnector):
                 connection.close()
                 self.log(f"the connector reached {host}:{port} through its own port")
                 return None
-            name, alpn, verify = layer
             try:
-                version = _probe_tls(connection, name or host, alpn, verify, timeout)
+                version, certificate = _handshake(connection, layer, handshake_timeout)
             except OSError as exc:
-                last = f"the TLS handshake with {name or host} failed: {exc}"
+                detail = str(exc) or exc.__class__.__name__
+                if layer.own_handshake:
+                    # The core sends this config's own handshake and this probe
+                    # cannot, so a refusal here is about the probe, not the config.
+                    self.log(
+                        f"the connector could not complete a handshake with {layer.name or host} "
+                        f"through {host}:{port} ({detail}); this config asks for "
+                        f"{layer.described()}, which this check cannot present, so it is not a "
+                        "verdict on the config"
+                    )
+                    return None
+                if _is_no_protocol(exc) and layer.alpn != _WIDENED_ALPN:
+                    offered = "/".join(layer.alpn) or "none"
+                    self.log(
+                        f"the server accepted none of the protocols offered ({offered}); asking "
+                        f"again with {'/'.join(_WIDENED_ALPN)} before believing it"
+                    )
+                    layer = dataclasses.replace(layer, alpn=_WIDENED_ALPN)
+                    attempt -= 1
+                    continue
+                last = f"the {layer.described()} handshake with {layer.name or host} failed: {detail}"
                 self.log(
-                    f"the connector could not complete a TLS handshake with {name or host} "
-                    f"through {host}:{port} (attempt {attempt} of {attempts}): "
-                    f"{str(exc) or exc.__class__.__name__}"
+                    f"the connector could not complete a {layer.described()} handshake with "
+                    f"{layer.name or host} through {host}:{port} (attempt {attempt} of "
+                    f"{attempts}): {detail}"
                 )
-                if attempt < attempts:
-                    time.sleep(min(2.0, 0.5 * attempt))
+                if _is_answer(exc):
+                    # The server said no and said why; asking again says it again.
+                    return last
+                if _is_timeout(exc):
+                    timeouts += 1
+                    if timeouts > 1:
+                        # A handshake that never completes, twice, is an answer too.
+                        return last
+                if attempt >= attempts:
+                    return last
+                time.sleep(min(2.0, 0.5 * attempt))
                 continue
             finally:
                 connection.close()
             self.log(
                 f"the connector reached {host}:{port} through its own port and completed a "
-                f"{version} handshake with {name or host}"
+                f"{version} handshake with {layer.name or host} ({certificate})"
             )
             return None
         return last
