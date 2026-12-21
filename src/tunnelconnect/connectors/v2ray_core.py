@@ -48,6 +48,18 @@ from tunnelconnect.profile import ConnectionKind, ConnectionProfile
 #: names one of these, and only the paths are replaced.
 _LOG_LEVELS = frozenset({"debug", "info", "warning", "error", "none"})
 
+#: sing-box spells two of xray's levels differently.
+_SINGBOX_LOG_LEVELS = {"debug": "debug", "info": "info", "warning": "warn",
+                       "error": "error", "none": "fatal"}
+
+#: The transports sing-box can carry, by the name the profile uses. ``None``
+#: means the plain connection. A transport that is not here cannot be expressed
+#: for sing-box at all, and the profile is refused by name rather than run with
+#: the transport silently dropped - that would be a different connection from
+#: the one the config describes.
+_SINGBOX_TRANSPORTS = {"tcp": None, "raw": None, "ws": "ws", "grpc": "grpc",
+                       "http": "http", "h2": "http", "httpupgrade": "httpupgrade"}
+
 _STARTUP_GRACE_SECONDS = 1.5
 _PREFLIGHT_TIMEOUT_SECONDS = 30.0
 _PROCESS_STOP_TIMEOUT_SECONDS = 5.0
@@ -70,8 +82,63 @@ def _blackhole_tags(config: dict[str, Any]) -> set[str]:
     return tags
 
 
-def _find_binary() -> tuple[str, list[str], list[str]]:
-    """Return (binary_path, run_args, test_args) for whichever core is installed."""
+def _truthy(value: object) -> bool:
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _stream_settings(profile: ConnectionProfile) -> dict[str, Any]:
+    outbound = _build_outbound(profile)
+    stream = outbound.get("streamSettings")
+    return stream if isinstance(stream, dict) else {}
+
+
+def wants_no_verification(profile: ConnectionProfile) -> bool:
+    """Whether the profile itself asks the core not to verify the certificate.
+
+    Three places can carry it, because three formats do: the generated
+    ``tlsSettings``, a share link's query string, and the vmess block of an
+    imported config. Any of them is the config's own request.
+    """
+    tls = _stream_settings(profile).get("tlsSettings")
+    if isinstance(tls, dict) and _truthy(tls.get("allowInsecure", False)):
+        return True
+    extra = profile.extra if isinstance(profile.extra, dict) else {}
+    for source in (extra.get("share_query"), extra.get("vmess")):
+        if isinstance(source, dict) and _truthy(source.get("allowInsecure", False)):
+            return True
+    return False
+
+
+#: xray's own words, quoted rather than paraphrased: it is the reason a profile
+#: that asks for this cannot run on the core the app used to hand it to.
+_XRAY_REFUSES_ALLOW_INSECURE = (
+    'The feature "allowInsecure" has been removed and migrated to '
+    '"pinnedPeerCertSha256"(pcs) and "verifyPeerCertByName"(vcn)'
+)
+
+
+def _find_binary(profile: ConnectionProfile | None = None) -> tuple[str, list[str], list[str]]:
+    """Return (binary_path, run_args, test_args) for the core this profile needs.
+
+    The choice is per profile, never per session: a config that asks to skip
+    certificate checks runs on the core that honours that, and every other
+    config keeps the core it had. Deciding it once for the whole session would
+    change which core an unrelated config runs on.
+    """
+    if profile is not None and wants_no_verification(profile):
+        # The shape is checked here, before anything is dialled, so a config the
+        # core cannot carry is refused with its transport named instead of
+        # failing later as a timeout.
+        _singbox_outbound(profile)
+        singbox = bundled.core_binary("sing-box")
+        if singbox:
+            return str(singbox), ["run", "-c"], ["check", "-c"]
+        raise PermanentConnectorError(
+            "this config asks to skip certificate checks (allowInsecure), and xray refuses "
+            f'that setting: {_XRAY_REFUSES_ALLOW_INSECURE}. sing-box honours it and is not '
+            "installed next to the app, so this profile cannot connect the way it asks; "
+            "installing sing-box-core (or a release that ships it) runs this config unchanged."
+        )
     xray = bundled.core_binary("xray")
     if xray:
         return str(xray), ["run", "-c"], ["run", "-test", "-c"]
@@ -532,6 +599,147 @@ def pin_endpoint_on_windows(
     return notes
 
 
+def _singbox_outbound(profile: ConnectionProfile) -> dict[str, Any]:
+    """One sing-box outbound for this profile, or a refusal naming the shape."""
+    stream = _stream_settings(profile)
+    outbound = _build_outbound(profile)
+    network = str(stream.get("network") or "tcp").lower()
+    if network not in _SINGBOX_TRANSPORTS:
+        raise PermanentConnectorError(
+            f"this config asks to skip certificate checks and uses the {network!r} transport, "
+            "which sing-box cannot carry; xray can carry that transport but refuses the "
+            "certificate setting, so this profile cannot connect as it asks on either core."
+        )
+    protocol = {ConnectionKind.VMESS: "vmess", ConnectionKind.VLESS: "vless",
+                ConnectionKind.TROJAN: "trojan"}.get(profile.kind)
+    if protocol is None:
+        raise PermanentConnectorError(
+            f"this config asks to skip certificate checks and is a {profile.kind.value} profile, "
+            "which sing-box does not speak here."
+        )
+    settings = outbound.get("settings") if isinstance(outbound.get("settings"), dict) else {}
+    result: dict[str, Any] = {
+        "type": protocol,
+        "tag": "tunnel",
+        "server": profile.connect_host,
+        "server_port": int(profile.connect_port or 443),
+    }
+    if protocol == "trojan":
+        servers = settings.get("servers") if isinstance(settings.get("servers"), list) else [{}]
+        result["password"] = str((servers[0] or {}).get("password") or "")
+    else:
+        vnext = settings.get("vnext") if isinstance(settings.get("vnext"), list) else [{}]
+        users = (vnext[0] or {}).get("users") if isinstance((vnext[0] or {}).get("users"), list) else [{}]
+        user = users[0] or {}
+        result["uuid"] = str(user.get("id") or profile.uuid or "")
+        if protocol == "vless":
+            flow = str(user.get("flow") or "").strip()
+            if flow:
+                result["flow"] = flow
+        else:
+            # xray's default "auto" means it offers aes-128-gcm, and that is what
+            # a server expects to see; sing-box's own "auto" is not that value on
+            # the wire, so it is spelled out here instead of passed through.
+            security = str(user.get("security") or "auto").strip().lower()
+            if security in {"", "auto", "none"}:
+                security = "aes-128-gcm"
+            if security not in {"aes-128-gcm", "chacha20-poly1305"}:
+                raise PermanentConnectorError(
+                    f"this config asks to skip certificate checks and encrypts vmess with "
+                    f"{security!r}, which sing-box does not offer."
+                )
+            result["security"] = security
+
+    security = str(stream.get("security") or "none").lower()
+    tls_settings = stream.get("tlsSettings") if isinstance(stream.get("tlsSettings"), dict) else {}
+    reality_settings = stream.get("realitySettings") if isinstance(stream.get("realitySettings"), dict) else {}
+    if security in {"tls", "xtls", "reality"} or tls_settings:
+        tls: dict[str, Any] = {
+            "enabled": True,
+            "server_name": str(tls_settings.get("serverName") or profile.connect_host or ""),
+            # The profile's own request, carried across unchanged.
+            "insecure": True,
+        }
+        alpn = tls_settings.get("alpn")
+        if isinstance(alpn, list) and alpn:
+            tls["alpn"] = [str(item) for item in alpn]
+        fingerprint = str(tls_settings.get("fingerprint") or reality_settings.get("fingerprint") or "")
+        if security == "reality":
+            public_key = str(reality_settings.get("publicKey") or "")
+            if not public_key:
+                raise PermanentConnectorError(
+                    "this config asks to skip certificate checks over reality but carries no "
+                    "public key, so neither core can complete the handshake it describes."
+                )
+            # reality is a uTLS handshake by definition; sing-box refuses the
+            # outbound without one, and the config's own fingerprint is used
+            # when it names one.
+            tls["utls"] = {"enabled": True, "fingerprint": fingerprint or "chrome"}
+            tls["reality"] = {"enabled": True, "public_key": public_key}
+            short_id = str(reality_settings.get("shortId") or "")
+            if short_id:
+                tls["reality"]["short_id"] = short_id
+        elif fingerprint:
+            tls["utls"] = {"enabled": True, "fingerprint": fingerprint}
+        result["tls"] = tls
+
+    transport_type = _SINGBOX_TRANSPORTS[network]
+    if transport_type:
+        path = str((stream.get(f"{network}Settings") or {}).get("path") or "") if isinstance(
+            stream.get(f"{network}Settings"), dict) else ""
+        if network == "ws":
+            ws = stream.get("wsSettings") if isinstance(stream.get("wsSettings"), dict) else {}
+            transport: dict[str, Any] = {"type": "ws", "path": str(ws.get("path") or "/")}
+            host = ws.get("host") or ((ws.get("headers") or {}).get("Host") if isinstance(
+                ws.get("headers"), dict) else "") or profile.host_header
+            if host:
+                transport["headers"] = {"Host": str(host)}
+        elif network == "grpc":
+            grpc = stream.get("grpcSettings") if isinstance(stream.get("grpcSettings"), dict) else {}
+            transport = {"type": "grpc"}
+            if grpc.get("serviceName"):
+                transport["service_name"] = str(grpc["serviceName"])
+            if grpc.get("multiMode"):
+                transport["multi_mode"] = True
+        elif network in {"http", "h2"}:
+            http_settings = stream.get("httpSettings") if isinstance(stream.get("httpSettings"), dict) else {}
+            transport = {"type": "http", "path": str(http_settings.get("path") or "/")}
+            hosts = http_settings.get("host")
+            if isinstance(hosts, list) and hosts:
+                transport["host"] = [str(item) for item in hosts]
+            elif profile.host_header:
+                transport["host"] = [str(profile.host_header)]
+        else:
+            upgrade = stream.get("httpupgradeSettings") if isinstance(
+                stream.get("httpupgradeSettings"), dict) else {}
+            transport = {"type": "httpupgrade", "path": str(upgrade.get("path") or "/")}
+            if upgrade.get("host") or profile.host_header:
+                transport["host"] = str(upgrade.get("host") or profile.host_header)
+        result["transport"] = transport
+    return result
+
+
+def build_singbox_config(profile: ConnectionProfile, *, local_port: int) -> dict[str, Any]:
+    """A sing-box client config: our socks inbound, the profile's one outbound.
+
+    The listener and the route are ours, exactly as they are on the xray path.
+    Everything the connection itself depends on comes from the profile, and the
+    certificate setting it asked for is carried over rather than dropped.
+    """
+    level = "warn"
+    inherited = (profile.core_config or {}).get("log") if isinstance(profile.core_config, dict) else None
+    if isinstance(inherited, dict):
+        chosen = str(inherited.get("loglevel") or inherited.get("level") or "").strip().lower()
+        if chosen in _SINGBOX_LOG_LEVELS:
+            level = _SINGBOX_LOG_LEVELS[chosen]
+    return {
+        "log": {"level": level},
+        "inbounds": [{"type": "socks", "tag": "in", "listen": "127.0.0.1", "listen_port": local_port}],
+        "outbounds": [_singbox_outbound(profile)],
+        "route": {"final": "tunnel"},
+    }
+
+
 def prepare_core_config(profile: ConnectionProfile, *, local_port: int,
                         notes: list[str] | None = None) -> dict[str, Any]:
     """Build the config and refuse to hand the core one it cannot load."""
@@ -553,17 +761,17 @@ class V2RayCoreConnector(BaseConnector):
 
     # -- config and diagnostics ---------------------------------------------
 
-    def _config_target(self) -> Path:
+    def _config_target(self, stem: str = "xray") -> Path:
         """Where the generated config goes: the session directory when there is one."""
         if self.artifact_dir is not None:
             self.artifact_dir.mkdir(parents=True, exist_ok=True)
-            return self.artifact_dir / "xray-config.json"
+            return self.artifact_dir / f"{stem}-config.json"
         fd, path_str = tempfile.mkstemp(prefix="tunnelconnect-", suffix=".json")
         os.close(fd)
         return Path(path_str)
 
-    def _write_config(self, config: dict[str, Any]) -> Path:
-        path = self._config_target()
+    def _write_config(self, config: dict[str, Any], *, stem: str = "xray") -> Path:
+        path = self._config_target(stem)
         path.write_text(json.dumps(config, indent=2), encoding="utf-8")
         self._config_path = path
         return path
@@ -631,26 +839,36 @@ class V2RayCoreConnector(BaseConnector):
     # -- lifecycle -----------------------------------------------------------
 
     def _connect_and_serve(self, stop_event: threading.Event) -> None:
-        binary, base_args, test_args = _find_binary()
+        binary, base_args, test_args = _find_binary(self.profile)
         name = os.path.basename(binary)
+        on_singbox = name.startswith("sing-box")
 
         listen_port = self.local_port or self._pick_free_port()
         notes: list[str] = []
-        config = prepare_core_config(self.profile, local_port=listen_port, notes=notes)
-        notes.extend(pin_endpoint_on_windows(config, self.profile, self.endpoint_address))
-        # The address the config names stays a name. Pinning it to an IP was ours,
-        # not the config's, and it cost the config its own server selection: a
-        # hostname that rotates or fails over became one address for the session.
-        # The core resolves the name itself, which is what a config carrying a
-        # hostname expects it to do.
-        if self.profile.connect_host and not _is_ip_literal(self.profile.connect_host):
-            notes.append(
-                f"the core resolves {self.profile.connect_host} itself; the address is left as the config wrote it"
+        if on_singbox:
+            # In the config's own terms: it asked to skip certificate checks,
+            # this core honours that, and the one it used to run on does not.
+            self.log(
+                "this config asks to skip certificate checks (allowInsecure); xray refuses that "
+                "setting and sing-box honours it, so this profile runs on sing-box"
             )
+            config = build_singbox_config(self.profile, local_port=listen_port)
+        else:
+            config = prepare_core_config(self.profile, local_port=listen_port, notes=notes)
+            notes.extend(pin_endpoint_on_windows(config, self.profile, self.endpoint_address))
+            # The address the config names stays a name. Pinning it to an IP was
+            # ours, not the config's, and it cost the config its own server
+            # selection: a hostname that rotates or fails over became one address
+            # for the session. The core resolves the name itself, which is what a
+            # config carrying a hostname expects it to do.
+            if self.profile.connect_host and not _is_ip_literal(self.profile.connect_host):
+                notes.append(
+                    f"the core resolves {self.profile.connect_host} itself; the address is left as the config wrote it"
+                )
         for note in notes:
             self.log(note)
 
-        config_path = self._write_config(config)
+        config_path = self._write_config(config, stem="sing-box" if on_singbox else "xray")
         self.log(f"starting {name} with generated config {config_path}")
         self._preflight(binary, test_args, config_path)
 
