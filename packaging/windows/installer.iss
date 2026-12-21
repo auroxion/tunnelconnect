@@ -61,7 +61,9 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChang
 ; of this, so a default written here never overrides one somebody made.
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect configuration"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "TunnelConnect configuration"; Flags: uninsdeletekey
-Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey
+; Every extension this app claims shows this icon in Explorer, defaults and
+; "Open with" alike: it is the config-file icon, not the application icon.
+Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\dev.tunnelconnect.Config.ico,0"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
 
 ; Opens every shape we have seen: TLS Tunnel, HTTP Custom, NPV Tunnel's .npvt,

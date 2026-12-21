@@ -78,6 +78,17 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001 - Qt missing is already reported above
         print(f"icons: not checked ({exc})")
 
+    # The icon Windows shows for every config type this app claims. The installer
+    # points the config ProgID at this name, so a build without it would install
+    # a handler whose files have a blank icon.
+    if sys.platform == "win32":
+        config_icon = Path(sys.executable).parent / "dev.tunnelconnect.Config.ico"
+        if config_icon.is_file():
+            print(f"config icon: {config_icon}")
+        else:
+            print("config icon: NOT FOUND")
+            missing.append("config icon")
+
     for name in CORE_NAMES:
         found = bundled.core_binary(name)
         if found is None:

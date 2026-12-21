@@ -22,6 +22,9 @@ from PyInstaller.utils.hooks import collect_data_files
 ROOT = Path(SPECPATH).resolve().parent.parent
 ENTRY = ROOT / "packaging" / "entry"
 ICONS = ROOT / "packaging" / "icons"
+# The icon Explorer shows for every config type this app claims. The installer
+# points the config ProgID's DefaultIcon at this name, so the two have to agree.
+CONFIG_ICON = ICONS / "dev.tunnelconnect.Config.ico"
 WINDOWS = sys.platform == "win32"
 PLATFORM_KEY = "windows-x64" if WINDOWS else "linux-x64"
 CORES = ROOT / "vendor" / "cores" / PLATFORM_KEY
@@ -38,6 +41,11 @@ VERSION = read_version(ROOT)
 # Package data the app reads at run time: the format decoders' tables and the
 # stylesheet. Without these the frozen app starts and then cannot open a config.
 datas = collect_data_files("tunnelcodec") + collect_data_files("tunnelconnect")
+if not CONFIG_ICON.is_file():
+    raise SystemExit(f"the config file icon is missing: {CONFIG_ICON}")
+# Beside the executable, not inside PyInstaller's own folder: the installer
+# packs the app folder as it is, and the registry entry names this path.
+datas.append((str(CONFIG_ICON), "."))
 
 # Nothing in a release is GTK any more; these stay out so a stray import in a
 # dependency cannot pull PyGObject, typelibs and schemas into the artefact.
