@@ -72,6 +72,16 @@ class BaseConnector(abc.ABC):
     def status(self) -> ConnectorStatus:
         return self._status
 
+    def verify_upstream(self, *, timeout: float = 8.0, attempts: int = 3) -> str | None:
+        """Prove the connector can reach the profile's server; None means proven.
+
+        A backend that dials before it reports its endpoint has already proved
+        it, so the default is nothing to do. A backend that dials lazily - a
+        proxy core, which connects when traffic first needs it - has proved
+        nothing by opening a local listener, and overrides this.
+        """
+        return None
+
     @property
     def upstream_address(self) -> str:
         """The address a connector resolved for itself, if any connector does.

@@ -811,6 +811,23 @@ class SessionController(QObject):
             host, port = endpoint
             self._endpoint = endpoint
             self.log_line(f"connector is up at {host}:{port}")
+            # "Up" so far means the connector's listener exists, which for a
+            # lazily dialling core says nothing about whether its server can be
+            # reached. Once the TUN's routes go in, that question gets a
+            # different answer, so it is asked now, through the connector, and
+            # the tunnel does not take the route until it answers.
+            self.log_line(
+                f"checking the connector can reach {endpoint_label(profile)} before the tunnel takes the route"
+            )
+            unreachable = connector.verify_upstream()
+            if session != self._session:
+                return None
+            if unreachable is not None:
+                raise ConnectError(
+                    "connector cannot reach its server",
+                    f"the connector is listening on 127.0.0.1:{port} but could not reach "
+                    f"{profile.connect_host}:{profile.connect_port} through it: {unreachable}",
+                )
 
             self._emit(self.stage, "permission")
             self._privileged.ensure_started()

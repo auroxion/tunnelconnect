@@ -40,6 +40,7 @@ from tunnelconnect.core_config import (
     rule_problem,
     validate_config,
 )
+from tunnelconnect.dns_chain import _socks_connect as socks_connect
 from tunnelconnect.exceptions import ConnectorError, MissingRuntimeError, PermanentConnectorError
 from tunnelconnect import bundled
 from tunnelconnect.profile import ConnectionKind, ConnectionProfile
@@ -903,6 +904,9 @@ class V2RayCoreConnector(BaseConnector):
         on_singbox = name.startswith("sing-box")
 
         listen_port = self.local_port or self._pick_free_port()
+        # Kept so the caller can ask the core, through this port, whether it can
+        # actually reach the server: a listener that exists proves nothing.
+        self.local_port = listen_port
         notes: list[str] = []
         if on_singbox:
             # In the config's own terms, and only for the reason that applies:
@@ -964,6 +968,40 @@ class V2RayCoreConnector(BaseConnector):
                     self._exited_message(name, process.returncode, phase="unexpectedly")
                 )
             stop_event.wait(1.0)
+
+    def verify_upstream(self, *, timeout: float = 8.0, attempts: int = 3) -> str | None:
+        """Ask the core, through its own listener, to reach the config's server.
+
+        A core dials when traffic first needs it, so a listening port says
+        nothing about whether the server can be reached - and once the TUN's
+        routes go in, what "reachable" means changes under it. This is the check
+        that happens while the answer still means something, and it uses the
+        config's own host and port, so a config that names a hostname is probed
+        by that name.
+        """
+        host = (self.profile.connect_host or "").strip()
+        port = int(self.profile.connect_port or 0)
+        if not host or not port:
+            return None
+        if not self.local_port:
+            return "the connector has no listening port yet"
+        last = ""
+        for attempt in range(1, max(1, attempts) + 1):
+            try:
+                connection = socks_connect("127.0.0.1", self.local_port, host, port, timeout)
+            except OSError as exc:
+                last = str(exc) or exc.__class__.__name__
+                self.log(
+                    f"the connector could not reach {host}:{port} through its own port "
+                    f"(attempt {attempt} of {attempts}): {last}"
+                )
+                if attempt < attempts:
+                    time.sleep(min(2.0, 0.5 * attempt))
+                continue
+            connection.close()
+            self.log(f"the connector reached {host}:{port} through its own port")
+            return None
+        return last
 
     def _exited_message(self, name: str, code: int | None, *, phase: str) -> str:
         tail = "\n".join(list(self._output)[-40:])
