@@ -332,10 +332,58 @@ class _WindowsTun:
         self._config_path: Path | None = None
         self._before: set[str] | None = None
         self._detail = ""
+        #: The resolver chain sing-box asks, the same one Linux uses. It holds a
+        #: loopback port the config names, so it is started before that config.
+        self._dns_chain: Any = None
 
-    def start(self) -> None:
+    def _build_config(self) -> dict[str, Any]:
+        """The TUN config, with the resolver chain already listening on its port.
+
+        sing-box takes one upstream and has no fallback of its own, so a single
+        DoH provider used to decide whether a working tunnel could resolve
+        anything - the failure the Linux chain was built to solve. The chain is
+        started first and its port goes into the config, the same order the
+        POSIX bridge uses, so a Windows report can be read against a Linux one.
+        """
+        from tunnelconnect.dns_chain import DEFAULT_PROVIDERS, DnsChain  # noqa: PLC0415
         from tunnelconnect.tun import _sing_box_version_tuple, build_tun_config  # noqa: PLC0415
 
+        named = str(self.job.get("dns_server") or "").strip()
+        chain = DnsChain(
+            socks_host=str(self.job["upstream_host"]),
+            socks_port=int(self.job["upstream_port"]),
+            providers=([named] if named else []) + list(DEFAULT_PROVIDERS),
+            on_log=self.status.log,
+        )
+        port = chain.start()
+        self._dns_chain = chain
+        for name, address in (self.job.get("bootstrap") or {}).items():
+            chain.add_bootstrap(str(name), str(address))
+        notes: list[str] = []
+        try:
+            return build_tun_config(
+                upstream_host=self.job["upstream_host"],
+                upstream_port=int(self.job["upstream_port"]),
+                upstream_supports_udp=bool(self.job.get("upstream_supports_udp", True)),
+                sing_box_version=_sing_box_version_tuple(),
+                exclude_addresses=excluded_addresses(self.job),
+                interface_name=self.interface,
+                dns_port=port,
+                profile_rules=self.job.get("routing_rules") or [],
+                tunnel_tag=str(self.job.get("tunnel_tag") or "proxy-out"),
+                blackhole_tags=self.job.get("blackhole_tags") or [],
+                known_tags=self.job.get("known_tags") or [],
+                notes=notes,
+            )
+        except BaseException:
+            # A config that could not be built leaves nothing behind to ask.
+            self.stop()
+            raise
+        finally:
+            for note in notes:
+                self.status.log(note)
+
+    def start(self) -> None:
         binary = bundled.core_binary("sing-box")
         if binary is None:
             raise TunError(bundled.missing_core_detail(
@@ -353,23 +401,10 @@ class _WindowsTun:
         excluded = excluded_addresses(self.job)
         # The same builder, the same arguments as the POSIX bridge, with the
         # adapter name as the only difference. Two config builders is how the
-        # server-address exclusion went missing on Windows once already.
-        windows_notes: list[str] = []
-        config = build_tun_config(
-            upstream_host=self.job["upstream_host"],
-            upstream_port=int(self.job["upstream_port"]),
-            upstream_supports_udp=bool(self.job.get("upstream_supports_udp", True)),
-            sing_box_version=_sing_box_version_tuple(),
-            exclude_addresses=excluded,
-            interface_name=self.interface,
-            profile_rules=self.job.get("routing_rules") or [],
-            tunnel_tag=str(self.job.get("tunnel_tag") or "proxy-out"),
-            blackhole_tags=self.job.get("blackhole_tags") or [],
-            known_tags=self.job.get("known_tags") or [],
-            notes=windows_notes,
-        )
-        for note in windows_notes:
-            self.status.log(note)
+        # server-address exclusion went missing on Windows once already. The
+        # resolver chain is inside it: it is listening before the config that
+        # names its port exists.
+        config = self._build_config()
         directory = Path(self.job["session_dir"])
         self._config_path = directory / "sing-box-windows.json"
         # Written through the same check as the helper's other files: this runs
@@ -461,6 +496,9 @@ class _WindowsTun:
         if self._config_path is not None:
             self._config_path.unlink(missing_ok=True)
             self._config_path = None
+        chain, self._dns_chain = self._dns_chain, None
+        if chain is not None:
+            chain.stop()
 
     def status_detail(self) -> str:
         """What this bridge actually established, for the ready event."""
