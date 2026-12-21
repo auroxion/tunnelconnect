@@ -42,6 +42,27 @@ class ConnectionKind(enum.Enum):
     HTTP_PROXY = "http_proxy"
 
 
+def _split_embedded_port(host: str, port: int) -> tuple[str, int]:
+    """Split a host field that kept its port inside it ("1.2.3.4:443").
+
+    Some exports store the two together. Splitting here means every consumer
+    (the probe, the connectors, the generated core config) sees a bare host and
+    a port, so the port cannot be appended a second time. The port inside the
+    host wins only when the profile has none or the two already agree; a real
+    disagreement is left alone rather than guessed at.
+    """
+    text = (host or "").strip()
+    if text.count(":") != 1:
+        return host, port
+    name, _, tail = text.partition(":")
+    if not name or not tail.isdigit():
+        return host, port
+    value = int(tail)
+    if port and int(port) != value:
+        return host, port
+    return name, value
+
+
 @dataclasses.dataclass
 class ConnectionProfile:
     """A normalized, connector-ready description of one server/route.
@@ -118,6 +139,10 @@ class ConnectionProfile:
     core_config: dict[str, Any] = dataclasses.field(default_factory=dict)
     extra: dict[str, Any] = dataclasses.field(default_factory=dict)
     raw: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.connect_host, self.connect_port = _split_embedded_port(self.connect_host, self.connect_port)
+        self.ssh_host, self.ssh_port = _split_embedded_port(self.ssh_host, self.ssh_port)
 
 
 # ---------------------------------------------------------------------------
