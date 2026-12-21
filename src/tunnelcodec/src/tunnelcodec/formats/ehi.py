@@ -54,6 +54,40 @@ _TRANSLATION_TABLE = str.maketrans(_CUSTOM_ALPHABET, _STD_ALPHABET)
 
 _VITAL_KEYS = frozenset({"overwriteServerData"})
 
+#: The Argon2 costs a real export asks for, and the most this decoder will do.
+#:
+#: The three numbers come out of the file, and they are not a hint: Argon2
+#: allocates ``memory_cost`` KiB and runs ``time_cost`` passes. A crafted file
+#: that asks for 4 GiB or four billion passes is not a config with a strange
+#: password, it is a file that freezes or kills the app on import, so the
+#: values are checked before they are used and a file outside these bounds is
+#: refused as unreasonable rather than reported as damaged.
+_ARGON2_MIN_MEMORY_KIB = 8
+_ARGON2_MAX_MEMORY_KIB = 256 * 1024
+_ARGON2_MAX_TIME_COST = 10
+_ARGON2_MAX_PARALLELISM = 8
+
+
+def _checked_argon2_costs(raw_payload: bytes) -> tuple[int, int, int]:
+    """``(time_cost, memory_cost, parallelism)`` from the file, or a refusal."""
+    time_cost = int.from_bytes(raw_payload[1:5], "little")
+    memory_cost = int.from_bytes(raw_payload[5:9], "little")
+    parallelism = raw_payload[9]
+    if (
+        not 1 <= time_cost <= _ARGON2_MAX_TIME_COST
+        or not _ARGON2_MIN_MEMORY_KIB <= memory_cost <= _ARGON2_MAX_MEMORY_KIB
+        or not 1 <= parallelism <= _ARGON2_MAX_PARALLELISM
+    ):
+        raise DecodingError(
+            "This .ehi asks for an Argon2 setting no real export uses "
+            f"(time_cost={time_cost}, memory_cost={memory_cost} KiB, parallelism={parallelism}). "
+            "Refusing to open it: the most this build will run is "
+            f"{_ARGON2_MAX_TIME_COST} passes, {_ARGON2_MAX_MEMORY_KIB // 1024} MiB and "
+            f"{_ARGON2_MAX_PARALLELISM} lanes. The file is unreasonable, not merely damaged.",
+            format_name="ehi",
+        )
+    return time_cost, memory_cost, parallelism
+
 #: What a version field looks like: 4.5.8, 6.5.0, 10.
 _VERSION_RE = re.compile(r"[0-9]+(?:\.[0-9]+)*")
 
@@ -361,13 +395,14 @@ class EhiFormat(FormatDecoder):
                     extra="ehi",
                 )
 
+            time_cost, memory_cost, parallelism = _checked_argon2_costs(raw_payload)
             try:
                 argon_key = _argon2_hash_secret_raw(
                     secret=_derive_master_key(config),
                     salt=raw_payload[0x0A:0x1A],
-                    time_cost=int.from_bytes(raw_payload[1:5], "little"),
-                    memory_cost=int.from_bytes(raw_payload[5:9], "little"),
-                    parallelism=raw_payload[9],
+                    time_cost=time_cost,
+                    memory_cost=memory_cost,
+                    parallelism=parallelism,
                     hash_len=32,
                     type=_Argon2Type.ID,
                 )
