@@ -24,6 +24,7 @@ import json
 import os
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -108,6 +109,69 @@ def wants_no_verification(profile: ConnectionProfile) -> bool:
         if isinstance(source, dict) and _truthy(source.get("allowInsecure", False)):
             return True
     return False
+
+
+def _tls_layer(profile: ConnectionProfile) -> tuple[str, list[str], bool] | None:
+    """(server name, ALPN, verify) of the TLS this config asks for, or None.
+
+    Read from the same stream block the core is handed, so the probe asks for
+    exactly the handshake the config claims: its server name, its ALPN, and the
+    certificate check it asked for. Reality is the exception - its handshake is
+    authenticated with a key this app cannot present, so completion is all that
+    can be proven from here, and the decoy certificate is not something to
+    verify against the name it was borrowed from.
+    """
+    try:
+        stream = _build_stream_settings(profile)
+        no_verification = wants_no_verification(profile)
+    except Exception:  # a probe must not fail a connect over its own reading
+        stream = {}
+        no_verification = False
+    security = str(stream.get("security") or "").strip().lower()
+    if not security:
+        security = "tls" if profile.tls else "none"
+    tls_settings = stream.get("tlsSettings") if isinstance(stream.get("tlsSettings"), dict) else {}
+    reality_settings = (
+        stream.get("realitySettings") if isinstance(stream.get("realitySettings"), dict) else {}
+    )
+    if security not in {"tls", "xtls", "reality"} and not tls_settings and not reality_settings:
+        return None
+    name = str(
+        tls_settings.get("serverName")
+        or reality_settings.get("serverName")
+        or profile.sni
+        or profile.connect_host
+        or ""
+    ).strip()
+    alpn = [str(item) for item in (tls_settings.get("alpn") or []) if str(item).strip()]
+    network = str(stream.get("network") or profile.network or "tcp").strip().lower()
+    if not alpn and network in {"h2", "http"}:
+        alpn = ["h2"]
+    return name, alpn, security != "reality" and not no_verification
+
+
+def _probe_tls(
+    connection: socket.socket, name: str, alpn: list[str], verify: bool, timeout: float
+) -> str:
+    """Complete, over the core's own socket, the handshake the core would do.
+
+    The caller owns the socket and closes it; this only hands it to TLS and
+    reports the version that came back. A refusal raises, which is the answer
+    the caller needs - it is the same refusal the core would meet a moment
+    later, with a tunnel already routed over it.
+    """
+    context = ssl.create_default_context()
+    if not verify:
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+    if alpn:
+        try:
+            context.set_alpn_protocols(list(alpn))
+        except NotImplementedError:  # an OpenSSL too old to offer ALPN; the handshake still runs
+            pass
+    connection.settimeout(timeout)
+    with context.wrap_socket(connection, server_hostname=name or None) as tls:
+        return tls.version() or "TLS"
 
 
 #: xray's own words, quoted rather than paraphrased: it is the reason a profile
@@ -978,6 +1042,15 @@ class V2RayCoreConnector(BaseConnector):
         that happens while the answer still means something, and it uses the
         config's own host and port, so a config that names a hostname is probed
         by that name.
+
+        A SOCKS CONNECT only proves the core accepted the request. The core
+        answers it before it has dialled anything, so a server that accepts TCP
+        and then refuses the handshake - the wrong name on that address, a dead
+        zone behind the same edge, a broken certificate - passes that test and
+        carries nothing afterwards. The proof has to reach the layer the config
+        itself claims: when it asks for TLS, the handshake with its own server
+        name has to complete, and a config that asks for no TLS is still proved
+        by the connection alone.
         """
         host = (self.profile.connect_host or "").strip()
         port = int(self.profile.connect_port or 0)
@@ -985,6 +1058,7 @@ class V2RayCoreConnector(BaseConnector):
             return None
         if not self.local_port:
             return "the connector has no listening port yet"
+        layer = _tls_layer(self.profile)
         last = ""
         for attempt in range(1, max(1, attempts) + 1):
             try:
@@ -998,8 +1072,29 @@ class V2RayCoreConnector(BaseConnector):
                 if attempt < attempts:
                     time.sleep(min(2.0, 0.5 * attempt))
                 continue
-            connection.close()
-            self.log(f"the connector reached {host}:{port} through its own port")
+            if layer is None:
+                connection.close()
+                self.log(f"the connector reached {host}:{port} through its own port")
+                return None
+            name, alpn, verify = layer
+            try:
+                version = _probe_tls(connection, name or host, alpn, verify, timeout)
+            except OSError as exc:
+                last = f"the TLS handshake with {name or host} failed: {exc}"
+                self.log(
+                    f"the connector could not complete a TLS handshake with {name or host} "
+                    f"through {host}:{port} (attempt {attempt} of {attempts}): "
+                    f"{str(exc) or exc.__class__.__name__}"
+                )
+                if attempt < attempts:
+                    time.sleep(min(2.0, 0.5 * attempt))
+                continue
+            finally:
+                connection.close()
+            self.log(
+                f"the connector reached {host}:{port} through its own port and completed a "
+                f"{version} handshake with {name or host}"
+            )
             return None
         return last
 
