@@ -190,7 +190,15 @@ def _build_stream_settings(profile: ConnectionProfile) -> dict[str, Any]:
             # xray's new spelling: host lives at the top level of wsSettings,
             # not inside headers (deprecated there, removal pending).
             ws["host"] = profile.host_header
-        headers = {k: v for k, v in dict(ws.get("headers", {})).items() if str(k).lower() != "host"}
+        # A Host header is dropped only when it says the same thing as the
+        # top-level host; a config that carries both, with different values, is
+        # asking for the header it wrote and it stays.
+        top_host = str(ws.get("host") or "")
+        headers = {
+            k: v
+            for k, v in dict(ws.get("headers", {})).items()
+            if not (str(k).lower() == "host" and str(v) == top_host)
+        }
         if headers:
             ws["headers"] = headers
         else:
@@ -242,12 +250,19 @@ def _migrate_ws_host_headers(config: dict[str, Any]) -> None:
         if not isinstance(headers, dict):
             continue
         host_value = ""
-        for key in [k for k in headers if str(k).lower() == "host"]:
-            host_value = host_value or str(headers.pop(key))
+        host_keys = [k for k in headers if str(k).lower() == "host"]
+        for key in host_keys:
+            host_value = host_value or str(headers[key])
         if not host_value:
             continue
         if not ws.get("host"):
             ws["host"] = host_value
+        # The header is only removed when it now says what the top-level field
+        # says. A config with host: "a" and headers.Host: "b" meant both, and
+        # the second one used to disappear here.
+        if str(ws.get("host")) == host_value:
+            for key in host_keys:
+                headers.pop(key, None)
         if headers:
             ws["headers"] = headers
         else:
