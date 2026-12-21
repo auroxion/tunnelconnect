@@ -643,7 +643,16 @@ class MainWindow(QWidget):
         if self.stack.currentIndex() == 1:
             self._show_main()
             return
-        self._build_menu().exec(self.header.mapToGlobal(QPoint(12, theme.HEADER_H - 6)))
+        menu = self._build_menu()
+        # Under the button that opened it, on whichever side that button sits.
+        # A fixed 12 put the list at the header's left edge, which in Arabic is
+        # the far side of the window from the menu icon.
+        button = self.header.menu_button
+        if i18n.is_rtl():
+            x = button.x() + button.width() - menu.sizeHint().width()
+        else:
+            x = button.x()
+        menu.exec(self.header.mapToGlobal(QPoint(x, theme.HEADER_H - 6)))
 
     def _copy_logs(self) -> None:
         QGuiApplication.clipboard().setText("\n".join(self.controller.log_history))
