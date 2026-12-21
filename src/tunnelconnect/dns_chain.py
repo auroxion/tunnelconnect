@@ -28,6 +28,24 @@ DEFAULT_PROVIDERS: tuple[str, ...] = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
 #: DNS over TLS.
 DOT_PORT = 853
 
+#: DNS over HTTPS, for a network that blocks 853. 443 is used because that is the
+#: port the tunnel has already proved it can reach - the connector's own TLS
+#: handshake and the health check both go through it - and because a network that
+#: blocks DoT rarely blocks HTTPS. Plain DNS on 53 is deliberately not an option:
+#: it is unencrypted, and falling back to cleartext without saying so would be
+#: worse than answering nothing.
+DOH_PORT = 443
+DOH_PATH = "/dns-query"
+
+
+def _dot_port(provider: str) -> int:
+    """The port this provider is asked on over DoT: its own, or 853."""
+    _, _, port_text = provider.partition(":")
+    try:
+        return int(port_text) if port_text else DOT_PORT
+    except ValueError:
+        return DOT_PORT
+
 #: How long the tunnel endpoint's own name stays pinned to the address the
 #: system resolver gave for it. It lasts as long as the resolver does, which is
 #: the session: the kill switch's endpoint rules are built from that same
@@ -174,6 +192,10 @@ class DnsChain:
         #: Failed lookups in a row per upstream, so the log carries a count
         #: instead of a line for every query.
         self._failures: dict[str, int] = {}
+        #: Which transport is answering for each provider. DoT is the default;
+        #: a provider whose 853 will not open moves to DoH on 443 and stays
+        #: there, so it is not re-probed on the port that does not work.
+        self._transport: dict[str, str] = {}
         #: When each upstream may be tried again, and the length it grew to.
         #: Only a provider whose channel could not be opened is cooled down: one
         #: that opened a channel and answered slowly is still worth asking.
@@ -300,7 +322,7 @@ class DnsChain:
             return None
         return min(cooling, key=lambda item: self._cooldown.get(item, 0.0))
 
-    def _cool_down(self, provider: str) -> None:
+    def _cool_down(self, provider: str, *, both: bool = False) -> None:
         """Leave a provider whose channel would not open alone for a while."""
         length = self._cooldown_length.get(provider, 0.0)
         length = _COOLDOWN_START_SECONDS if length <= 0 else min(_COOLDOWN_MAX_SECONDS, length * 2)
@@ -309,8 +331,10 @@ class DnsChain:
         count = self._failures.get(provider, 0) + 1
         self._failures[provider] = count
         if count == 1:
+            dot = f"DoT ({_dot_port(provider)})"
+            reached = f"over {dot} or DoH ({DOH_PORT})" if both else f"over {dot}"
             self._on_log(
-                f"dns: {provider} could not be reached through the tunnel; leaving it alone for "
+                f"dns: {provider} could not be reached {reached}; leaving it alone for "
                 f"{length:.0f}s and trying the next resolver"
             )
         if self._upstream_state != "unreachable" and all(
@@ -318,8 +342,8 @@ class DnsChain:
         ):
             self._upstream_state = "unreachable"
             self._on_log(
-                "dns: no upstream is reachable through the tunnel yet; answering SERVFAIL and "
-                f"re-checking every {_PROBE_FLOOR_SECONDS:.0f}s"
+                "dns: no upstream is reachable through the tunnel yet, over DoT (853) or DoH "
+                f"(443); answering SERVFAIL and re-checking every {_PROBE_FLOOR_SECONDS:.0f}s"
             )
 
     def _answered(self, provider: str) -> None:
@@ -331,11 +355,18 @@ class DnsChain:
             self._upstream_state = "ok"
             after = f" after {count} failed lookup(s)" if count else ""
             self._on_log(
-                f"dns: {provider} is answering again{after}; lookups are going through the tunnel"
+                f"dns: {provider} is answering again{after} over {self._transport_name(provider)}; "
+                "lookups are going through the tunnel"
             )
             return
         if count:
             self._on_log(f"dns: {provider} is answering again, after {count} failed lookup(s)")
+
+    def _transport_name(self, provider: str) -> str:
+        """The transport actually answering for this provider, for the log."""
+        if self._transport.get(provider) == "doh":
+            return f"DoH on {DOH_PORT}"
+        return f"DoT on {DOT_PORT}"
 
     @property
     def upstream_reachable(self) -> bool:
@@ -374,17 +405,43 @@ class DnsChain:
         self._cache[question] = (time.monotonic() + seconds, answer)
 
     def _ask(self, provider: str, packet: bytes) -> bytes | None:
-        """Ask one provider. A channel that will not open is a different failure
-        from a slow answer, and only the first one cools the provider down."""
-        host, _, port_text = provider.partition(":")
-        port = int(port_text) if port_text else DOT_PORT
+        """Ask one provider, over whichever of its two transports works.
+
+        A provider that cannot open a channel on 853 is asked the same question
+        over DoH on 443 before it is given up on, because a network that blocks
+        DoT has usually left HTTPS alone. The choice is remembered per provider
+        and is what the log reports, so a reader can see which transport is
+        actually answering. Both failing is one outage, cooled down once.
+        """
+        if self._transport.get(provider) == "doh":
+            answer, unreachable = self._ask_doh(provider, packet)
+            if answer is None and unreachable:
+                self._cool_down(provider, both=True)
+            return answer
+        answer, unreachable = self._ask_dot(provider, packet)
+        if answer is not None or not unreachable:
+            return answer
+        answer, doh_unreachable = self._ask_doh(provider, packet)
+        if answer is not None:
+            self._transport[provider] = "doh"
+            self._on_log(
+                f"dns: {provider} cannot be reached on {_dot_port(provider)} (DoT), so it is "
+                f"asked over DoH on {DOH_PORT} instead, and that is what is answering"
+            )
+            return answer
+        self._cool_down(provider, both=True)
+        return None
+
+    def _ask_dot(self, provider: str, packet: bytes) -> tuple[bytes | None, bool]:
+        """(answer, channel could not open) for one provider over DoT."""
+        host = provider.partition(":")[0]
+        port = _dot_port(provider)
         try:
             connection = self._connection(host, port)
         except (OSError, ssl.SSLError) as exc:
             # No channel at all: the upstream is absent, not slow.
             self._drop(host, port, exc)
-            self._cool_down(provider)
-            return None
+            return None, True
         for _ in range(2):
             try:
                 connection.sendall(len(packet).to_bytes(2, "big") + packet)
@@ -397,14 +454,43 @@ class DnsChain:
                     connection = self._connection(host, port)
                 except (OSError, ssl.SSLError) as reopen:
                     self._drop(host, port, reopen)
-                    self._cool_down(provider)
-                    return None
+                    return None, True
                 continue
             if answer is None:
                 self._note_failure(provider)
-            return answer
+            return answer, False
         self._note_failure(provider)
-        return None
+        return None, False
+
+    def _ask_doh(self, provider: str, packet: bytes) -> tuple[bytes | None, bool]:
+        """(answer, channel could not open) for one provider over DoH on 443."""
+        host = provider.partition(":")[0]
+        try:
+            connection = self._connection(host, DOH_PORT)
+        except (OSError, ssl.SSLError) as exc:
+            self._drop(host, DOH_PORT, exc)
+            return None, True
+        request = (
+            f"POST {DOH_PATH} HTTP/1.1\r\n"
+            f"Host: {host}\r\n"
+            "Content-Type: application/dns-message\r\n"
+            "Accept: application/dns-message\r\n"
+            f"Content-Length: {len(packet)}\r\n"
+            "Connection: close\r\n\r\n"
+        ).encode("ascii") + packet
+        try:
+            connection.sendall(request)
+            raw = _read_all(connection)
+        except (OSError, ssl.SSLError) as exc:
+            self._drop(host, DOH_PORT, exc)
+            return None, True
+        answer = _http_body(raw)
+        if answer is None:
+            # It answered, and the answer was not a DNS message: that is a
+            # broken endpoint, not an absent one.
+            self._note_failure(provider)
+            return None, False
+        return _with_id(answer, packet[:2]), False
 
     def _connection(self, host: str, port: int) -> ssl.SSLSocket:
         key = f"{host}:{port}"
@@ -428,6 +514,52 @@ class DnsChain:
             with contextlib.suppress(Exception):
                 connection.close()
             self._on_log(f"dns: {key} connection dropped ({exc})")
+
+
+def _read_all(connection: socket.socket, limit: int = 65536) -> bytes:
+    """Read a response that ends when the peer closes the connection."""
+    received = b""
+    while len(received) < limit:
+        chunk = connection.recv(4096)
+        if not chunk:
+            break
+        received += chunk
+    return received
+
+
+def _http_body(raw: bytes) -> bytes | None:
+    """The DNS message out of an HTTP response, or None if it was not one."""
+    head, separator, body = raw.partition(b"\r\n\r\n")
+    if not separator or not head:
+        return None
+    lines = head.split(b"\r\n")
+    status = lines[0].split(b" ")
+    if len(status) < 2 or status[1] != b"200":
+        return None
+    headers: dict[bytes, bytes] = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(b":")
+        headers[name.strip().lower()] = value.strip().lower()
+    # A DNS answer is the only thing this may return. A captive portal or a
+    # proxy that answered with a page instead is a broken endpoint, and passing
+    # that body back as a DNS message would be worse than saying nothing.
+    if not headers.get(b"content-type", b"").startswith(b"application/dns-message"):
+        return None
+    if headers.get(b"transfer-encoding", b"").startswith(b"chunked"):
+        decoded = b""
+        rest = body
+        while rest:
+            size_line, _, rest = rest.partition(b"\r\n")
+            try:
+                size = int(size_line.split(b";")[0], 16)
+            except ValueError:
+                return None
+            if size == 0:
+                break
+            decoded += rest[:size]
+            rest = rest[size + 2:]
+        return decoded or None
+    return body or None
 
 
 def _read_message(connection: socket.socket) -> bytes | None:
