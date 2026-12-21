@@ -36,7 +36,7 @@ _current = DEFAULT
 #: English is the source text: an entry is only needed for the others.
 CATALOG: dict[str, dict[str, str]] = {
     "ar": {
-        "TunnelConnect {version} is saved to\n{path}\n\nIt could not be checked against the digest GitHub reports, so it was not opened. Verify it before running it.": "حُفظ TunnelConnect {version} في\n{path}\n\nتعذّر التحقق منه مقابل البصمة التي يعلنها GitHub، لذلك لم يُفتح. تحقّق منه قبل تشغيله.",
+        "TunnelConnect {version} is saved to\n{path}\n\nIt could not be checked against the digest GitHub reports, so it was not opened. Verify it before running it.": "حُفظ TunnelConnect {version} في\n{path}\n\nتعذّر التحقق من مطابقته للبصمة التي يعلنها GitHub، لذلك لم يُفتح. تحقّق منه قبل تشغيله.",
         # the header and the menu
         "Menu": "القائمة",
         "Back": "رجوع",
