@@ -285,7 +285,15 @@ class _WindowsTun:
         )
         directory = Path(self.job["session_dir"])
         self._config_path = directory / "sing-box-windows.json"
-        self._config_path.write_text(json.dumps(config), encoding="utf-8")
+        # Written through the same check as the helper's other files: this runs
+        # as Administrator, and the directory belongs to the window's user, so a
+        # link planted at this name would have root write somewhere else.
+        with os.fdopen(
+            _open_owned(self._config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write(json.dumps(config))
         # What Windows had before the core started, so the adapter it creates can
         # be told apart from everything else even when the name differs.
         snapshot, problem = windows_adapters()
