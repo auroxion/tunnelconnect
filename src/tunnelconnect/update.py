@@ -6,10 +6,11 @@ The policy this module implements, in the order it matters:
   tunnel is coming up.
 - Nothing is downloaded until the person using the app says yes, and nothing is
   ever installed by this code. The worst case is a file in the Downloads folder.
-- A download is checked against the size the API declared for the asset, and
-  against the hosts the API is allowed to point at, and nothing else. It is
-  offered, never installed, and the person who takes it gets it over HTTPS from
-  GitHub itself.
+- A download is checked against the digest the API reports for the asset, and
+  against the size it declared and the hosts it is allowed to point at. GitHub
+  computes that digest from the stored file, so a replaced asset no longer
+  matches and is deleted rather than opened. An asset with no digest is still
+  downloaded, and says so: nothing is run or offered as verified in that case.
 - Failure is silence. No network, a rate limit, an answer that is not JSON, a
   release with no build for this platform: the app carries on as if the check
   had never run. A background check is not something anybody should have to
@@ -22,6 +23,7 @@ Nothing here imports Qt, so it can be tested without a window.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -70,6 +72,10 @@ class Release:
     asset_name: str
     asset_url: str
     asset_size: int
+    #: The digest GitHub reports for this asset, as hex, or "" when it reports
+    #: none. It is computed by GitHub from the stored file, which is why it can
+    #: be trusted for "the bytes are the ones that were uploaded".
+    asset_digest: str = ""
 
     def summary(self) -> str:
         return f"TunnelConnect {self.version} is available."
@@ -150,6 +156,7 @@ def parse_release(payload: Any, platform: str) -> Release | None:
     asset = pick_asset(assets if isinstance(assets, list) else [], platform)
     if asset is None or not _safe_download_url(asset["browser_download_url"]):
         return None
+    asset_digest = _digest_from_api(asset.get("digest"))
     notes = payload.get("body")
     page = payload.get("html_url")
     size = asset.get("size")
@@ -160,6 +167,7 @@ def parse_release(payload: Any, platform: str) -> Release | None:
         asset_name=asset["name"],
         asset_url=asset["browser_download_url"],
         asset_size=size if isinstance(size, int) and size > 0 else 0,
+        asset_digest=asset_digest,
     )
 
 
@@ -249,45 +257,97 @@ def remember_declined(release: Release, today: date | None = None) -> dict[str, 
     return {"version": release.version, "date": (today or date.today()).isoformat()}
 
 
+_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _digest_from_api(value: object) -> str:
+    """The hex digest an asset entry reports, or "" when it reports none we use.
+
+    GitHub reports ``"sha256:<hex>"``. Anything else (a future algorithm, a
+    malformed value) is not a digest this build can check, and treating it as
+    one would be worse than not checking: the download would be refused as a
+    mismatch instead of reported as unverified.
+    """
+    text = str(value or "").strip().lower()
+    algorithm, _, digest = text.partition(":")
+    if algorithm == "sha256" and _DIGEST_RE.match(digest):
+        return digest
+    return ""
+
+
+def _sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(256 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class Download:
+    """A downloaded build, and whether its bytes were checked against a digest."""
+
+    path: Path
+    verified: bool
+
+
 def download(
     release: Release,
     directory: Path,
     *,
     timeout: float = DOWNLOAD_TIMEOUT_SECONDS,
     opener: _Opener | None = None,
-) -> Path:
-    """Save the release's build into ``directory`` and return where it landed.
+) -> Download:
+    """Save the release's build into ``directory`` and say where it landed.
+
+    The bytes are written beside the final name, checked against the size the
+    API declared and against the digest the API reports for the asset, and only
+    then renamed into place. A download that does not match never appears under
+    the name a person would double-click. An asset the API reports no digest for
+    is kept, and returned as unverified, so the caller can say so and refuse to
+    run it.
 
     Raises:
-        OSError: The download failed or the answer was not what it claimed.
+        OSError: The download failed, or the answer was not what it claimed.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     name = os.path.basename(release.asset_name) or "TunnelConnect-update"
     target = directory / name
+    partial = directory / (name + ".part")
+    # A partial file from an earlier failed run is ours to replace; a link or a
+    # directory with that name is not, and "xb" refuses either.
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError:
+        pass
     request = urllib.request.Request(
         release.asset_url, headers={"User-Agent": f"TunnelConnect/{__version__}"}
     )
     open_url = opener or urllib.request.urlopen
     written = 0
-    with open_url(request, timeout=timeout) as response, open(target, "wb") as handle:
-        while True:
-            chunk = response.read(256 * 1024)
-            if not chunk:
-                break
-            written += len(chunk)
-            if written > MAX_DOWNLOAD_BYTES:
-                handle.close()
-                target.unlink(missing_ok=True)
-                raise OSError("the download is larger than this app will accept")
-            handle.write(chunk)
-    if written == 0:
-        target.unlink(missing_ok=True)
-        raise OSError("the download was empty")
-    if release.asset_size and written != release.asset_size:
-        target.unlink(missing_ok=True)
-        raise OSError("the download did not match the size the release declared")
-    return target
+    try:
+        with open_url(request, timeout=timeout) as response, open(partial, "xb") as handle:
+            while True:
+                chunk = response.read(256 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > MAX_DOWNLOAD_BYTES:
+                    raise OSError("the download is larger than this app will accept")
+                handle.write(chunk)
+        if written == 0:
+            raise OSError("the download was empty")
+        if release.asset_size and written != release.asset_size:
+            raise OSError("the download did not match the size the release declared")
+        expected = release.asset_digest
+        if expected and _sha256_of(partial) != expected:
+            raise OSError("the download did not match the digest the release reports")
+        os.replace(partial, target)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
+    return Download(path=target, verified=bool(release.asset_digest))
 
 
 def downloads_directory() -> Path:

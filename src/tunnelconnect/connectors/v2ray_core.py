@@ -36,7 +36,7 @@ from tunnelconnect import winproc
 from tunnelconnect.connectors.base import BaseConnector, ConnectorStatus
 from tunnelconnect.core_config import (
     outbound_tags,
-    sanitize_rules,
+    rule_problem,
     validate_config,
 )
 from tunnelconnect.exceptions import ConnectorError, MissingRuntimeError, PermanentConnectorError
@@ -46,6 +46,23 @@ from tunnelconnect.profile import ConnectionKind, ConnectionProfile
 _STARTUP_GRACE_SECONDS = 1.5
 _PREFLIGHT_TIMEOUT_SECONDS = 30.0
 _PROCESS_STOP_TIMEOUT_SECONDS = 5.0
+
+
+def _blackhole_tags(config: dict[str, Any]) -> set[str]:
+    """Tags of outbounds that send traffic nowhere.
+
+    A rule that blocks something (an ad list, a tracker) is part of these
+    configs and leaks nothing, so it keeps working. The tag is not trusted for
+    that: the outbound it names has to be a blackhole, whatever it is called.
+    """
+    tags: set[str] = set()
+    for outbound in config.get("outbounds") or []:
+        if not isinstance(outbound, dict):
+            continue
+        tag = outbound.get("tag")
+        if isinstance(tag, str) and tag and outbound.get("protocol") == "blackhole":
+            tags.add(tag)
+    return tags
 
 
 def _find_binary() -> tuple[str, list[str], list[str]]:
@@ -308,7 +325,16 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
     """
     notes = notes if notes is not None else []
     config = json.loads(json.dumps(profile.core_config)) if profile.core_config else {}
-    config.setdefault("log", {"loglevel": "warning"})
+    # The log block is ours, not the profile's. A config that carries
+    # "log": {"access": "/some/path"} would otherwise have the core append to
+    # a file of its choosing, which is a filesystem write an imported file does
+    # not get to ask for.
+    inherited_log = config.get("log")
+    if isinstance(inherited_log, dict) and (inherited_log.get("access") or inherited_log.get("error")):
+        notes.append(
+            "replaced the profile's log block: a config does not choose where the core writes"
+        )
+    config["log"] = {"loglevel": "warning"}
     config["inbounds"] = [
         {
             "listen": "127.0.0.1",
@@ -329,6 +355,7 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
         )
         if selected_index is not None and isinstance(preserved_outbounds[selected_index], dict):
             selected = dict(preserved_outbounds[selected_index])
+            original_tag = selected.get("tag") if isinstance(selected.get("tag"), str) else None
             selected["tag"] = selected_tag
             selected["streamSettings"] = _build_stream_settings(profile)
             config["outbounds"] = [selected] + [
@@ -344,16 +371,37 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
             # route is the first outbound, so everything the profile's own rules
             # do not match already goes through the tunnel. An extra catch-all
             # rule was emitted here before, with an outboundTag and no matcher,
-            # which made the core reject the whole config. Rules inherited from
-            # the profile are kept only when they can actually be loaded.
+            # which made the core reject the whole config.
+            #
+            # A rule from the profile is kept only when it sends traffic to the
+            # tunnel or to a blackhole. A rule pointing at any other outbound
+            # (a "direct"/freedom one, a second proxy) would let an imported
+            # config route around the tunnel while the window says every
+            # application goes through it, so it is dropped and named in the
+            # log. A blackhole sends nothing anywhere, so blocking rules, which
+            # are a normal part of these configs, keep working.
             inherited = route.get("rules")
-            kept, dropped = sanitize_rules(
-                [rule for rule in inherited if not (isinstance(rule, dict) and rule.get("outboundTag") == selected_tag)]
-                if isinstance(inherited, list)
-                else [],
-                tags=outbound_tags(config),
-            )
-            notes.extend(dropped)
+            tags = outbound_tags(config)
+            allowed_tags = {selected_tag} | _blackhole_tags(config)
+            kept: list[dict] = []
+            for index, rule in enumerate(inherited if isinstance(inherited, list) else []):
+                if isinstance(rule, dict) and original_tag and rule.get("outboundTag") == original_tag:
+                    # The selected outbound was renamed on the way in, so a rule
+                    # that named it still means the tunnel. Keep it and point it
+                    # at the name the outbound has now.
+                    rule = {**rule, "outboundTag": selected_tag}
+                problem = rule_problem(rule, tags=tags)
+                if problem:
+                    notes.append(f"dropped routing rule {index} from the profile: {problem}")
+                    continue
+                tag = rule.get("outboundTag")
+                if tag not in allowed_tags:
+                    notes.append(
+                        f"dropped routing rule {index} from the profile: it sends traffic to "
+                        f"{tag!r} instead of the tunnel"
+                    )
+                    continue
+                kept.append(rule)
             if kept:
                 route["rules"] = kept
             else:

@@ -342,17 +342,38 @@ class UpdatePrompt(QObject):
     def _download(self, release: update.Release) -> None:
         """Runs on a worker thread: it reaches the window through signals only."""
         try:
-            path = update.download(release, update.downloads_directory())
+            download = update.download(release, update.downloads_directory())
         except Exception as exc:
             reason = str(exc)
             self.controller.log_line(f"could not download the update: {reason}")
             self.failed.emit(release, reason)
             return
-        self.controller.log_line(f"saved the update to {path}")
-        self.downloaded.emit(path, release)
+        self.controller.log_line(
+            f"saved the update to {download.path}"
+            + ("" if download.verified else " (no digest was published for it, so it is unverified)")
+        )
+        self.downloaded.emit(download, release)
 
-    def _open(self, path: Path, release: update.Release) -> None:
-        """Open it where that is what a person expects, and say where it is either way."""
+    def _open(self, download: update.Download, release: update.Release) -> None:
+        """Open it where that is what a person expects, and say where it is either way.
+
+        Windows runs the installer, so it only does that for a file whose bytes
+        matched the digest GitHub reports. An unverified file is left on disk
+        and named: running a binary nobody checked is the one thing this path
+        must not do.
+        """
+        path = download.path
+        if not download.verified:
+            self.window._message(
+                i18n.tr("Downloaded"),
+                i18n.tr(
+                    "TunnelConnect {version} is saved to\n{path}\n\nIt could not be checked "
+                    "against the digest GitHub reports, so it was not opened. Verify it before "
+                    "running it."
+                ).format(version=release.version, path=path),
+            )
+            QDesktopServices.openUrl(Path(path).parent.as_uri())
+            return
         if sys.platform == "win32":
             try:
                 os.startfile(str(path))  # the installer the person just said yes to

@@ -211,6 +211,104 @@ def _helper_arguments(session_dir: Path) -> tuple[str, ...]:
     return tuple(arguments)
 
 
+def _checked_artefact(path: str) -> str:
+    """The file pkexec will run, or a refusal.
+
+    Whatever is named here is executed as root, so it has to be a plain file
+    that only this user can write. A link is refused because pkexec would run
+    whatever it points at, and a file another user can write is refused because
+    then that user chooses what root runs.
+
+    This does not close the window between this check and pkexec's exec: the
+    file still lives somewhere the user can rewrite, and replacing it while the
+    password prompt is open beats any check made here. Closing that needs the
+    artefact to be verifiable (a signature, or a hash the app can compare
+    against something the attacker cannot forge) or the helper to be installed
+    root-owned once. Until then this is the cheap half.
+    """
+    candidate = Path(path)
+    try:
+        info = candidate.lstat()
+    except OSError as exc:
+        raise PrivilegeError("elevation failed", f"the file to elevate is not there: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise PrivilegeError(
+            "elevation refused", f"{candidate} is a link, and a link is not handed to root"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise PrivilegeError("elevation refused", f"{candidate} is not a regular file")
+    if info.st_mode & 0o022:
+        raise PrivilegeError(
+            "elevation refused",
+            f"{candidate} is writable by other users, so it is not safe to run as root",
+        )
+    return str(candidate.resolve())
+
+
+#: Set to "1" by a developer to elevate a working tree anyway. Off by default,
+#: because the whole point of the refusal below is that a tree the user can
+#: rewrite is a tree whose contents root would run on that user's approval.
+_SOURCE_ELEVATION_ENV = "TUNNELCONNECT_SOURCE_ELEVATION"
+
+
+def _writable_by_me(path: Path) -> bool:
+    """Whether this user could change that file, directly or by replacing it.
+
+    Both the file and the directory holding it: a file root owns, sitting in a
+    directory the user can write, is a file the user can swap. A virtualenv's
+    ``bin/python`` is a link in a directory the user made, so it counts as
+    theirs even when it points at a system interpreter.
+    """
+    if not hasattr(os, "getuid"):
+        return False
+    for candidate in {path, path.resolve()}:
+        for item in (candidate, candidate.parent):
+            try:
+                info = item.lstat()
+            except OSError:
+                # Cannot tell, so it is not trusted: the answer decides whether
+                # root runs it.
+                return True
+            if info.st_mode & 0o022:
+                return True
+            if info.st_uid == os.getuid():
+                return True
+    return False
+
+
+def _source_elevation_refusal(interpreter: Path, script: Path) -> str:
+    """Why a source tree must not be handed to root, or "" when it may be.
+
+    A frozen build is one file that can at least be checked as a whole. A source
+    install is two - an interpreter and a script - and each is only as
+    trustworthy as the directory it sits in. When either is writable by the user
+    who is being asked for a password, that user's own processes choose what
+    root runs: a checkout just unpacked, a build step's virtualenv, a tarball
+    from a chat. The prompt they approve says only that TunnelConnect wants to
+    configure the network, so the approval is given for one thing and used for
+    another.
+
+    No check made here closes that. The file can be replaced while the prompt is
+    open, and a check written inside the file is written by whoever replaced it.
+    What closes it is the payload not being writable by the person approving it:
+    the distro package, an install into a system prefix, the AppImage the
+    packaging produces. Those pass this check. A working tree does not, and is
+    refused with the command to run by hand instead.
+    """
+    if os.environ.get(_SOURCE_ELEVATION_ENV) == "1":
+        return ""
+    writable = [str(item) for item in (interpreter, script) if _writable_by_me(item)]
+    if not writable:
+        return ""
+    return (
+        "this copy runs from source, so the helper would run as root from files you can rewrite ("
+        + ", ".join(writable)
+        + "). Install TunnelConnect as a package, or run the helper yourself: "
+        + f"sudo {interpreter} {script} --session-dir <the session directory> "
+        + f"(a developer who trusts this machine sets {_SOURCE_ELEVATION_ENV}=1)"
+    )
+
+
 def elevation_command(session_dir: Path) -> Elevation:
     """How to start the helper elevated on this platform."""
     if sys.platform.startswith("linux"):
@@ -226,17 +324,29 @@ def elevation_command(session_dir: Path) -> Elevation:
             # pkexec runs on the .AppImage file itself (on disk, accessible) rather
             # than sys.executable (inside the FUSE mount, which pkexec cannot read).
             # The frozen binary detects --privileged-helper and runs the helper
-            # loop instead of the GUI.
+            # loop instead of the GUI. The path comes from the environment, so it
+            # is checked before it is handed to root.
+            try:
+                checked = _checked_artefact(appimage)
+            except PrivilegeError as exc:
+                return Elevation(False, exc.reason)
             return Elevation(
                 True,
                 f"elevation through {pkexec}",
-                (pkexec, appimage, "--privileged-helper", *_helper_arguments(session_dir)),
+                (pkexec, checked, "--privileged-helper", *_helper_arguments(session_dir)),
             )
         # Source/dev install: run the helper module directly through Python.
+        # Refused when that tree is the user's to rewrite, which a checkout
+        # always is; see _source_elevation_refusal for why no check can stand in
+        # for that refusal.
+        interpreter, script = Path(sys.executable), helper_path()
+        refusal = _source_elevation_refusal(interpreter, script)
+        if refusal:
+            return Elevation(False, refusal)
         return Elevation(
             True,
             f"elevation through {pkexec}",
-            (pkexec, sys.executable, str(helper_path()), *_helper_arguments(session_dir)),
+            (pkexec, str(interpreter), str(script), *_helper_arguments(session_dir)),
         )
     if sys.platform == "win32":
         if getattr(sys, "frozen", False):
