@@ -507,7 +507,13 @@ def _build_outbound(profile: ConnectionProfile) -> dict[str, Any]:
 #: name: running a config's unknown transport as the default one would connect
 #: differently from what the config describes and say nothing about it.
 _TRANSLATED_TRANSPORTS = frozenset(
-    {"tcp", "raw", "ws", "grpc", "http", "h2", "httpupgrade", "xhttp", "kcp", "quic"}
+    {
+        "tcp", "raw", "ws", "grpc", "http", "h2", "httpupgrade", "xhttp", "kcp", "quic",
+        # The names the same two transports had before they were renamed: a
+        # config written then still carries them, and the pinned core accepts
+        # both spellings. Refusing them would take away a config that connects.
+        "splithttp", "mkcp",
+    }
 )
 
 
