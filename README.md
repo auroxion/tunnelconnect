@@ -317,6 +317,23 @@ file you can edit first. `--skip-build` collects artefacts you already have, and
 - SSH itself has no native UDP forwarding channel. SSH UDP forwarding requires an explicitly configured remote helper command that accepts length-prefixed datagrams and returns length-prefixed datagrams; the helper is supplied through the profile's `udp_helper_command` metadata.
 - External runtime behavior, server availability, DNS, TLS, and desktop proxy support remain environment-dependent.
 
+## Credits
+
+Two ideas here came from [SNI-Tunnel](https://github.com/belalhushelmy2-cmyk/SNI-Tunnel)
+by Belal H Helmy, and are credited to him rather than to us:
+
+- **DoH bootstrap for the server's name.** When the machine's resolver cannot
+  answer for the server a profile names, the address is found over DoH on 443 and
+  the name itself is left exactly as the config wrote it. See
+  `tunnelconnect/doh_bootstrap.py`.
+- **Certificate pinning for a decoy name.** A profile can ask for a permitted
+  name the server's certificate does not cover; the certificate it trusts is then
+  recorded for that profile as `pinnedPeerCertSha256`, or named with
+  `verifyPeerCertByName`, instead of turning the certificate check off. See
+  `pinnedPeerCertSha256` in `tunnelconnect/connectors/v2ray_core.py`.
+
+The code is ours; the ideas are his.
+
 ## License
 
 TunnelConnect is released under the [Apache License 2.0](LICENSE). That one

@@ -25,7 +25,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from tunnelconnect import bundled, dns_chain, doh_bootstrap, i18n, retry, storage
+from tunnelconnect import build_info, bundled, dns_chain, doh_bootstrap, i18n, retry, storage
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
 from tunnelconnect.dependencies import check_profile_dependencies
 from tunnelconnect.health import check_through_tun
@@ -60,6 +60,9 @@ def facts_line(profile: ConnectionProfile | None) -> str:
     if profile is None:
         return i18n.tr("drag a config file here to load a profile")
     return f"{kind_label(profile)} · {endpoint_label(profile)}"
+
+
+_BUILD_LINE_LOGGED = False
 
 
 class ConnectError(RuntimeError):
@@ -781,6 +784,12 @@ class SessionController(QObject):
     def _connect_once(self, session: int, profile: ConnectionProfile) -> ConnectError | None:
         """One attempt. Returns the failure, or None when the tunnel is up."""
         try:
+            # Which build this is, once per run: every pre-release asset carries
+            # the same filename, so without this a log cannot be tied to one.
+            global _BUILD_LINE_LOGGED
+            if not _BUILD_LINE_LOGGED:
+                _BUILD_LINE_LOGGED = True
+                self.log_line(build_info.describe())
             # Cheapest, most specific failure first: a missing core is a property
             # of the profile, not of the machine.
             ok, message = check_profile_dependencies(profile)

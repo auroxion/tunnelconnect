@@ -19,7 +19,9 @@ proxy port. If neither binary is on ``PATH``, it raises
 
 from __future__ import annotations
 
+import base64
 import dataclasses
+import hashlib
 import ipaddress
 import json
 import os
@@ -133,6 +135,14 @@ class _TlsLayer:
     name: str
     alpn: tuple[str, ...]
     verify: bool
+    #: The certificate the config pins (base64 SHA-256), when it pins one. A
+    #: decoy name cannot be checked against the certificate - that is the point
+    #: of a decoy - so the pin is what the core checks instead.
+    pin: str = ""
+    #: The name the config says its certificate is for, when it names one. The
+    #: handshake still carries ``name``; this is only what the certificate is
+    #: checked against.
+    verify_name: str = ""
     #: Whether the config named its own ALPN or the transport defaulted it. The
     #: core sends what the config wrote, so a defaulted list is ours to widen and
     #: a written one is not.
@@ -200,11 +210,15 @@ def _tls_layer(profile: ConnectionProfile) -> _TlsLayer | None:
         alpn = ["h2"]
     reality = security == "reality"
     fingerprint = str(tls_settings.get("fingerprint") or reality_settings.get("fingerprint") or "")
+    pin = str(tls_settings.get("pinnedPeerCertSha256") or "").strip()
+    verify_name = str(tls_settings.get("verifyPeerCertByName") or "").strip()
     return _TlsLayer(
         name=name,
         alpn=tuple(alpn),
-        verify=not reality and not no_verification,
+        verify=not reality and not no_verification and not pin,
         alpn_from_config=named_alpn,
+        pin=pin,
+        verify_name=verify_name,
         reality=reality,
         fingerprint=fingerprint,
     )
@@ -232,8 +246,11 @@ def _handshake(connection: socket.socket, layer: _TlsLayer, timeout: float) -> t
     context = _probe_context()
     has_store = bool(context.get_ca_certs())
     checked = layer.verify and has_store
-    if not checked:
+    if not checked or layer.verify_name:
+        # A config that names the certificate's own name is checked against that
+        # name below, not against the decoy the handshake carries.
         context.check_hostname = False
+    if not checked:
         context.verify_mode = ssl.CERT_NONE
     if layer.alpn:
         try:
@@ -243,7 +260,26 @@ def _handshake(connection: socket.socket, layer: _TlsLayer, timeout: float) -> t
     connection.settimeout(timeout)
     with context.wrap_socket(connection, server_hostname=layer.name or None) as tls:
         version = tls.version() or "TLS"
-    if checked:
+        if layer.pin:
+            presented = tls.getpeercert(binary_form=True) or b""
+            digest = base64.b64encode(hashlib.sha256(presented).digest()).decode("ascii")
+            if digest != layer.pin:
+                raise PinMismatch(
+                    f"the certificate the server presented is sha256 {digest}, not the "
+                    f"{layer.pin} this profile pins"
+                )
+        elif layer.verify_name and checked:
+            covered = _certificate_names(tls.getpeercert() or {})
+            if not _name_covered(layer.verify_name, covered):
+                raise PinMismatch(
+                    f"this profile says its certificate is for {layer.verify_name}, and the "
+                    f"certificate presented covers {', '.join(covered) or 'no names'}"
+                )
+    if layer.pin:
+        certificate = "certificate pinned by sha256, as the config asks"
+    elif layer.verify_name and checked:
+        certificate = f"certificate checked against {layer.verify_name}, as the config asks"
+    elif checked:
         certificate = "certificate checked"
     elif layer.reality:
         certificate = "reality, proved by completion"
@@ -252,6 +288,33 @@ def _handshake(connection: socket.socket, layer: _TlsLayer, timeout: float) -> t
     else:
         certificate = "certificate not checked, as the config asks"
     return version, certificate
+
+
+class PinMismatch(Exception):
+    """The certificate is not the one the config pinned or named."""
+
+
+def _certificate_names(certificate: dict) -> list[str]:
+    names = [str(value) for kind, value in certificate.get("subjectAltName", ()) if kind in {"DNS", "IP Address"}]
+    if not names:
+        for part in certificate.get("subject", ()):
+            for key, value in part:
+                if key == "commonName":
+                    names.append(str(value))
+    return names
+
+
+def _name_covered(name: str, covered: list[str]) -> bool:
+    """Whether one of the certificate's names covers ``name``, wildcards included."""
+    name = name.strip().lower().rstrip(".")
+    for entry in covered:
+        entry = entry.strip().lower().rstrip(".")
+        if entry == name:
+            return True
+        if entry.startswith("*.") and name.count(".") == entry.count("."):
+            if name.split(".", 1)[1] == entry[2:]:
+                return True
+    return False
 
 
 def _is_no_protocol(exc: BaseException) -> bool:
@@ -440,9 +503,24 @@ def _build_outbound(profile: ConnectionProfile) -> dict[str, Any]:
     }
 
 
+#: The transports this app knows how to translate. Anything else is refused by
+#: name: running a config's unknown transport as the default one would connect
+#: differently from what the config describes and say nothing about it.
+_TRANSLATED_TRANSPORTS = frozenset(
+    {"tcp", "raw", "ws", "grpc", "http", "h2", "httpupgrade", "xhttp", "kcp", "quic"}
+)
+
+
 def _build_stream_settings(profile: ConnectionProfile) -> dict[str, Any]:
     stream = json.loads(json.dumps(profile.outbound.get("streamSettings", {}))) if profile.outbound else {}
     stream.setdefault("network", profile.network or "tcp")
+    network = str(stream.get("network") or "tcp").strip().lower()
+    if network not in _TRANSLATED_TRANSPORTS:
+        raise PermanentConnectorError(
+            f"this config asks for the {network!r} transport, which this app does not translate. "
+            "It is not run as a different transport, because that would connect to something other "
+            "than what the config describes."
+        )
     query = profile.extra.get("share_query", {}) if isinstance(profile.extra, dict) else {}
     vmess = profile.extra.get("vmess", {}) if isinstance(profile.extra, dict) else {}
     if isinstance(vmess, dict):
@@ -465,6 +543,19 @@ def _build_stream_settings(profile: ConnectionProfile) -> dict[str, Any]:
             tls_settings.setdefault("fingerprint", query["fp"])
         if query.get("alpn"):
             tls_settings.setdefault("alpn", str(query["alpn"]).split(","))
+        # A config that already decided how to trust its server keeps that
+        # decision: the certificate it pins, or the name its certificate is for.
+        # Pinning for a decoy-name profile is an idea taken from SNI-Tunnel by
+        # Belal H Helmy (github.com/belalhushelmy2-cmyk/SNI-Tunnel); this is our
+        # implementation of it.
+        # Both are xray's own keys at the pinned tag, and dropping them turned a
+        # config that knew what to trust into one that failed its certificate.
+        for key, query_key in (("pinnedPeerCertSha256", "pcs"), ("verifyPeerCertByName", "vcn")):
+            if tls_settings.get(key):
+                continue
+            value = query.get(query_key) or (vmess.get(query_key) if isinstance(vmess, dict) else "")
+            if value:
+                tls_settings[key] = str(value)
         stream["tlsSettings"] = tls_settings
         if security == "reality":
             reality = dict(stream.get("realitySettings", {}))
@@ -1202,6 +1293,11 @@ class V2RayCoreConnector(BaseConnector):
                 return None
             try:
                 version, certificate = _handshake(connection, layer, handshake_timeout)
+            except PinMismatch as exc:
+                # The config said what to trust and this is not it. That is a
+                # refusal with a reason, not a certificate failure to decipher.
+                self.log(f"the connector refused {layer.name or host}: {exc}")
+                return f"{exc}. The profile pins its certificate; this server is not that one."
             except OSError as exc:
                 detail = str(exc) or exc.__class__.__name__
                 if layer.own_handshake:
@@ -1233,6 +1329,10 @@ class V2RayCoreConnector(BaseConnector):
                     f"{layer.name or host} through {host}:{port} (attempt {attempt} of "
                     f"{attempts}): {detail}"
                 )
+                if isinstance(exc, ssl.SSLCertVerificationError) and not layer.pin and not layer.verify_name:
+                    offer = self._trust_offer(layer, timeout)
+                    if offer:
+                        return offer
                 if _is_answer(exc):
                     # The server said no and said why; asking again says it again.
                     return last
@@ -1253,6 +1353,46 @@ class V2RayCoreConnector(BaseConnector):
             )
             return None
         return last
+
+    def _trust_offer(self, layer: _TlsLayer, timeout: float) -> str:
+        """What to say when the certificate does not cover the name the config asks for.
+
+        A decoy name is not a mistake: it is a name that gets past the network
+        while the certificate belongs to the server. xray will not skip the
+        check, so the config has to say what it trusts - this reads the
+        certificate that was presented and names the hash to record, and says
+        that recording it is a choice about this profile, not something done for
+        the user. Nothing is trusted here.
+        """
+        if not self.local_port:
+            return ""
+        connection = None
+        try:
+            connection = socks_connect("127.0.0.1", self.local_port,
+                                       (self.profile.connect_host or "").strip(),
+                                       int(self.profile.connect_port or 0), timeout)
+            context = ssl.create_default_context()
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+            connection.settimeout(timeout)
+            with context.wrap_socket(connection, server_hostname=layer.name or None) as tls:
+                presented = tls.getpeercert(binary_form=True) or b""
+                names = _certificate_names(tls.getpeercert() or {})
+        except (OSError, ssl.SSLError):
+            return ""
+        finally:
+            if connection is not None:
+                connection.close()
+        if not presented:
+            return ""
+        digest = base64.b64encode(hashlib.sha256(presented).digest()).decode("ascii")
+        covered = ", ".join(names) or "no names"
+        return (
+            f"this profile asks for {layer.name or 'the server'}, and the certificate the server "
+            f"presented covers {covered}. xray will not skip the check, so this profile has to say "
+            f"what it trusts: record sha256 {digest} as pinnedPeerCertSha256 for this profile, or the "
+            f"name the certificate is for as verifyPeerCertByName. Nothing has been trusted for you."
+        )
 
     def _exited_message(self, name: str, code: int | None, *, phase: str) -> str:
         tail = "\n".join(list(self._output)[-40:])
