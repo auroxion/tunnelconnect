@@ -186,7 +186,7 @@ def classify_failure(profile: ConnectionProfile | None, message: str) -> Connect
         return ConnectError("needs wintun", text)
     if "/dev/net/tun" in lowered or re.search(r"\btun\b", lowered):
         return ConnectError("no TUN device", text)
-    if "the tunnel is not passing traffic" in lowered:
+    if "the tunnel is not passing traffic" in lowered or "the tunnel answered the lookup but not the request" in lowered:
         return ConnectError("tunnel not passing traffic", text)
     if "was not answered" in lowered or "not reaching the tunnel" in lowered or "is not answering dns" in lowered:
         return ConnectError("DNS did not answer", text)
@@ -661,7 +661,7 @@ class SessionController(QObject):
                 self.log_line("routing: full device is not ready here — "
                               + "; ".join(f"{item.short}: {item.detail}" for item in missing))
             else:
-                self.log_line("routing: full device is ready (every application goes through the tunnel)")
+                self.log_line("routing: full-device mode is available here; every application will go through the tunnel once it is up")
 
         threading.Thread(target=worker, daemon=True, name="tunnelconnect-reclaim").start()
 
@@ -740,7 +740,7 @@ class SessionController(QObject):
             if missing:
                 first = missing[0]
                 raise ConnectError(first.short, first.detail)
-            self.log_line("routing: full device, every application goes through the tunnel")
+            self.log_line("routing: full device; every application will go through the tunnel once it is up")
             self.log_line(f"diagnostics for this attempt go to {self._privileged.directory}")
 
             self._emit(self.stage, f"handshake · {endpoint_label(profile)}")
