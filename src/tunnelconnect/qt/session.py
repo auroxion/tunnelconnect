@@ -803,6 +803,16 @@ class SessionController(QObject):
             self.log_line("routing: full device; every application will go through the tunnel once it is up")
             self.log_line(f"diagnostics for this attempt go to {self._privileged.directory}")
 
+            if self._tunnel_up:
+                # A retry starts a new connector, and a connector picks its own
+                # port: the tunnel from the previous attempt points at the old
+                # one. Left up, it carries nothing while looking healthy - the
+                # health check then blames DNS, and sing-box logs "connection
+                # refused" per connection. Take it down before the new connector
+                # exists, so no attempt can inherit the previous port.
+                self.log_line("stopping the tunnel from the previous attempt: its connector is gone")
+                self._privileged.stop_tunnel()
+                self._tunnel_up = False
             self._emit(self.stage, f"handshake · {endpoint_label(profile)}")
             bootstrap = self._endpoint_bootstrap(profile)
             connector = create_connector(

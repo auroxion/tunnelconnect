@@ -35,6 +35,7 @@ import ipaddress
 import json
 import os
 import shutil
+import socket
 import subprocess
 import stat
 import sys
@@ -346,8 +347,21 @@ class _WindowsTun:
         POSIX bridge uses, so a Windows report can be read against a Linux one.
         """
         from tunnelconnect.dns_chain import DEFAULT_PROVIDERS, DnsChain  # noqa: PLC0415
-        from tunnelconnect.tun import _sing_box_version_tuple, build_tun_config  # noqa: PLC0415
+        from tunnelconnect.tun import (  # noqa: PLC0415
+            _sing_box_version_tuple,
+            build_tun_config,
+            upstream_refusal,
+        )
 
+        refused = upstream_refusal(
+            str(self.job["upstream_host"]), int(self.job["upstream_port"])
+        )
+        if refused:
+            raise TunError(
+                f"the tunnel would forward to {self.job['upstream_host']}:{self.job['upstream_port']}, and "
+                f"nothing is listening there ({refused}). The connector that owns that port is not running, "
+                "so this tunnel would carry nothing; it is refused rather than brought up looking healthy."
+            )
         named = str(self.job.get("dns_server") or "").strip()
         chain = DnsChain(
             socks_host=str(self.job["upstream_host"]),

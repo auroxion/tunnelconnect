@@ -134,6 +134,22 @@ def _uses_typed_dns_servers(version: tuple[int, int, int] | None) -> bool:
     return version >= (1, 12, 0)
 
 
+def upstream_refusal(host: str, port: int, timeout: float = 2.0) -> str:
+    """Why the tunnel's upstream cannot carry anything, or "" when it is listening.
+
+    The tunnel forwards every connection to one loopback port owned by the
+    connector. A tunnel built with a port nothing listens on carries nothing,
+    logs "connection refused" per connection, and reads exactly like a working
+    tunnel with broken DNS - which is how an hour went missing. This asks the
+    one question that settles it before the config that names the port is built.
+    """
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return ""
+    except OSError as exc:
+        return str(exc) or exc.__class__.__name__
+
+
 def build_tun_config(
     *,
     upstream_host: str,
@@ -981,6 +997,13 @@ class TunBridge:
         """Start sing-box and prove the tunnel is actually up before returning."""
         if self._process is not None and self._process.poll() is None:
             raise TunError("TUN bridge is already running")
+        refused = upstream_refusal(self.upstream_host, self.upstream_port)
+        if refused:
+            raise TunError(
+                f"the tunnel would forward to {self.upstream_host}:{self.upstream_port}, and nothing is "
+                f"listening there ({refused}). The connector that owns that port is not running, so this "
+                "tunnel would carry nothing; it is refused rather than brought up looking healthy."
+            )
         prerequisites_ok, prerequisite_message = check_tun_prerequisites()
         if not prerequisites_ok:
             raise TunError(prerequisite_message)
