@@ -78,7 +78,9 @@ _LOG = "helper.log"
 _HELPER_FILE_MODE = 0o644
 
 
-def _open_owned(path: Path, flags: int, *, allowed_uids: tuple[int, ...] = ()) -> int:
+def _open_owned(
+    path: Path, flags: int, *, allowed_uids: tuple[int, ...] = (), create_exclusive: bool = False
+) -> int:
     """Open one of the session directory's files without following a planted link.
 
     The session directory belongs to the unprivileged user, who can replace any
@@ -93,6 +95,20 @@ def _open_owned(path: Path, flags: int, *, allowed_uids: tuple[int, ...] = ()) -
     files root created were 0600 and unreadable by the window, so a Linux
     full-device connect could never start.
     """
+    if create_exclusive:
+        # The file is ours to create, so anything already at that name is either
+        # a leftover or something planted. It is removed rather than opened, and
+        # O_EXCL then refuses whatever appears in the meantime. On Windows, where
+        # os.O_NOFOLLOW does not exist and a reparse point would otherwise be
+        # followed, this is the check that matters: an exclusive create never
+        # opens an existing object, so there is nothing to be redirected to.
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise OSError(f"cannot clear {path} before creating it: {exc}") from exc
+        flags |= os.O_CREAT | os.O_EXCL
     fd = os.open(
         path,
         flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
@@ -116,8 +132,29 @@ def _open_owned(path: Path, flags: int, *, allowed_uids: tuple[int, ...] = ()) -
     return fd
 
 
+def _refuse_link(path: Path) -> None:
+    """Refuse a name that is a link, before anything opens it.
+
+    POSIX gets ``O_NOFOLLOW`` in :func:`_open_owned`; Windows has no such flag,
+    and an ordinary open follows a file link or a junction, which comes back as
+    an ordinary file and passes every check afterwards. The name is therefore
+    looked at first. The look and the open are two operations, so this narrows
+    the window rather than closing it; every file the helper creates is created
+    exclusively, and an exclusive create cannot be redirected at all.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+        raise OSError(f"{path} is a link or a junction; refusing to open it")
+
+
 def _read_owned(path: Path, *, allowed_uids: tuple[int, ...] = ()) -> str:
     """Read one of the session directory's files, refusing a link to somebody else's."""
+    _refuse_link(path)
     fd = _open_owned(path, os.O_RDONLY, allowed_uids=allowed_uids)
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
         return handle.read()
@@ -134,16 +171,24 @@ class _Status:
         self.path = directory / _STATUS
         self.log_path = directory / _LOG
         self.allowed_uids = allowed_uids
+        #: Created once, exclusively, then appended to. Recreating it on every
+        #: event would move the file under the window, which reads it by offset.
+        self._created = False
+        self._log_created = False
 
     def emit(self, event: str, **fields: Any) -> None:
         line = json.dumps({"event": event, "ts": time.time(), **fields}, ensure_ascii=False)
         with os.fdopen(
             _open_owned(
-                self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, allowed_uids=self.allowed_uids
+                self.path,
+                os.O_WRONLY | os.O_APPEND,
+                allowed_uids=self.allowed_uids,
+                create_exclusive=not self._created,
             ),
             "a",
             encoding="utf-8",
         ) as handle:
+            self._created = True
             handle.write(line + "\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -152,11 +197,15 @@ class _Status:
         try:
             with os.fdopen(
                 _open_owned(
-                    self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, allowed_uids=self.allowed_uids
+                    self.log_path,
+                    os.O_WRONLY | os.O_APPEND,
+                    allowed_uids=self.allowed_uids,
+                    create_exclusive=not self._log_created,
                 ),
                 "a",
                 encoding="utf-8",
             ) as handle:
+                self._log_created = True
                 handle.write(f"{time.strftime('%H:%M:%S')}  {message}\n")
         except OSError:
             pass
@@ -315,7 +364,7 @@ class _WindowsTun:
         # as Administrator, and the directory belongs to the window's user, so a
         # link planted at this name would have root write somewhere else.
         with os.fdopen(
-            _open_owned(self._config_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC),
+            _open_owned(self._config_path, os.O_WRONLY, create_exclusive=True),
             "w",
             encoding="utf-8",
         ) as handle:
@@ -586,8 +635,9 @@ class _Helper:
         with os.fdopen(
             _open_owned(
                 self.directory / _PID,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                os.O_WRONLY,
                 allowed_uids=self._owner_uids,
+                create_exclusive=True,
             ),
             "w",
             encoding="utf-8",
