@@ -42,6 +42,17 @@ MIN_CACHE_SECONDS = 30.0
 
 _QUERY_TIMEOUT = 4.0
 
+#: How long a provider whose channel could not be opened at all is left alone,
+#: and the ceiling that doubling stops at. A dead upstream is a state, not a
+#: per-query event: without this, every lookup re-dials every provider.
+_COOLDOWN_START_SECONDS = 2.0
+_COOLDOWN_MAX_SECONDS = 30.0
+
+#: The shortest gap between recovery probes while every provider is cooling
+#: down. Recovery must not wait for a timer to expire, but neither may a dead
+#: upstream be dialled on every query.
+_PROBE_FLOOR_SECONDS = 2.0
+
 
 def parse_question(packet: bytes) -> tuple[str, int] | None:
     """Return (lower-case name, qtype) for a one-question DNS message."""
@@ -163,6 +174,16 @@ class DnsChain:
         #: Failed lookups in a row per upstream, so the log carries a count
         #: instead of a line for every query.
         self._failures: dict[str, int] = {}
+        #: When each upstream may be tried again, and the length it grew to.
+        #: Only a provider whose channel could not be opened is cooled down: one
+        #: that opened a channel and answered slowly is still worth asking.
+        self._cooldown: dict[str, float] = {}
+        self._cooldown_length: dict[str, float] = {}
+        self._last_probe = 0.0
+        #: "ok" once anything answers, "unreachable" once every provider has
+        #: failed to open a channel. One line per change; what it means for the
+        #: tunnel is the session's health check to decide.
+        self._upstream_state = "unknown"
         self.port = 0
 
     # -- lifecycle -----------------------------------------------------------
@@ -237,15 +258,93 @@ class DnsChain:
         cached = self._cache.get(question)
         if cached is not None and cached[0] > time.monotonic():
             return _with_id(cached[1], packet[:2])
+        now = time.monotonic()
+        attempted = False
         for provider in self.providers:
+            if self._cooldown.get(provider, 0.0) > now:
+                continue
+            attempted = True
             answer = self._ask(provider, packet)
             if answer is None:
-                self._note_failure(provider)
                 continue
-            self._note_recovery(provider)
+            self._answered(provider)
+            self._remember(question, answer)
+            return answer
+        # Every provider was either skipped or failed, so nothing is known about
+        # whether the upstream came back. One of them is asked anyway, soonest to
+        # expire first, so a provider that recovers is usable on the next query
+        # instead of when its timer runs out.
+        probe = None if attempted else self._probe_provider(now)
+        if probe is not None:
+            self._last_probe = now
+            answer = self._ask(probe, packet)
+            if answer is None:
+                return None
+            self._answered(probe)
             self._remember(question, answer)
             return answer
         return None
+
+    def _probe_provider(self, now: float) -> str | None:
+        """The provider to ask out of turn, or None when it is too soon.
+
+        Only reached when every provider was skipped, so this is the one attempt
+        that keeps a recovery from being missed. The floor applies only while
+        the upstream is already known to be down: the first probe after a
+        failure is immediate.
+        """
+        cooling = [item for item in self.providers if self._cooldown.get(item, 0.0) > now]
+        if not cooling:
+            return None
+        if self._upstream_state == "unreachable" and now - self._last_probe < _PROBE_FLOOR_SECONDS:
+            return None
+        return min(cooling, key=lambda item: self._cooldown.get(item, 0.0))
+
+    def _cool_down(self, provider: str) -> None:
+        """Leave a provider whose channel would not open alone for a while."""
+        length = self._cooldown_length.get(provider, 0.0)
+        length = _COOLDOWN_START_SECONDS if length <= 0 else min(_COOLDOWN_MAX_SECONDS, length * 2)
+        self._cooldown_length[provider] = length
+        self._cooldown[provider] = time.monotonic() + length
+        count = self._failures.get(provider, 0) + 1
+        self._failures[provider] = count
+        if count == 1:
+            self._on_log(
+                f"dns: {provider} could not be reached through the tunnel; leaving it alone for "
+                f"{length:.0f}s and trying the next resolver"
+            )
+        if self._upstream_state != "unreachable" and all(
+            self._cooldown.get(item, 0.0) > time.monotonic() for item in self.providers
+        ):
+            self._upstream_state = "unreachable"
+            self._on_log(
+                "dns: no upstream is reachable through the tunnel yet; answering SERVFAIL and "
+                f"re-checking every {_PROBE_FLOOR_SECONDS:.0f}s"
+            )
+
+    def _answered(self, provider: str) -> None:
+        """Clear the cooldown and say so, once, when the chain comes back."""
+        self._cooldown.pop(provider, None)
+        self._cooldown_length.pop(provider, None)
+        count = self._failures.pop(provider, 0)
+        if self._upstream_state != "ok":
+            self._upstream_state = "ok"
+            after = f" after {count} failed lookup(s)" if count else ""
+            self._on_log(
+                f"dns: {provider} is answering again{after}; lookups are going through the tunnel"
+            )
+            return
+        if count:
+            self._on_log(f"dns: {provider} is answering again, after {count} failed lookup(s)")
+
+    @property
+    def upstream_reachable(self) -> bool:
+        """False only while every provider has failed to open a channel.
+
+        This is what the chain knows, not a verdict: the session's health check
+        decides what it means for the tunnel.
+        """
+        return self._upstream_state != "unreachable"
 
     def _note_failure(self, provider: str) -> None:
         """One line per failing upstream, not one per query.
@@ -275,15 +374,36 @@ class DnsChain:
         self._cache[question] = (time.monotonic() + seconds, answer)
 
     def _ask(self, provider: str, packet: bytes) -> bytes | None:
+        """Ask one provider. A channel that will not open is a different failure
+        from a slow answer, and only the first one cools the provider down."""
         host, _, port_text = provider.partition(":")
         port = int(port_text) if port_text else DOT_PORT
+        try:
+            connection = self._connection(host, port)
+        except (OSError, ssl.SSLError) as exc:
+            # No channel at all: the upstream is absent, not slow.
+            self._drop(host, port, exc)
+            self._cool_down(provider)
+            return None
         for _ in range(2):
             try:
-                connection = self._connection(host, port)
                 connection.sendall(len(packet).to_bytes(2, "big") + packet)
-                return _read_message(connection)
+                answer = _read_message(connection)
             except (OSError, ssl.SSLError, ValueError) as exc:
                 self._drop(host, port, exc)
+                # The channel was open, so the upstream is there; a fresh one is
+                # worth one more try, and if that fails to open it is absent.
+                try:
+                    connection = self._connection(host, port)
+                except (OSError, ssl.SSLError) as reopen:
+                    self._drop(host, port, reopen)
+                    self._cool_down(provider)
+                    return None
+                continue
+            if answer is None:
+                self._note_failure(provider)
+            return answer
+        self._note_failure(provider)
         return None
 
     def _connection(self, host: str, port: int) -> ssl.SSLSocket:
