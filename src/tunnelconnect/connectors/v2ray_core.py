@@ -348,7 +348,11 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
     if not isinstance(preserved_outbounds, list) or not preserved_outbounds:
         config["outbounds"] = [{**_build_outbound(profile), "streamSettings": _build_stream_settings(profile)}]
     else:
-        selected_tag = "tunnelconnect-selected"
+        #: Only invented when the config's own outbound carries no tag. Renaming
+        #: an outbound that has one used to be harmless-looking, because the
+        #: rules that named it were rewritten; anything else that names tags -
+        #: an xray balancer's selector, for one - silently lost its target.
+        invented_tag = "tunnelconnect-selected"
         selected_index = next(
             (index for index, outbound in enumerate(preserved_outbounds) if outbound == profile.outbound),
             None,
@@ -356,6 +360,7 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
         if selected_index is not None and isinstance(preserved_outbounds[selected_index], dict):
             selected = dict(preserved_outbounds[selected_index])
             original_tag = selected.get("tag") if isinstance(selected.get("tag"), str) else None
+            selected_tag = original_tag or invented_tag
             selected["tag"] = selected_tag
             selected["streamSettings"] = _build_stream_settings(profile)
             config["outbounds"] = [selected] + [
