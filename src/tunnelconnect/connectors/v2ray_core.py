@@ -133,6 +133,10 @@ class _TlsLayer:
     name: str
     alpn: tuple[str, ...]
     verify: bool
+    #: Whether the config named its own ALPN or the transport defaulted it. The
+    #: core sends what the config wrote, so a defaulted list is ours to widen and
+    #: a written one is not.
+    alpn_from_config: bool = False
     reality: bool = False
     #: The config's own uTLS fingerprint, or "" when it names none. The core
     #: presents it; Python's OpenSSL ClientHello does not, so a server or
@@ -161,6 +165,11 @@ def _tls_layer(profile: ConnectionProfile) -> _TlsLayer | None:
     certificate check it asked for. Reality and a uTLS fingerprint are recorded
     rather than reproduced: this probe cannot present either, and a refusal of
     something the core would not have sent is not evidence about the config.
+
+    An ALPN the config wrote is kept as written: the core sends that list and
+    nothing else, so a probe that widened it would pass a config the core fails.
+    A list defaulted from the transport is ours, and is widened when a server
+    accepts nothing in it.
     """
     try:
         stream = _build_stream_settings(profile)
@@ -185,6 +194,7 @@ def _tls_layer(profile: ConnectionProfile) -> _TlsLayer | None:
         or ""
     ).strip()
     alpn = [str(item) for item in (tls_settings.get("alpn") or []) if str(item).strip()]
+    named_alpn = bool(alpn)
     network = str(stream.get("network") or profile.network or "tcp").strip().lower()
     if not alpn and network in _H2_TRANSPORTS:
         alpn = ["h2"]
@@ -194,6 +204,7 @@ def _tls_layer(profile: ConnectionProfile) -> _TlsLayer | None:
         name=name,
         alpn=tuple(alpn),
         verify=not reality and not no_verification,
+        alpn_from_config=named_alpn,
         reality=reality,
         fingerprint=fingerprint,
     )
@@ -1203,7 +1214,11 @@ class V2RayCoreConnector(BaseConnector):
                         "verdict on the config"
                     )
                     return None
-                if _is_no_protocol(exc) and layer.alpn != _WIDENED_ALPN:
+                if (
+                    _is_no_protocol(exc)
+                    and not layer.alpn_from_config
+                    and layer.alpn != _WIDENED_ALPN
+                ):
                     offered = "/".join(layer.alpn) or "none"
                     self.log(
                         f"the server accepted none of the protocols offered ({offered}); asking "
