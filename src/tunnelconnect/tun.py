@@ -59,6 +59,27 @@ _INTERFACE_GONE_TIMEOUT_SECONDS = 5.0
 _IP_COMMAND_TIMEOUT_SECONDS = 5.0
 _LOG_TAIL_LINES = 20
 
+#: sing-box writes one line per failed lookup, so a tunnel whose upstreams are
+#: not answering fills the log with the same sentence hundreds of times before
+#: anything else can be read. Those lines are folded into a state line, the way
+#: the DNS chain's own "could not be reached" lines already are: the burst is
+#: said once, with a count, and every raw line still goes to the diagnostics
+#: tail, so nothing is lost when the tunnel fails and the tail is dumped.
+_DNS_FAILURE_LINE = re.compile(
+    r"\bdns: exchange failed for (?P<name>\S+?)\.?\s+IN\s+(?P<type>[A-Z0-9]+)\s*:?\s*(?P<reason>.*)$"
+)
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+#: How long the burst has to stop before its count is said, and the longest a
+#: burst that never stops is held back. Short enough to land next to the lines
+#: that explain it, long enough to cover the whole burst.
+_DNS_STATE_SETTLE_SECONDS = 1.5
+_DNS_STATE_WINDOW_SECONDS = 10.0
+
+#: The levels at which sing-box's per-query lines are folded. A config that asks
+#: for debug or info asked for the detail, and gets every line it asked for.
+_QUIET_CORE_LEVELS = frozenset({"warn", "warning", "error", "fatal", "panic", ""})
+
 _PR_SET_PDEATHSIG = 1
 
 
@@ -791,6 +812,109 @@ def _child_spawner() -> _ChildSpawner:
         return _spawner
 
 
+class _DnsNoise:
+    """Fold sing-box's per-query DNS failures into one state line per burst.
+
+    A line per query is not more information: every one of them is the same
+    answer to the same question, and a hundred of them push the line that says
+    why out of the log. What the reader needs is the count, the names, and the
+    reason - and a warning when the chain does not explain them, because then
+    the core's own DNS is failing rather than reporting a known outage.
+
+    The level is the TUN config's own: a config that asks for debug or info
+    asked for the detail, so nothing is folded there.
+    """
+
+    def __init__(
+        self,
+        *,
+        level: str = "",
+        settle: float = _DNS_STATE_SETTLE_SECONDS,
+        window: float = _DNS_STATE_WINDOW_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        upstream_reachable: Callable[[], bool] | None = None,
+    ) -> None:
+        self.level = (level or "").strip().lower()
+        self.settle = max(0.0, settle)
+        self.window = max(1.0, window)
+        self._clock = clock
+        self._reachable = upstream_reachable or (lambda: None)
+        self._pending: dict[tuple[str, str], int] = {}
+        self._reasons: collections.Counter[str] = collections.Counter()
+        self._since: float | None = None
+        self._last_failure = 0.0
+
+    @property
+    def quiet(self) -> bool:
+        return self.level in _QUIET_CORE_LEVELS
+
+    def feed(self, text: str) -> list[str]:
+        """The lines to log for this one line of core output."""
+        if not self.quiet:
+            return [text]
+        match = _DNS_FAILURE_LINE.search(_ANSI_ESCAPE.sub("", text))
+        if match is None:
+            return [text]
+        now = self._clock()
+        if self._since is None:
+            self._since = now
+        key = (match.group("name"), match.group("type"))
+        self._pending[key] = self._pending.get(key, 0) + 1
+        reason = match.group("reason").strip()
+        if reason:
+            self._reasons[reason] += 1
+        self._last_failure = now
+        return self.settled()
+
+    def settled(self) -> list[str]:
+        """The state line for a burst that has stopped, or for one that will not."""
+        if not self._pending:
+            return []
+        now = self._clock()
+        idle = now - self._last_failure
+        if idle >= self.settle or (self._since is not None and now - self._since >= self.window):
+            return [self._state_line(final=False)]
+        return []
+
+    def flush(self) -> list[str]:
+        """Whatever is still folded, said once as a total (at teardown)."""
+        if not self._pending:
+            return []
+        return [self._state_line(final=True)]
+
+    def _state_line(self, *, final: bool) -> str:
+        pending, self._pending = self._pending, {}
+        reasons, self._reasons = self._reasons, collections.Counter()
+        self._since = None
+        total = sum(pending.values())
+        names = sorted({name for name, _type in pending})
+        shown = ", ".join(names[:3])
+        if len(names) > 3:
+            shown += f" and {len(names) - 3} more"
+        lookups = f"{total} lookup" + ("" if total == 1 else "s")
+        reason = ""
+        for text, _count in reasons.most_common():
+            if "cancel" in text.lower():
+                # A lookup cut short by the tunnel stopping is not a failure to
+                # report; it is what teardown looks like.
+                continue
+            reason = text
+            break
+        if not reason:
+            reason = "cut short when the tunnel stopped"
+        if final:
+            head = f"dns: sing-box failed {lookups} for {shown} while the tunnel was up"
+        else:
+            head = f"dns: sing-box failed {lookups} for {shown} in the last {self.window:.0f}s"
+        line = f"{head}: {reason}"
+        reachable = self._reachable()
+        if reachable is False:
+            line += "; the chain has no reachable upstream, so this is that outage counted once"
+        elif reachable is True:
+            line += "; the chain has a reachable upstream, so this is sing-box's own failure"
+        return line
+
+
 class TunBridge:
     """Run sing-box with a TUN inbound chained to a local SOCKS5 proxy."""
 
@@ -840,6 +964,16 @@ class TunBridge:
         self._config_path: Path | None = None
         self._reader: threading.Thread | None = None
         self._recent: collections.deque[str] = collections.deque(maxlen=_LOG_TAIL_LINES)
+        #: The TUN config's own log level decides whether sing-box's per-query
+        #: lines are folded into a state line; see _DnsNoise.
+        self._log_level = ""
+        self._dns_noise = _DnsNoise(upstream_reachable=self._chain_reachable)
+        self._log_stop = threading.Event()
+        self._log_ticker: threading.Thread | None = None
+
+    def _chain_reachable(self) -> bool | None:
+        chain = self._dns_chain
+        return None if chain is None else chain.upstream_reachable
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -878,6 +1012,11 @@ class TunBridge:
         if self._process.stdout is not None:
             self._reader = threading.Thread(target=self._read_output, daemon=True, name="tunnelconnect-tun-log")
             self._reader.start()
+        self._log_stop.clear()
+        self._log_ticker = threading.Thread(
+            target=self._drain_dns_state, daemon=True, name="tunnelconnect-tun-dns"
+        )
+        self._log_ticker.start()
 
         ready, detail = self._wait_until_ready()
         if not ready:
@@ -929,6 +1068,8 @@ class TunBridge:
                 self._check_config(binary)
                 if index:
                     self._on_log(f"TUN: this sing-box wanted the {version} config shape; using it")
+                log_block = candidate.get("log") if isinstance(candidate.get("log"), dict) else {}
+                self._dns_noise.level = str(log_block.get("level") or "")
                 return candidate
             except TunError as exc:
                 last_error = exc
@@ -1081,12 +1222,21 @@ class TunBridge:
             return
         for line in process.stdout:
             text = line.rstrip()
+            # The tail keeps every raw line, folded or not: it is what a failed
+            # start or a crash is explained with.
             self._recent.append(text)
-            self._on_log(f"TUN: {text}")
+            for line_to_log in self._dns_noise.feed(text):
+                self._on_log(f"TUN: {line_to_log}")
+
+    def _drain_dns_state(self) -> None:
+        """Say the folded DNS state when a burst stops, even if nothing follows it."""
+        while not self._log_stop.wait(0.5):
+            for line in self._dns_noise.settled():
+                self._on_log(f"TUN: {line}")
 
     def stop(self) -> None:
         """Stop sing-box and wait until the interface is really gone."""
-        chain, self._dns_chain = self._dns_chain, None
+        chain = self._dns_chain
         if chain is not None:
             chain.stop()
         self._remove_endpoint_routes()
@@ -1100,6 +1250,12 @@ class TunBridge:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        self._log_stop.set()
+        if self._reader is not None:
+            self._reader.join(timeout=1.0)
+        for line in self._dns_noise.flush():
+            self._on_log(f"TUN: {line}")
+        self._dns_chain = None
         if not wait_interface_gone(self.interface):
             self._on_log(f"TUN: {self.interface} is still present after sing-box exited")
         if self._config_path is not None:
