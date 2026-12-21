@@ -43,6 +43,10 @@ from tunnelconnect.exceptions import ConnectorError, MissingRuntimeError, Perman
 from tunnelconnect import bundled
 from tunnelconnect.profile import ConnectionKind, ConnectionProfile
 
+#: The log levels xray and v2ray accept. A config's own choice is kept when it
+#: names one of these, and only the paths are replaced.
+_LOG_LEVELS = frozenset({"debug", "info", "warning", "error", "none"})
+
 _STARTUP_GRACE_SECONDS = 1.5
 _PREFLIGHT_TIMEOUT_SECONDS = 30.0
 _PROCESS_STOP_TIMEOUT_SECONDS = 5.0
@@ -340,7 +344,15 @@ def build_core_config(profile: ConnectionProfile, *, local_port: int,
         notes.append(
             "replaced the profile's log block: a config does not choose where the core writes"
         )
-    config["log"] = {"loglevel": "warning"}
+    # The paths are ours to remove; the level is the config's to choose. A
+    # profile asking for "info" or "debug" was getting "warning", which is the
+    # same failure as dropping the paths with better manners.
+    level = "warning"
+    if isinstance(inherited_log, dict):
+        chosen = str(inherited_log.get("loglevel") or "").strip().lower()
+        if chosen in _LOG_LEVELS:
+            level = chosen
+    config["log"] = {"loglevel": level}
     config["inbounds"] = [
         {
             "listen": "127.0.0.1",
