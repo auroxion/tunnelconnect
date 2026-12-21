@@ -21,7 +21,9 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from tunnelconnect import bundled, winproc
+from tunnelconnect import bundled
+from tunnelconnect import winproc
+from tunnelconnect.dns_chain import DEFAULT_PROVIDERS, DnsChain
 
 TUN_INTERFACE = "tunnelconnect0"
 TUN_ADDRESS = "172.19.0.1/30"
@@ -119,6 +121,7 @@ def build_tun_config(
     sing_box_version: tuple[int, int, int] | None = None,
     exclude_addresses: Sequence[str] = (),
     interface_name: str = TUN_INTERFACE,
+    dns_port: int = 0,
 ) -> dict[str, object]:
     """Build the sing-box TUN configuration without starting a process.
 
@@ -193,8 +196,18 @@ def build_tun_config(
             outbounds.append({"type": "block", "tag": "block-out"})
             rules.append({"network": "udp", "outbound": "block-out"})
 
-    if typed_dns:
+    if dns_port:
+        # The app's own chain answers on loopback and tries resolvers in order.
+        # sing-box takes one upstream and has no fallback of its own, so a single
+        # DoH provider used to decide whether a working tunnel could resolve.
         dns_server: dict[str, object] = {
+            "type": "udp",
+            "tag": "proxy-dns",
+            "server": "127.0.0.1",
+            "server_port": dns_port,
+        }
+    elif typed_dns:
+        dns_server = {
             "type": "https",
             "tag": "proxy-dns",
             "server": _DNS_SERVER_HOST,
@@ -703,11 +716,14 @@ class TunBridge:
         on_log: Callable[[str], None],
         upstream_supports_udp: bool = True,
         exclude_addresses: Sequence[str] = (),
+        dns_server: str = "",
     ) -> None:
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.upstream_supports_udp = upstream_supports_udp
         self.exclude_addresses = tuple(exclude_addresses)
+        self.dns_server = dns_server.strip()
+        self._dns_chain: DnsChain | None = None
         self.interface = TUN_INTERFACE
         self._on_log = on_log
         self._process: subprocess.Popen[str] | None = None
@@ -727,6 +743,18 @@ class TunBridge:
         binary = bundled.core_binary("sing-box")
         assert binary is not None
 
+        # The chain comes up before the config is built: the config names its
+        # port. A profile that carries its own resolver goes first, so a config
+        # written for one server keeps working.
+        providers = ([self.dns_server] if self.dns_server else []) + list(DEFAULT_PROVIDERS)
+        self._dns_chain = DnsChain(
+            socks_host=self.upstream_host,
+            socks_port=self.upstream_port,
+            providers=providers,
+            on_log=self._on_log,
+        )
+        self._dns_chain.start()
+
         self._prepare_config(binary)
 
         try:
@@ -743,6 +771,9 @@ class TunBridge:
         if not ready:
             self.stop()
             raise TunError(detail)
+
+    def _dns_chain_port(self) -> int:
+        return self._dns_chain.port if self._dns_chain is not None else 0
 
     def _prepare_config(self, binary: str) -> dict[str, object]:
         """Build the config, validate it, and adapt the DNS block if the core wants the other shape.
@@ -770,6 +801,7 @@ class TunBridge:
                 upstream_supports_udp=self.upstream_supports_udp,
                 sing_box_version=version,
                 exclude_addresses=self.exclude_addresses,
+                dns_port=self._dns_chain_port(),
             )
             self._write_config(candidate)
             try:
@@ -850,6 +882,9 @@ class TunBridge:
 
     def stop(self) -> None:
         """Stop sing-box and wait until the interface is really gone."""
+        chain, self._dns_chain = self._dns_chain, None
+        if chain is not None:
+            chain.stop()
         process = self._process
         self._process = None
         if process is not None and process.poll() is None:

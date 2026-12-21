@@ -1,0 +1,299 @@
+"""Answer DNS inside the tunnel, with an ordered chain of resolvers.
+
+sing-box takes one DNS upstream and has no fallback of its own, so a single
+provider decided whether a working tunnel could resolve anything: a far end that
+cannot reach Cloudflare made every lookup fail, and each lookup opened a fresh
+connection to it. This is the chain sing-box lacks: a loopback DNS server that
+tries resolvers in order, keeps each connection open, and caches answers.
+
+Every upstream connection is dialled through the tunnel's own local SOCKS proxy,
+so no lookup ever leaves the machine outside the tunnel.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import socket
+import ssl
+import struct
+import threading
+import time
+from collections.abc import Callable, Sequence
+
+#: Resolvers tried in order, after any the profile itself names. Each speaks
+#: DNS over TLS on 853: one connection carries many queries, which is what stops
+#: a connection per lookup.
+DEFAULT_PROVIDERS: tuple[str, ...] = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
+
+#: DNS over TLS.
+DOT_PORT = 853
+
+#: Answers are kept at most this long, and never longer than their own TTL.
+MAX_CACHE_SECONDS = 600.0
+MIN_CACHE_SECONDS = 30.0
+
+_QUERY_TIMEOUT = 4.0
+
+
+def parse_question(packet: bytes) -> tuple[str, int] | None:
+    """Return (lower-case name, qtype) for a one-question DNS message."""
+    if len(packet) < 12:
+        return None
+    qdcount = int.from_bytes(packet[4:6], "big")
+    if qdcount != 1:
+        return None
+    offset = 12
+    labels: list[str] = []
+    while offset < len(packet):
+        length = packet[offset]
+        if length == 0:
+            offset += 1
+            break
+        if length & 0xC0:
+            return None
+        label = packet[offset + 1:offset + 1 + length]
+        labels.append(label.decode("ascii", "replace").lower())
+        offset += 1 + length
+    if offset + 4 > len(packet):
+        return None
+    qtype = int.from_bytes(packet[offset:offset + 2], "big")
+    return ".".join(labels).lower(), qtype
+
+
+def _skip_name(packet: bytes, offset: int) -> int:
+    while offset < len(packet):
+        length = packet[offset]
+        if length == 0:
+            return offset + 1
+        if length & 0xC0:
+            return offset + 2
+        offset += 1 + length
+    return offset
+
+
+def answer_ttl(packet: bytes) -> float | None:
+    """The shortest TTL in the answer section, or None when there is none."""
+    if len(packet) < 12:
+        return None
+    qdcount = int.from_bytes(packet[4:6], "big")
+    ancount = int.from_bytes(packet[6:8], "big")
+    offset = 12
+    for _ in range(qdcount):
+        offset = _skip_name(packet, offset) + 4
+    ttl: int | None = None
+    for _ in range(ancount):
+        offset = _skip_name(packet, offset)
+        if offset + 10 > len(packet):
+            break
+        record_ttl = int.from_bytes(packet[offset + 4:offset + 8], "big")
+        rdlength = int.from_bytes(packet[offset + 8:offset + 10], "big")
+        ttl = record_ttl if ttl is None else min(ttl, record_ttl)
+        offset += 10 + rdlength
+    return None if ttl is None else float(ttl)
+
+
+def _socks_connect(socks_host: str, socks_port: int, host: str, port: int, timeout: float) -> socket.socket:
+    """Open a TCP stream to host:port through the tunnel's local SOCKS5 proxy."""
+    sock = socket.create_connection((socks_host, socks_port), timeout=timeout)
+    try:
+        sock.sendall(b"\x05\x01\x00")
+        if sock.recv(2) != b"\x05\x00":
+            raise OSError("local SOCKS proxy rejected no-auth")
+        try:
+            address = socket.inet_aton(host)
+            request = b"\x05\x01\x00\x01" + address
+        except OSError:
+            name = host.encode("idna")
+            request = b"\x05\x01\x00\x03" + bytes([len(name)]) + name
+        sock.sendall(request + struct.pack("!H", port))
+        reply = sock.recv(4)
+        if len(reply) < 4 or reply[1] != 0:
+            code = reply[1] if len(reply) > 1 else "?"
+            raise OSError(f"local SOCKS proxy refused {host}:{port} (code {code})")
+        kind = reply[3]
+        if kind == 1:
+            sock.recv(4)
+        elif kind == 3:
+            length = sock.recv(1)
+            sock.recv(length[0] if length else 0)
+        elif kind == 4:
+            sock.recv(16)
+        sock.recv(2)
+        return sock
+    except BaseException:
+        sock.close()
+        raise
+
+
+class DnsChain:
+    """A loopback DNS server that tries an ordered list of resolvers."""
+
+    def __init__(
+        self,
+        *,
+        socks_host: str,
+        socks_port: int,
+        providers: Sequence[str] = (),
+        on_log: Callable[[str], None] | None = None,
+        timeout: float = _QUERY_TIMEOUT,
+    ) -> None:
+        self.socks_host = socks_host
+        self.socks_port = int(socks_port)
+        self.providers = [item for item in providers if item] or list(DEFAULT_PROVIDERS)
+        self.timeout = timeout
+        self._on_log = on_log or (lambda line: None)
+        self._socket: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._cache: dict[tuple[str, int], tuple[float, bytes]] = {}
+        self._connections: dict[str, socket.socket] = {}
+        self.port = 0
+
+    # -- lifecycle -----------------------------------------------------------
+
+    def start(self) -> int:
+        """Bind a loopback port and serve until stop(). Returns the port."""
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.bind(("127.0.0.1", 0))
+        self._socket = sock
+        self.port = sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True, name="tunnelconnect-dns-chain")
+        self._thread.start()
+        self._on_log(f"dns: answering through {', '.join(self.providers)} in that order, inside the tunnel")
+        return self.port
+
+    def stop(self) -> None:
+        self._stop.set()
+        sock, self._socket = self._socket, None
+        if sock is not None:
+            with contextlib.suppress(OSError):
+                sock.close()
+        with self._lock:
+            for connection in self._connections.values():
+                with contextlib.suppress(Exception):
+                    connection.close()
+            self._connections.clear()
+        self._cache.clear()
+
+    # -- serving -------------------------------------------------------------
+
+    def _serve(self) -> None:
+        sock = self._socket
+        assert sock is not None
+        while not self._stop.is_set():
+            try:
+                packet, peer = sock.recvfrom(4096)
+            except OSError:
+                break
+            threading.Thread(target=self._answer, args=(packet, peer), daemon=True).start()
+
+    def _answer(self, packet: bytes, peer: tuple[str, int]) -> None:
+        sock = self._socket
+        if sock is None:
+            return
+        reply = self.resolve(packet)
+        if reply is None:
+            # Say so rather than staying silent: a silent server makes every
+            # application wait for its own timeout.
+            reply = _servfail(packet)
+        with contextlib.suppress(OSError):
+            sock.sendto(reply, peer)
+
+    def resolve(self, packet: bytes) -> bytes | None:
+        """Answer one query, from the cache or from the first resolver that replies."""
+        question = parse_question(packet)
+        if question is None:
+            return None
+        cached = self._cache.get(question)
+        if cached is not None and cached[0] > time.monotonic():
+            return _with_id(cached[1], packet[:2])
+        for provider in self.providers:
+            answer = self._ask(provider, packet)
+            if answer is None:
+                self._on_log(f"dns: {provider} did not answer; trying the next resolver")
+                continue
+            self._remember(question, answer)
+            return answer
+        return None
+
+    def _remember(self, question: tuple[str, int], answer: bytes) -> None:
+        ttl = answer_ttl(answer)
+        seconds = MAX_CACHE_SECONDS if ttl is None else min(MAX_CACHE_SECONDS, max(MIN_CACHE_SECONDS, ttl))
+        if len(self._cache) > 512:
+            self._cache.clear()
+        self._cache[question] = (time.monotonic() + seconds, answer)
+
+    def _ask(self, provider: str, packet: bytes) -> bytes | None:
+        host, _, port_text = provider.partition(":")
+        port = int(port_text) if port_text else DOT_PORT
+        for _ in range(2):
+            try:
+                connection = self._connection(host, port)
+                connection.sendall(len(packet).to_bytes(2, "big") + packet)
+                return _read_message(connection)
+            except (OSError, ssl.SSLError, ValueError) as exc:
+                self._drop(host, port, exc)
+        return None
+
+    def _connection(self, host: str, port: int) -> ssl.SSLSocket:
+        key = f"{host}:{port}"
+        with self._lock:
+            existing = self._connections.get(key)
+        if existing is not None:
+            return existing
+        raw = _socks_connect(self.socks_host, self.socks_port, host, port, self.timeout)
+        context = ssl.create_default_context()
+        wrapped = context.wrap_socket(raw, server_hostname=host)
+        wrapped.settimeout(self.timeout)
+        with self._lock:
+            self._connections[key] = wrapped
+        return wrapped
+
+    def _drop(self, host: str, port: int, exc: BaseException) -> None:
+        key = f"{host}:{port}"
+        with self._lock:
+            connection = self._connections.pop(key, None)
+        if connection is not None:
+            with contextlib.suppress(Exception):
+                connection.close()
+            self._on_log(f"dns: {key} connection dropped ({exc})")
+
+
+def _read_message(connection: socket.socket) -> bytes | None:
+    header = _recv_exact(connection, 2)
+    if header is None:
+        return None
+    length = int.from_bytes(header, "big")
+    if not 12 <= length <= 4096:
+        raise ValueError(f"implausible DNS message length {length}")
+    return _recv_exact(connection, length)
+
+
+def _recv_exact(connection: socket.socket, count: int) -> bytes | None:
+    chunks = b""
+    while len(chunks) < count:
+        chunk = connection.recv(count - len(chunks))
+        if not chunk:
+            return None
+        chunks += chunk
+    return chunks
+
+
+def _with_id(packet: bytes, identifier: bytes) -> bytes:
+    return identifier + packet[2:]
+
+
+def _servfail(packet: bytes) -> bytes:
+    """A well-formed SERVFAIL for a query nothing answered."""
+    if len(packet) < 12:
+        return b""
+    header = packet[:2] + bytes([0x81, 0x82]) + packet[4:6] + bytes(6)
+    question = parse_question(packet)
+    if question is None:
+        return header
+    offset = 12
+    while offset < len(packet) and packet[offset]:
+        offset += 1 + packet[offset]
+    offset += 5
+    return header + packet[12:offset]
