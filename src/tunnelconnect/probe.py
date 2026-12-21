@@ -90,7 +90,6 @@ def probe_profile(profile: ConnectionProfile, *, timeout: float = DEFAULT_TIMEOU
     if ping.ping(host, port, timeout=min(3.0, timeout)) is None:
         return _fail("no answer", f"{host}:{port} did not accept a TCP connection.")
 
-    kind = profile.kind
     if kind is ConnectionKind.SSH_PAYLOAD:
         return _probe_ssh(profile, timeout=timeout)
     if kind in (ConnectionKind.VMESS, ConnectionKind.VLESS, ConnectionKind.TROJAN):
@@ -127,7 +126,12 @@ def _probe_ssh(profile: ConnectionProfile, *, timeout: float) -> ProbeResult:
             return _fail("no usable key", message.split(":", 2)[-1].strip()[:200])
         return _fail("login refused", message.split(":", 2)[-1].strip()[:200])
     except paramiko.SSHException as exc:
-        return _fail("protocol error", f"The server answered, but the SSH exchange failed: {exc}")
+        text = str(exc)
+        if "authentication" in text.lower():
+            # Some servers report a rejected login as a plain SSH error rather
+            # than an AuthenticationException. It is still a rejected login.
+            return _fail("login refused", f"The server rejected this profile's credentials ({text}).")
+        return _fail("protocol error", f"The server answered, but the SSH exchange failed: {text}")
     except (OSError, socket.timeout):
         return _fail("timed out", "The server stopped answering during the SSH exchange.")
     finally:
