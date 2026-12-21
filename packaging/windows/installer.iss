@@ -46,34 +46,27 @@ Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: 
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Registry]
-; Config files open in this app. A double-click, or "Open with" on a .tls, .hc
-; or .npvt file, starts TunnelConnect with the file as its only argument; the
-; app imports it and says so on screen if it cannot. Nothing here is specific
-; to one format: the same ProgID covers every type below.
+; Config files are offered to this app, not taken from anyone. A double-click on
+; a type this app owns starts it with the file as its only argument; for every
+; other type it only appears in "Open with", so an app the person already uses
+; for .hc or .tls keeps it. Nothing here sets a default value on an extension:
+; that would make TunnelConnect the handler for every account on the machine,
+; which is exactly what the Linux side refuses to do as well.
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect configuration"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config"; ValueType: string; ValueName: "FriendlyTypeName"; ValueData: "TunnelConnect configuration"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\TunnelConnect.Config\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: uninsdeletekey
 
-; The extensions the codec reads from a real client export, set as ours by
-; default and offered in "Open with" even when another app already owns them.
-Root: HKA; Subkey: "Software\Classes\.tls"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
+; The extensions the codec reads from a real client export, offered in "Open
+; with" only. The default handler for each of them is left to whoever owns it.
 Root: HKA; Subkey: "Software\Classes\.tls\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.ehi"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.ehi\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.hc"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.hc\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.npvt"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.npvt\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.npvs"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.npvs\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.npv4"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.npv4\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.hat"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.hat\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.ha"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.ha\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
-Root: HKA; Subkey: "Software\Classes\.slip"; ValueType: string; ValueName: ""; ValueData: "TunnelConnect.Config"; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.slip\OpenWithProgids"; ValueType: none; ValueName: "TunnelConnect.Config"; Flags: uninsdeletevalue
 
 ; The app itself, so it is listed under "Open with" for those types before it
