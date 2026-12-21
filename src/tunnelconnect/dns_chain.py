@@ -37,6 +37,17 @@ DOT_PORT = 853
 DOH_PORT = 443
 DOH_PATH = "/dns-query"
 
+#: Providers whose DoH endpoint cannot be used by this client: Quad9 answers an
+#: HTTP/1.1 request on 9.9.9.9 with "505 HTTP Version Not Supported" and wants
+#: HTTP/2, which this client does not speak. Its DoT is unaffected, so it stays
+#: a provider - it is only not offered a transport that cannot answer.
+_NO_DOH = frozenset({"9.9.9.9"})
+
+#: How often the serving loop looks up from the socket to see whether it was
+#: stopped. Short enough that a stopped chain releases its port at once, long
+#: enough that it costs nothing while it runs.
+_SERVE_POLL_SECONDS = 0.25
+
 
 def _dot_port(provider: str) -> int:
     """The port this provider is asked on over DoT: its own, or 853."""
@@ -214,6 +225,11 @@ class DnsChain:
         """Bind a loopback port and serve until stop(). Returns the port."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.bind(("127.0.0.1", 0))
+        # A timeout, so the serving thread notices stop(): a thread blocked in
+        # recvfrom holds a reference to the socket, and closing it from another
+        # thread leaves the port bound until that call returns. A helper that
+        # reconnects would leave one of each behind per attempt.
+        sock.settimeout(_SERVE_POLL_SECONDS)
         self._socket = sock
         self.port = sock.getsockname()[1]
         self._thread = threading.Thread(target=self._serve, daemon=True, name="tunnelconnect-dns-chain")
@@ -242,6 +258,8 @@ class DnsChain:
         while not self._stop.is_set():
             try:
                 packet, peer = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
             except OSError:
                 break
             threading.Thread(target=self._answer, args=(packet, peer), daemon=True).start()
@@ -322,7 +340,9 @@ class DnsChain:
             return None
         return min(cooling, key=lambda item: self._cooldown.get(item, 0.0))
 
-    def _cool_down(self, provider: str, *, both: bool = False, how: str = "") -> None:
+    def _cool_down(
+        self, provider: str, *, both: bool = False, how: str = "", no_doh: bool = False
+    ) -> None:
         """Leave a provider whose channel would not open alone for a while."""
         # Said once per outage, not once per failure: the counter below is the
         # per-lookup count, and a silent DoT exchange has already bumped it.
@@ -335,7 +355,16 @@ class DnsChain:
         self._failures[provider] = count
         if first:
             dot = f"DoT ({_dot_port(provider)})"
-            if how == "silent":
+            if no_doh:
+                # Said plainly: this provider was not tried over DoH and failed,
+                # it was never offered DoH at all. A reader deciding whether the
+                # chain tried everything needs the difference.
+                self._on_log(
+                    f"dns: {provider} could not be used over {dot}, and its DoH endpoint needs "
+                    f"HTTP/2, which this client does not speak, so it is tried over DoT only; "
+                    f"leaving it alone for {length:.0f}s and trying the next resolver"
+                )
+            elif how == "silent":
                 # The port answered the connection and then said nothing: worth
                 # saying, because it is a different network problem from a block.
                 reached = f"on {dot}, which opened but did not answer, or over DoH ({DOH_PORT})"
@@ -435,6 +464,9 @@ class DnsChain:
         answer, how = self._ask_dot(provider, packet)
         if answer is not None:
             return answer
+        if provider.partition(":")[0].strip() in _NO_DOH:
+            self._cool_down(provider, how=how, no_doh=True)
+            return None
         answer, _doh_unreachable = self._ask_doh(provider, packet)
         if answer is not None:
             self._transport[provider] = "doh"
