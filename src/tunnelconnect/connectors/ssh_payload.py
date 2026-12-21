@@ -7,6 +7,7 @@ import ipaddress
 import re
 import json
 import os
+import shlex
 import shutil
 import socket
 import ssl
@@ -756,7 +757,14 @@ class SshPayloadConnector(BaseConnector):
         helper = self.profile.extra.get("udp_helper_command") if isinstance(self.profile.extra, dict) else None
         if not helper or self._transport is None or not self._transport.is_active():
             raise ChannelOpenError("SSH UDP forwarding requires an active remote UDP helper command")
-        command = str(helper).format(host=dest_host, port=dest_port)
+        # The host arrives from whatever local program is using the SOCKS proxy,
+        # and this string becomes a command that runs on the server. It is
+        # quoted here as well as validated at the SOCKS parser: the parser is
+        # the boundary, and this is the one place the value is turned into a
+        # command line.
+        command = str(helper).format(
+            host=shlex.quote(str(dest_host)), port=shlex.quote(str(dest_port))
+        )
         channel = self._transport.open_session()
         channel.exec_command(command)
         frame = struct.pack("!H", len(payload)) + payload

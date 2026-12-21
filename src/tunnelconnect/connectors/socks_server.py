@@ -16,7 +16,9 @@ satisfy that interface, so the same relay loop drives either.
 from __future__ import annotations
 
 import contextlib
+import ipaddress
 import logging
+import re
 import selectors
 import socket
 import struct
@@ -41,6 +43,44 @@ _REPLY_COMMAND_NOT_SUPPORTED = 0x07
 
 _RELAY_CHUNK_SIZE = 65536
 _HANDSHAKE_TIMEOUT_SECONDS = 10.0
+
+#: One label of a DNS name: a letter or digit at each end, up to 63 of them.
+#: Underscores are allowed because real host names in this app's own ecosystem
+#: carry them; every character that means something to a shell, a path or a
+#: command line is not.
+_DNS_LABEL = re.compile(r"^[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?$")
+
+
+def checked_destination_host(host: str) -> str:
+    """The host a SOCKS client asked for, or a refusal.
+
+    A SOCKS5 destination is bytes from whatever local program is using the
+    proxy, and the SSH connector writes it into a command that runs on the far
+    side of the tunnel (``udp_helper_command``). A host is a literal address or
+    a plain name and nothing else, so a semicolon, a space, a quote, a ``$``, a
+    backtick or a newline is refused here, where the bytes are still untrusted,
+    instead of being quoted correctly at one call site and forgotten at the next.
+
+    Raises:
+        ValueError: The destination is not an IP address or a DNS name.
+    """
+    text = str(host or "")
+    if not text:
+        raise ValueError("refusing a SOCKS destination with an empty host")
+    try:
+        ipaddress.ip_address(text)
+        return text
+    except ValueError:
+        pass
+    name = text[:-1] if text.endswith(".") else text
+    if not name or len(name) > 253:
+        raise ValueError(f"refusing a SOCKS destination that is not a DNS name: {text!r}")
+    if not all(_DNS_LABEL.match(label) for label in name.split(".")):
+        raise ValueError(
+            "refusing a SOCKS destination that is not an IP address or a DNS name: "
+            f"{text!r}"
+        )
+    return text
 
 
 class SocketLike(Protocol):
@@ -271,7 +311,13 @@ class Socks5Server:
                 packet, source = udp_sock.recvfrom(65535)
                 if source[0] != client_addr:
                     continue
-                host, port, payload = self._parse_udp_request(packet)
+                try:
+                    host, port, payload = self._parse_udp_request(packet)
+                except ValueError as exc:
+                    # A refused or malformed datagram is dropped, not fatal: one
+                    # bad packet used to end the whole association.
+                    self._on_log(f"SOCKS5 UDP datagram refused: {exc}")
+                    continue
                 try:
                     reply = datagram_opener(host, port, payload)
                 except ChannelOpenError as exc:
@@ -298,7 +344,7 @@ class Socks5Server:
         elif atyp == _ATYP_DOMAIN:
             length = packet[offset]
             offset += 1
-            host = packet[offset : offset + length].decode("ascii")
+            host = checked_destination_host(packet[offset : offset + length].decode("ascii"))
             offset += length
         elif atyp == _ATYP_IPV6:
             host = socket.inet_ntop(socket.AF_INET6, packet[offset : offset + 16])
@@ -323,7 +369,7 @@ class Socks5Server:
             addr = socket.inet_ntoa(_recv_exact(sock, 4))
         elif atyp == _ATYP_DOMAIN:
             length = _recv_exact(sock, 1)[0]
-            addr = _recv_exact(sock, length).decode("ascii", errors="replace")
+            addr = checked_destination_host(_recv_exact(sock, length).decode("ascii", errors="replace"))
         elif atyp == _ATYP_IPV6:
             addr = socket.inet_ntop(socket.AF_INET6, _recv_exact(sock, 16))
         else:
