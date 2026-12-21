@@ -28,6 +28,10 @@ DEFAULT_PROVIDERS: tuple[str, ...] = ("1.1.1.1", "8.8.8.8", "9.9.9.9")
 #: DNS over TLS.
 DOT_PORT = 853
 
+#: How long the tunnel endpoint's own name stays pinned to the address the
+#: system resolver gave for it at connect time.
+BOOTSTRAP_TTL_SECONDS = 60.0
+
 #: Answers are kept at most this long, and never longer than their own TTL.
 MAX_CACHE_SECONDS = 600.0
 MIN_CACHE_SECONDS = 30.0
@@ -147,6 +151,10 @@ class DnsChain:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._cache: dict[tuple[str, int], tuple[float, bytes]] = {}
+        # The tunnel endpoint's own name, answered from here: the core has to
+        # reach the server before any tunnel exists, so that one name cannot go
+        # through the tunnel that is being built.
+        self._bootstrap: dict[str, tuple[float, str]] = {}
         self._connections: dict[str, socket.socket] = {}
         self.port = 0
 
@@ -200,11 +208,20 @@ class DnsChain:
         with contextlib.suppress(OSError):
             sock.sendto(reply, peer)
 
+    def add_bootstrap(self, name: str, address: str, ttl: float = BOOTSTRAP_TTL_SECONDS) -> None:
+        """Pin the tunnel endpoint's own name to the address it resolved to."""
+        key = name.strip().rstrip(".").lower()
+        if key and address:
+            self._bootstrap[key] = (time.monotonic() + ttl, address)
+
     def resolve(self, packet: bytes) -> bytes | None:
         """Answer one query, from the cache or from the first resolver that replies."""
         question = parse_question(packet)
         if question is None:
             return None
+        bootstrap = self._bootstrap.get(question[0])
+        if bootstrap is not None and bootstrap[0] > time.monotonic() and question[1] == 1:
+            return _bootstrap_answer(packet, bootstrap[1])
         cached = self._cache.get(question)
         if cached is not None and cached[0] > time.monotonic():
             return _with_id(cached[1], packet[:2])
@@ -278,6 +295,37 @@ def _recv_exact(connection: socket.socket, count: int) -> bytes | None:
             return None
         chunks += chunk
     return chunks
+
+
+def plain_resolvers(text: str) -> tuple[str, ...]:
+    """The plain addresses in a config's resolver setting, in order.
+
+    Only an address can be handed to the system resolver. A DoH URL or a
+    hostname stays on this chain, which is why it is dropped here rather than
+    passed on.
+    """
+    found: list[str] = []
+    for item in str(text or "").replace(",", " ").replace(";", " ").split():
+        host = item.split("://")[-1].split("/")[0].partition(":")[0]
+        try:
+            socket.inet_aton(host)
+        except OSError:
+            continue
+        if host not in found:
+            found.append(host)
+    return tuple(found)
+
+
+def _bootstrap_answer(packet: bytes, address: str) -> bytes:
+    """An A answer for the endpoint's own name, built without asking anyone."""
+    offset = 12
+    while offset < len(packet) and packet[offset]:
+        offset += 1 + packet[offset]
+    end = offset + 5
+    question = packet[12:end]
+    header = packet[:2] + bytes([0x81, 0x80]) + bytes([0, 1, 0, 1, 0, 0, 0, 0])
+    record = b"\xc0\x0c\x00\x01\x00\x01" + int(BOOTSTRAP_TTL_SECONDS).to_bytes(4, "big") + b"\x00\x04" + socket.inet_aton(address)
+    return header + question + record
 
 
 def _with_id(packet: bytes, identifier: bytes) -> bytes:

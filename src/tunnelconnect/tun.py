@@ -717,12 +717,16 @@ class TunBridge:
         upstream_supports_udp: bool = True,
         exclude_addresses: Sequence[str] = (),
         dns_server: str = "",
+        bootstrap: dict[str, str] | None = None,
     ) -> None:
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.upstream_supports_udp = upstream_supports_udp
         self.exclude_addresses = tuple(exclude_addresses)
         self.dns_server = dns_server.strip()
+        # The tunnel endpoint's own name, already resolved outside the tunnel:
+        # the core needs that name before the tunnel it is building exists.
+        self.bootstrap = dict(bootstrap or {})
         self._dns_chain: DnsChain | None = None
         self.interface = TUN_INTERFACE
         self._on_log = on_log
@@ -754,6 +758,8 @@ class TunBridge:
             on_log=self._on_log,
         )
         self._dns_chain.start()
+        for name, address in self.bootstrap.items():
+            self._dns_chain.add_bootstrap(name, address)
 
         self._prepare_config(binary)
 

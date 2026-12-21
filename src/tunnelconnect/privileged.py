@@ -854,6 +854,7 @@ class _Helper:
                     exclude_addresses=excluded_addresses(job),
                     # A config that names its own resolver keeps it, tried first.
                     dns_server=str(job.get("dns_server") or ""),
+                    bootstrap={str(k): str(v) for k, v in (job.get("bootstrap") or {}).items()},
                 )
                 self._bridge.start()
                 self._running = True
@@ -867,7 +868,10 @@ class _Helper:
             # underneath (resolv.conf, resolvectl, or the adapter's own servers)
             # is the resolver's business, not this helper's.
             self._check_still_wanted()
-            dns_ok, dns_message = resolver.apply(interface)
+            # A config that names plain-address resolvers keeps them; ours is
+            # only the fallback when it names none.
+            wanted = tuple(str(item) for item in (job.get("resolvers") or ()) if str(item).strip())
+            dns_ok, dns_message = resolver.apply(interface, servers=wanted or resolver.PUBLIC_RESOLVERS)
             self.status.log(f"dns: {dns_message}")
             if not dns_ok:
                 raise TunError(

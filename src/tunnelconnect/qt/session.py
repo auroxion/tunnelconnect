@@ -25,7 +25,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from tunnelconnect import bundled, i18n, retry, storage
+from tunnelconnect import bundled, dns_chain, i18n, retry, storage
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
 from tunnelconnect.dependencies import check_profile_dependencies
 from tunnelconnect.health import check_through_tun
@@ -665,6 +665,37 @@ class SessionController(QObject):
 
         threading.Thread(target=worker, daemon=True, name="tunnelconnect-reclaim").start()
 
+    def _endpoint_bootstrap(self, profile: ConnectionProfile) -> dict[str, str]:
+        """Resolve the tunnel endpoint's own name once, before the tunnel exists.
+
+        This is the one lookup that cannot happen inside the tunnel: the core
+        needs the address of the server in order to build the tunnel it would
+        otherwise ask the tunnel to resolve. The answer is pinned in the tunnel's
+        own resolver for that one name, with a short TTL, so the core asking for
+        the server gets it without a round trip through a tunnel that is not up.
+        """
+        name = (profile.connect_host or "").strip()
+        if not name:
+            return {}
+        try:
+            socket.inet_aton(name)
+            return {}
+        except OSError:
+            pass
+        try:
+            answers = socket.getaddrinfo(
+                name, profile.connect_port or 443, family=socket.AF_INET, type=socket.SOCK_STREAM
+            )
+        except OSError as exc:
+            self.log_line(f"dns: the tunnel endpoint {name} did not resolve outside the tunnel: {exc}")
+            return {}
+        address = answers[0][4][0]
+        self.log_line(
+            f"dns: the tunnel endpoint {name} resolves to {address} outside the tunnel; that one lookup is "
+            "the endpoint itself"
+        )
+        return {name: address}
+
     # -- connect / disconnect ------------------------------------------------
 
     def toggle(self) -> None:
@@ -770,6 +801,15 @@ class SessionController(QObject):
             self._privileged.ensure_started()
 
             self._emit(self.stage, full_device_stage())
+            bootstrap = self._endpoint_bootstrap(profile)
+            config_resolvers = dns_chain.plain_resolvers(getattr(profile, "dns_server", ""))
+            if getattr(profile, "dns_server", "") and not config_resolvers:
+                self.log_line(
+                    f"dns: the config's resolver {profile.dns_server} is not a plain address, so it stays on "
+                    "the tunnel's own chain instead of the system resolver"
+                )
+            elif config_resolvers:
+                self.log_line("dns: using the resolver this config names: " + ", ".join(config_resolvers))
             detail = self._privileged.start_tunnel(
                 interface=TUN_INTERFACE,
                 upstream_host=host,
@@ -778,6 +818,8 @@ class SessionController(QObject):
                 endpoints=self._kill_switch_endpoints(profile),
                 generation=session,
                 dns_server=getattr(profile, "dns_server", "") or "",
+                bootstrap=bootstrap,
+                resolvers=config_resolvers,
             )
             if session != self._session:
                 self._privileged.stop_tunnel(generation=session)
