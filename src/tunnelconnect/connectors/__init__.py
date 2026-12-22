@@ -29,6 +29,7 @@ def create_connector(
     on_status: StatusCallback,
     auto_retry: bool = True,
     artifact_dir: Path | None = None,
+    endpoint_address: str = "",
 ) -> BaseConnector:
     """Instantiate the right connector backend for ``profile.kind``.
 
@@ -48,6 +49,7 @@ def create_connector(
         on_status=on_status,
         auto_retry=auto_retry,
         artifact_dir=artifact_dir,
+        endpoint_address=endpoint_address,
     )
 
 

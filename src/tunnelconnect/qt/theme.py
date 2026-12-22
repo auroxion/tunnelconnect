@@ -54,6 +54,10 @@ LILAC = "#C4B5FD"
 MINT = "#4ADE80"
 RED = "#FB7185"
 FAIL_DETAIL = "#F3B4BE"
+#: The tunnel is up and something it needs is not working. Amber on purpose:
+#: neither the green of a healthy tunnel nor the red of one that failed.
+AMBER = "#FBBF24"
+AMBER_HOVER = "#FCD34D"
 FOCUS = "#DCE2FF"
 
 ACCENT_HOVER = "#B9A2FB"

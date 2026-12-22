@@ -159,15 +159,18 @@ def install_tray(app: QApplication, window, controller, bring_to_front) -> QSyst
     window._tray = tray          # keep both alive for as long as the window lives
     window._tray_menu = menu
 
-    def show_state(state: str) -> None:
+    def show_state(state: str, detail: str = "") -> None:
         tray.setIcon(tray_icon(state))
-        tray.setToolTip(tray_tooltip(state))
+        tray.setToolTip(tray_tooltip(state, detail))
 
     controller.stage.connect(lambda _step: show_state("connecting"))
     # A retry looks like connecting in the tray: amber, not red, because the app
     # is still working on it.
     controller.reconnecting.connect(lambda _attempt, _reason: show_state("connecting"))
     controller.connected.connect(lambda _latency: show_state("connected"))
+    # The tunnel is up and the resolver is not: the tray says so, and keeps the
+    # long reason for the tooltip, where someone debugging will look.
+    controller.degraded.connect(lambda reason: show_state("degraded", reason))
     controller.failed.connect(lambda _short, _reason: show_state("failed"))
     controller.ready.connect(lambda _facts: show_state("idle"))
 

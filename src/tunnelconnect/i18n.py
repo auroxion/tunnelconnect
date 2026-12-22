@@ -36,6 +36,7 @@ _current = DEFAULT
 #: English is the source text: an entry is only needed for the others.
 CATALOG: dict[str, dict[str, str]] = {
     "ar": {
+        "TunnelConnect {version} is saved to\n{path}\n\nIt could not be checked against the digest GitHub reports, so it was not opened. Verify it before running it.": "حُفظ TunnelConnect {version} في\n{path}\n\nتعذّر التحقق من مطابقته للبصمة التي يعلنها GitHub، لذلك لم يُفتح. تحقّق منه قبل تشغيله.",
         # the header and the menu
         "Menu": "القائمة",
         "Back": "رجوع",
@@ -66,6 +67,11 @@ CATALOG: dict[str, dict[str, str]] = {
         "Reconnecting": "جارٍ إعادة الاتصال",
         "Still reconnecting": "ما زال يعيد الاتصال",
         "healthy": "سليم",
+        "Tunnel up": "النفق يعمل",
+        "DNS not working": "خدمة الأسماء لا تعمل",
+        "Tunnel up, DNS not working": "النفق يعمل وخدمة الأسماء لا تعمل",
+        "Names are not resolving, so some apps will not load":
+            "لا يمكن تحويل الأسماء إلى عناوين، لذا بعض التطبيقات لن تعمل",
         # the dropdown and the idle line
         "No profile loaded": "لا يوجد إعداد محمّل",
         "Choose a profile": "اختر إعدادًا",
@@ -173,6 +179,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "All files": "كل الملفات",
     },
     "fr": {
+        "TunnelConnect {version} is saved to\n{path}\n\nIt could not be checked against the digest GitHub reports, so it was not opened. Verify it before running it.": "TunnelConnect {version} est enregistré dans\n{path}\n\nIl n'a pas pu être vérifié par rapport à l'empreinte annoncée par GitHub, il n'a donc pas été ouvert. Vérifiez-le avant de l'exécuter.",
         "Menu": "Menu",
         "Back": "Retour",
         "Logs": "Journaux",
@@ -201,6 +208,11 @@ CATALOG: dict[str, dict[str, str]] = {
         "Reconnecting": "Reconnexion",
         "Still reconnecting": "Toujours en reconnexion",
         "healthy": "stable",
+        "Tunnel up": "Tunnel actif",
+        "DNS not working": "DNS ne fonctionne pas",
+        "Tunnel up, DNS not working": "Tunnel actif, DNS ne fonctionne pas",
+        "Names are not resolving, so some apps will not load":
+            "Les noms ne se résolvent pas, donc certaines applications ne se chargeront pas",
         "No profile loaded": "Aucun profil chargé",
         "Choose a profile": "Choisir un profil",
         "drag a config file here to load a profile": "glissez un fichier de config ici pour charger un profil",
@@ -305,6 +317,7 @@ CATALOG: dict[str, dict[str, str]] = {
         "All files": "Tous les fichiers",
     },
     "es": {
+        "TunnelConnect {version} is saved to\n{path}\n\nIt could not be checked against the digest GitHub reports, so it was not opened. Verify it before running it.": "TunnelConnect {version} se guardó en\n{path}\n\nNo se pudo comprobar con la huella que publica GitHub, así que no se abrió. Verifícalo antes de ejecutarlo.",
         "Menu": "Menú",
         "Back": "Atrás",
         "Logs": "Registros",
@@ -333,6 +346,11 @@ CATALOG: dict[str, dict[str, str]] = {
         "Reconnecting": "Reconectando",
         "Still reconnecting": "Sigue reconectando",
         "healthy": "estable",
+        "Tunnel up": "Túnel activo",
+        "DNS not working": "El DNS no funciona",
+        "Tunnel up, DNS not working": "Túnel activo, el DNS no funciona",
+        "Names are not resolving, so some apps will not load":
+            "Los nombres no se resuelven, así que algunas aplicaciones no cargarán",
         "No profile loaded": "Ningún perfil cargado",
         "Choose a profile": "Elegir un perfil",
         "drag a config file here to load a profile": "arrastra un archivo de configuración aquí para cargar un perfil",

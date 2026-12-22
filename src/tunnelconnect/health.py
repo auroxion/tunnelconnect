@@ -148,8 +148,8 @@ def tunnel_carries_traffic(timeout: float = 4.0) -> tuple[bool, str]:
         tls_ok, tls_detail = _tls_round_trip(timeout)
         if tls_ok:
             return True, f"{tls_detail}, and {detail}"
-        return False, f"{detail}, and {tls_detail}"
-    return False, detail
+        return False, f"a lookup did not resolve ({detail}) and a request straight to an address got no answer ({tls_detail})"
+    return False, f"the tunnel answered the lookup but not the request ({detail})"
 
 
 def check_internet(

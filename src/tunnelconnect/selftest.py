@@ -15,7 +15,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from tunnelconnect import __version__, bundled, winproc
+from tunnelconnect import build_info, bundled, winproc
 
 #: Every core the app can drive. Missing ``xray`` means no v2ray-family config
 #: can connect; missing ``sing-box`` means no full-device tunnel.
@@ -34,7 +34,11 @@ def _version_line(binary: str) -> str:
 def main() -> int:
     added = bundled.install()
     frozen = bool(getattr(sys, "frozen", False))
-    print(f"tunnelconnect {__version__}")
+    # The first line names the build, not just the version: every pre-release
+    # asset has the same filename, so this is what ties a report to an artefact.
+    # The release workflow runs this on the frozen build, which is how a build
+    # that lost its stamp fails here instead of in a user's log.
+    print(build_info.describe())
     print(f"python {platform.python_version()} on {sys.platform} ({platform.machine()})")
     print(f"frozen: {frozen}")
     print(f"executable: {sys.executable}")
@@ -77,6 +81,17 @@ def main() -> int:
                 missing.append(f"tray icon {state}")
     except Exception as exc:  # noqa: BLE001 - Qt missing is already reported above
         print(f"icons: not checked ({exc})")
+
+    # The icon Windows shows for every config type this app claims. The installer
+    # points the config ProgID at this name, so a build without it would install
+    # a handler whose files have a blank icon.
+    if sys.platform == "win32":
+        config_icon = Path(sys.executable).parent / "dev.tunnelconnect.Config.ico"
+        if config_icon.is_file():
+            print(f"config icon: {config_icon}")
+        else:
+            print("config icon: NOT FOUND")
+            missing.append("config icon")
 
     for name in CORE_NAMES:
         found = bundled.core_binary(name)

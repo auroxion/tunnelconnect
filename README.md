@@ -180,7 +180,7 @@ tunnelconnect
 
 Use **Import file** to select a supported configuration, or paste a configuration or share link into the application. Select a discovered profile and connect.
 
-A config can also be opened from outside the app: `tunnelconnect profile.tls` imports it. On Windows the installer registers `.tls`, `.hc`, `.ehi`, `.npvt`, `.npvs`, `.npv4`, `.hat`, `.ha` and `.slip` with the shell, so a double-click or **Open with** -> TunnelConnect imports the file, and opening one while the window is hidden brings the window back instead of starting a second copy. Windows keeps whichever application already owns a file type; if another one does, pick TunnelConnect once with **Open with** -> **Choose another app** -> **Always**.
+A config can also be opened from outside the app: `tunnelconnect profile.tls` imports it. On Windows the installer registers the types the codec opens in every shape it has been shown (`.tls`, `.hc`, `.npvt`, `.dark`, `.darktunnel`, `.darkcloud`, `.slip`) as the default handler, so a double-click imports the file; the types it opens only in some shapes, or carries without a real file to prove them (`.npvs`, `.hat`, `.ha`, `.ehi`, `.nm`, `.soar`), are offered in **Open with** and never taken from another app; and `.npv4` and `.ssc`, which it cannot open, are not registered at all. Opening one while the window is hidden brings the window back instead of starting a second copy. Windows 10 and later keep a choice you made yourself over any of this; where another app owns a type, pick TunnelConnect once with **Open with** -> **Choose another app** -> **Always**.
 
 The AppImage ships a desktop entry and a shared-mime-info definition for the same types, and it never claims them: nothing calls `xdg-mime default`, and TunnelConnect is not made the default handler for anything. The desktop offers it in **Open with** only once the image is integrated (for example with AppImageLauncher), or after extracting the image and running `update-mime-database` over its `usr/share/mime`. Where neither has happened, `tunnelconnect profile.tls` opens the file the same way.
 
@@ -195,7 +195,7 @@ tunnelconnect formats                      # list what this build can read
 tunnelconnect batch ./configs -r           # decode every config in a directory
 ```
 
-`TunnelConnect.exe` on Windows and the AppImage on Linux work the same way: `TunnelConnect.exe decode profile.hc`, `./TunnelConnect-1.1.1-x86_64.AppImage formats`. A bare `tunnelconnect`, a config path, or any app option still opens the window, so double-clicking a file and `tunnelconnect profile.tls` behave exactly as before. On Windows the release executable is built without a console of its own: started from cmd or PowerShell it attaches to that window to print, and the shell does not wait for it, so use `start /wait` when a script needs the exit code.
+`TunnelConnect.exe` on Windows and the AppImage on Linux work the same way: `TunnelConnect.exe decode profile.hc`, `./TunnelConnect-1.2.0-x86_64.AppImage formats`. A bare `tunnelconnect`, a config path, or any app option still opens the window, so double-clicking a file and `tunnelconnect profile.tls` behave exactly as before. On Windows the release executable is built without a console of its own: started from cmd or PowerShell it attaches to that window to print, and the shell does not wait for it, so use `start /wait` when a script needs the exit code.
 
 TunnelConnect recognizes these codec formats:
 
@@ -213,11 +213,12 @@ TunnelConnect recognizes these codec formats:
 
 An NPVS container can be locked. A passphrase-protected one asks for its passphrase when you import it, and a passphrase that does not open it says so instead of reading as a damaged file. One locked with an app-key table this build does not carry cannot be opened outside NPV Tunnel, and the legacy `.npv4` one-liners are recognised but not opened. Some older exports also carry a V2Ray profile without the protocol number that says which protocol it is; those decode but produce no profile, and the log says why.
 
-Three of these need a caveat, because the list above is about what the codec recognises, not about what has been proven against a real file from the app:
+These need a caveat, because the list above is about what the codec recognises, not about what has been proven against a real file from the app:
 - HTTP Injector `.ehi` is implemented for plain and password-protected exports, but no real HTTP Injector export has opened yet. The ones found so far come from version 4.5.8, whose outer layer this build does not carry, and the working paths are checked against files this project builds itself.
 - SSC is not in the list: the codec carries a decoder, but nothing has ever been decoded with it, so it is not claimed as supported.
 - HA Tunnel Plus files in the app's newer v5 profile shape decrypt and then import nothing, because the v5 payload encoding is not known. Only `.hat` files holding an Xray or V2Ray configuration import today.
-- A `.hc` saved as a text config, rather than as one of the binary envelopes, is not read.
+- HTTP Custom reads its binary envelopes and the two text shapes it has been shown: a header with a `[payload]` section, and an INI with `[connection]`, `[payload]` and `[ssh]`. A `.hc` that carries a payload but no server or login imports no profile, and says so.
+- NetMod (`.nm`) is carried by the codec, but no real file from that app has been opened here, so it is offered in **Open with** and not claimed as supported. Soar (`soar://`) is decoded by the codec, but this app does not import it, so it is not registered at all.
 
 Decoded profiles are normalized into connection profiles. A decoded configuration may contain more than one usable profile; review the selected host, port, protocol, and transport before connecting.
 
@@ -315,6 +316,23 @@ file you can edit first. `--skip-build` collects artefacts you already have, and
 - SSH profiles support ProxyJump-style chained transports, local TCP forwarding, remote/BIND TCP forwarding, and SOCKS5 UDP ASSOCIATE through an upstream SOCKS proxy.
 - SSH itself has no native UDP forwarding channel. SSH UDP forwarding requires an explicitly configured remote helper command that accepts length-prefixed datagrams and returns length-prefixed datagrams; the helper is supplied through the profile's `udp_helper_command` metadata.
 - External runtime behavior, server availability, DNS, TLS, and desktop proxy support remain environment-dependent.
+
+## Credits
+
+Two ideas here came from [SNI-Tunnel](https://github.com/belalhushelmy2-cmyk/SNI-Tunnel)
+by Belal H Helmy, and are credited to him rather than to us:
+
+- **DoH bootstrap for the server's name.** When the machine's resolver cannot
+  answer for the server a profile names, the address is found over DoH on 443 and
+  the name itself is left exactly as the config wrote it. See
+  `tunnelconnect/doh_bootstrap.py`.
+- **Certificate pinning for a decoy name.** A profile can ask for a permitted
+  name the server's certificate does not cover; the certificate it trusts is then
+  recorded for that profile as `pinnedPeerCertSha256`, or named with
+  `verifyPeerCertByName`, instead of turning the certificate check off. See
+  `pinnedPeerCertSha256` in `tunnelconnect/connectors/v2ray_core.py`.
+
+The code is ours; the ideas are his.
 
 ## License
 

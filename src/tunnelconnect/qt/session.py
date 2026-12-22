@@ -25,7 +25,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from tunnelconnect import bundled, i18n, retry, storage
+from tunnelconnect import build_info, bundled, dns_chain, doh_bootstrap, i18n, retry, storage
 from tunnelconnect.connectors import BaseConnector, ConnectorStatus, create_connector
 from tunnelconnect.dependencies import check_profile_dependencies
 from tunnelconnect.health import check_through_tun
@@ -60,6 +60,9 @@ def facts_line(profile: ConnectionProfile | None) -> str:
     if profile is None:
         return i18n.tr("drag a config file here to load a profile")
     return f"{kind_label(profile)} · {endpoint_label(profile)}"
+
+
+_BUILD_LINE_LOGGED = False
 
 
 class ConnectError(RuntimeError):
@@ -157,6 +160,22 @@ def describe_prerequisites() -> str:
 _STRUCTURAL_FAILURES = ("tunnel_down", "route_missing")
 
 
+def resolver_only_failure(health) -> str:
+    """The reason line when the tunnel is up and only the resolver is not.
+
+    Empty when the tunnel itself is the problem, or when nothing is wrong. This
+    is the line between "a failed attempt that retries underneath him" and "a
+    state he can sit in": the tunnel carries traffic, so tearing it down would
+    take away something that works, and calling it connected would claim a
+    readiness that is not there.
+    """
+    if getattr(health, "ok", False):
+        return ""
+    if getattr(health, "category", "") != "dns":
+        return ""
+    return str(getattr(health, "detail", "") or "")
+
+
 def classify_failure(profile: ConnectionProfile | None, message: str) -> ConnectError:
     """Turn a core error into the two lines the window shows.
 
@@ -186,7 +205,7 @@ def classify_failure(profile: ConnectionProfile | None, message: str) -> Connect
         return ConnectError("needs wintun", text)
     if "/dev/net/tun" in lowered or re.search(r"\btun\b", lowered):
         return ConnectError("no TUN device", text)
-    if "the tunnel is not passing traffic" in lowered:
+    if "the tunnel is not passing traffic" in lowered or "the tunnel answered the lookup but not the request" in lowered:
         return ConnectError("tunnel not passing traffic", text)
     if "was not answered" in lowered or "not reaching the tunnel" in lowered or "is not answering dns" in lowered:
         return ConnectError("DNS did not answer", text)
@@ -206,6 +225,17 @@ def profile_supports_udp(profile: ConnectionProfile | None) -> bool:
     if profile.kind is ConnectionKind.SSH_PAYLOAD:
         helper = profile.extra.get("udp_helper_command") if isinstance(profile.extra, dict) else None
         return bool(profile.enable_udp_forwarding and helper)
+    # The V2Ray family: the config's own inbound says whether its proxy carries
+    # UDP. Reading it in the inbound we build and ignoring it here is how a
+    # config that says udp:false ended up with a TUN forwarding UDP into a proxy
+    # that refuses it - honoured where it was written, ignored where it acts.
+    core = profile.core_config if isinstance(profile.core_config, dict) else {}
+    inbounds = core.get("inbounds")
+    if isinstance(inbounds, list):
+        for inbound in inbounds:
+            settings = inbound.get("settings") if isinstance(inbound, dict) else None
+            if isinstance(settings, dict) and "udp" in settings:
+                return bool(settings["udp"])
     return True
 
 
@@ -234,6 +264,7 @@ class SessionController(QObject):
 
     stage = Signal(str)                  # connecting: what step it is on
     connected = Signal(float)            # latency ms from the health probe
+    degraded = Signal(str)               # tunnel up, resolver not working: the reason
     failed = Signal(str, str)            # short reason, full reason
     ready = Signal(str)                  # facts line for the idle state
     log = Signal(str)
@@ -267,6 +298,10 @@ class SessionController(QObject):
         # ever started still logged "tunnel down", above the connector failure
         # that was the actual news.
         self._tunnel_up = False
+        # True while the tunnel is up and the resolver is not: a state the user
+        # can sit in, not an attempt that keeps retrying underneath them.
+        self._degraded = False
+        self._degraded_detail = ""
         self._endpoint_event = threading.Event()
         self._connector_error = ""
         self._monitor_stop = threading.Event()
@@ -661,9 +696,49 @@ class SessionController(QObject):
                 self.log_line("routing: full device is not ready here — "
                               + "; ".join(f"{item.short}: {item.detail}" for item in missing))
             else:
-                self.log_line("routing: full device is ready (every application goes through the tunnel)")
+                self.log_line("routing: full-device mode is available here; every application will go through the tunnel once it is up")
 
         threading.Thread(target=worker, daemon=True, name="tunnelconnect-reclaim").start()
+
+    def _endpoint_bootstrap(self, profile: ConnectionProfile) -> dict[str, str]:
+        """Resolve the tunnel endpoint's own name once, before the tunnel exists.
+
+        This is the one lookup that cannot happen inside the tunnel: the core
+        needs the address of the server in order to build the tunnel it would
+        otherwise ask the tunnel to resolve. The answer is pinned in the tunnel's
+        own resolver for that one name, with a short TTL, so the core asking for
+        the server gets it without a round trip through a tunnel that is not up.
+        """
+        name = (profile.connect_host or "").strip()
+        if not name:
+            return {}
+        try:
+            socket.inet_aton(name)
+            return {}
+        except OSError:
+            pass
+        # The system resolver first; DoH on 443 when it cannot answer. The name
+        # the config wrote is what the core dials, what the handshake carries and
+        # what the transport sends - only the address behind it is found here.
+        system = doh_bootstrap.system_address(name, profile.connect_port or 443)
+        address = system or doh_bootstrap.doh_address(name)
+        if not address:
+            self.log_line(
+                f"dns: the tunnel endpoint {name} did not resolve outside the tunnel, and DoH had no "
+                "answer for it either"
+            )
+            return {}
+        if system:
+            self.log_line(
+                f"dns: the tunnel endpoint {name} resolves to {address} outside the tunnel; that one "
+                "lookup is the endpoint itself"
+            )
+        else:
+            self.log_line(
+                f"dns: this machine's resolver did not answer for the tunnel endpoint {name}, so its "
+                f"address ({address}) came from DoH on 443; the name the config wrote is unchanged"
+            )
+        return {name: address}
 
     # -- connect / disconnect ------------------------------------------------
 
@@ -730,6 +805,12 @@ class SessionController(QObject):
     def _connect_once(self, session: int, profile: ConnectionProfile) -> ConnectError | None:
         """One attempt. Returns the failure, or None when the tunnel is up."""
         try:
+            # Which build this is, once per run: every pre-release asset carries
+            # the same filename, so without this a log cannot be tied to one.
+            global _BUILD_LINE_LOGGED
+            if not _BUILD_LINE_LOGGED:
+                _BUILD_LINE_LOGGED = True
+                self.log_line(build_info.describe())
             # Cheapest, most specific failure first: a missing core is a property
             # of the profile, not of the machine.
             ok, message = check_profile_dependencies(profile)
@@ -740,10 +821,21 @@ class SessionController(QObject):
             if missing:
                 first = missing[0]
                 raise ConnectError(first.short, first.detail)
-            self.log_line("routing: full device, every application goes through the tunnel")
+            self.log_line("routing: full device; every application will go through the tunnel once it is up")
             self.log_line(f"diagnostics for this attempt go to {self._privileged.directory}")
 
+            if self._tunnel_up:
+                # A retry starts a new connector, and a connector picks its own
+                # port: the tunnel from the previous attempt points at the old
+                # one. Left up, it carries nothing while looking healthy - the
+                # health check then blames DNS, and sing-box logs "connection
+                # refused" per connection. Take it down before the new connector
+                # exists, so no attempt can inherit the previous port.
+                self.log_line("stopping the tunnel from the previous attempt: its connector is gone")
+                self._privileged.stop_tunnel()
+                self._tunnel_up = False
             self._emit(self.stage, f"handshake · {endpoint_label(profile)}")
+            bootstrap = self._endpoint_bootstrap(profile)
             connector = create_connector(
                 profile,
                 local_port=0,
@@ -751,6 +843,9 @@ class SessionController(QObject):
                 on_status=lambda status, detail: self._on_connector_status(status, detail),
                 auto_retry=True,
                 artifact_dir=self._privileged.directory,
+                # Windows only, and only when the name was resolved: the routed
+                # device cannot resolve the endpoint's own name there.
+                endpoint_address=bootstrap.get(profile.connect_host, ""),
             )
             self._connector = connector
             self._endpoint = None
@@ -765,18 +860,47 @@ class SessionController(QObject):
             host, port = endpoint
             self._endpoint = endpoint
             self.log_line(f"connector is up at {host}:{port}")
+            # "Up" so far means the connector's listener exists, which for a
+            # lazily dialling core says nothing about whether its server can be
+            # reached. Once the TUN's routes go in, that question gets a
+            # different answer, so it is asked now, through the connector, and
+            # the tunnel does not take the route until it answers.
+            self.log_line(
+                f"checking the connector can reach {endpoint_label(profile)} before the tunnel takes the route"
+            )
+            unreachable = connector.verify_upstream()
+            if session != self._session:
+                return None
+            if unreachable is not None:
+                raise ConnectError(
+                    "connector cannot reach its server",
+                    f"the connector is listening on 127.0.0.1:{port} but could not reach "
+                    f"{profile.connect_host}:{profile.connect_port} through it: {unreachable}",
+                )
 
             self._emit(self.stage, "permission")
             self._privileged.ensure_started()
 
             self._emit(self.stage, full_device_stage())
+            config_resolvers = dns_chain.plain_resolvers(getattr(profile, "dns_server", ""))
+            if getattr(profile, "dns_server", "") and not config_resolvers:
+                self.log_line(
+                    f"dns: the config's resolver {profile.dns_server} is not a plain address, so it stays on "
+                    "the tunnel's own chain instead of the system resolver"
+                )
+            elif config_resolvers:
+                self.log_line("dns: using the resolver this config names: " + ", ".join(config_resolvers))
             detail = self._privileged.start_tunnel(
                 interface=TUN_INTERFACE,
                 upstream_host=host,
                 upstream_port=port,
                 upstream_supports_udp=profile_supports_udp(profile),
-                endpoints=self._kill_switch_endpoints(profile),
+                endpoints=self._kill_switch_endpoints(profile, extra=tuple(bootstrap.values())),
                 generation=session,
+                dns_server=getattr(profile, "dns_server", "") or "",
+                bootstrap=bootstrap,
+                resolvers=config_resolvers,
+                **self._routing_for_job(profile),
             )
             if session != self._session:
                 self._privileged.stop_tunnel(generation=session)
@@ -802,7 +926,24 @@ class SessionController(QObject):
                     self._privileged.stop_tunnel(generation=session)
                     return None
             if not health.ok:
-                raise classify_failure(profile, health.detail)
+                resolver_only = resolver_only_failure(health)
+                if not resolver_only:
+                    raise classify_failure(profile, health.detail)
+                # The tunnel is up and passing traffic; what is not working is
+                # the resolver. Tearing that down would take a working tunnel
+                # away, and retrying would hammer the same broken resolver, so
+                # this is a state to sit in and say plainly what is broken.
+                self._retry_attempt = 0
+                self._retrying = False
+                self._degraded = True
+                self._degraded_detail = resolver_only
+                self.log_line(f"resolver unavailable: {resolver_only}")
+                self._emit(self.degraded, resolver_only)
+                self._set_busy(False)
+                self._start_monitor(session, profile)
+                return None
+            self._degraded = False
+            self._degraded_detail = ""
             self.log_line(health.detail)
             # Up: the next drop starts its own count again.
             self._retry_attempt = 0
@@ -896,7 +1037,46 @@ class SessionController(QObject):
                 raise classify_failure(self.current(), self._connector_error)
         return None
 
-    def _kill_switch_endpoints(self, profile: ConnectionProfile) -> list[tuple[str, int]]:
+    def _routing_for_job(self, profile: ConnectionProfile) -> dict[str, object]:
+        """The profile's own routing, for the full-device config.
+
+        Full-device mode used to build its own table, so the same config split
+        traffic one way in proxy mode and another way with the device routed.
+        The rules are carried across as the profile wrote them and translated on
+        the privileged side, which is where the sing-box config is built.
+        """
+        core = profile.core_config if isinstance(profile.core_config, dict) else {}
+        route = core.get("routing") if isinstance(core.get("routing"), dict) else {}
+        raw_rules = route.get("rules")
+        rules = (
+            [rule for rule in raw_rules if isinstance(rule, dict)]
+            if isinstance(raw_rules, list)
+            else []
+        )
+        outbounds = core.get("outbounds") if isinstance(core.get("outbounds"), list) else []
+        selected = profile.outbound if isinstance(profile.outbound, dict) else {}
+        tag = selected.get("tag")
+        known = [
+            item.get("tag")
+            for item in outbounds
+            if isinstance(item, dict) and isinstance(item.get("tag"), str) and item.get("tag")
+        ]
+        blackholes = [
+            item.get("tag")
+            for item in outbounds
+            if isinstance(item, dict)
+            and item.get("protocol") == "blackhole"
+            and isinstance(item.get("tag"), str)
+            and item.get("tag")
+        ]
+        return {
+            "routing_rules": rules,
+            "tunnel_tag": tag if isinstance(tag, str) and tag else "proxy-out",
+            "blackhole_tags": blackholes,
+            "known_tags": known,
+        }
+
+    def _kill_switch_endpoints(self, profile: ConnectionProfile, extra: tuple[str, ...] = ()) -> list[tuple[str, int]]:
         """The connector's own upstream addresses, which must stay reachable.
 
         The connector pins one address when it dials, and a fresh lookup here can
@@ -905,12 +1085,17 @@ class SessionController(QObject):
         already using, which reads as the peer resetting it. Both go in, and the
         list is logged so a reset right after install can be traced.
         """
-        try:
-            infos = socket.getaddrinfo(profile.connect_host, profile.connect_port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise ConnectError("cannot resolve",
-                               f"could not resolve {profile.connect_host} for the kill switch: {exc}") from exc
-        addresses = {str(info[4][0]) for info in infos}
+        # The same lookup every other caller gets: the machine's resolver first,
+        # DoH on 443 when it cannot answer. Raising here on a blocked lookup
+        # would undo the bootstrap that just succeeded.
+        addresses = set(
+            doh_bootstrap.resolve_all(profile.connect_host, port=profile.connect_port or 443)
+        )
+        # The address the tunnel's own resolver will hand the core for this name.
+        # It is pinned for the session, so the rules and the answer cannot drift
+        # apart: a deny-by-default table that did not list it would cut the
+        # tunnel's own connection.
+        addresses.update(str(item) for item in extra if str(item).strip())
         pinned = self._connector.upstream_address if self._connector is not None else ""
         if pinned:
             addresses.add(pinned)
@@ -926,6 +1111,8 @@ class SessionController(QObject):
         """Tunnel and rules down first, then the connector under them."""
         self._stop_monitor()
         self._interface = TUN_INTERFACE
+        self._degraded = False
+        self._degraded_detail = ""
         was_up, self._tunnel_up = self._tunnel_up, False
         detail = self._privileged.stop_tunnel()
         if was_up:
@@ -990,7 +1177,23 @@ class SessionController(QObject):
                     return
                 if health.ok:
                     strikes = 0
+                    if self._degraded:
+                        self._degraded = False
+                        self._degraded_detail = ""
+                        self.log_line("the resolver is answering again; the tunnel was up the whole time")
                     self._emit(self.connected, float(health.latency_ms or 0.0))
+                    continue
+                if resolver_only_failure(health):
+                    # The tunnel is up and the resolver is not. Stay in the
+                    # degraded state and say it once per change: a working
+                    # tunnel must not be torn down because DNS is broken, and
+                    # retrying underneath him is the "connecting" trap again.
+                    strikes = 0
+                    if not self._degraded or health.detail != self._degraded_detail:
+                        self._degraded = True
+                        self._degraded_detail = health.detail
+                        self.log_line(f"resolver unavailable: {health.detail}")
+                        self._emit(self.degraded, health.detail)
                     continue
                 strikes += 1
                 structural = health.category in _STRUCTURAL_FAILURES

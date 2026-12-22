@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tunnelconnect import i18n, probe, storage
+from tunnelconnect import i18n, opening, probe, storage
 from tunnelconnect.profile import ConnectionProfile
 from tunnelconnect.qt import theme
 from tunnelconnect.qt.session import SessionController, endpoint_label, kind_label
@@ -248,7 +248,9 @@ class ProfileManager(QDialog):
 
     def _import(self) -> None:
         paths, _filter = QFileDialog.getOpenFileNames(
-            self, i18n.tr("Import config"), "", "*.json *.txt *.hc *.ehi *.npvt *.npvs *.npv4 *.tls *.hat *.ha *.dark *.slip *.nm;;*"
+            # The same filter the window uses, built from the codec's own list:
+            # a hand-written second one drifts the moment a format is added.
+            self, i18n.tr("Import config"), "", opening.file_dialog_filter()
         )
         if paths:
             self._controller.load_files(paths)

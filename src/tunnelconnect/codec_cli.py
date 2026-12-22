@@ -4,7 +4,7 @@ A release ships one executable per platform, and a terminal is a reasonable
 place to ask it what a config file holds::
 
     TunnelConnect decode profile.hc --compact
-    ./TunnelConnect-1.1.1-x86_64.AppImage formats
+    ./TunnelConnect-1.2.0-x86_64.AppImage formats
 
 Nothing here changes what a normal launch does. No arguments, an option the app
 owns (``--smoke``, ``--selftest``, ``--privileged-helper``) or a path to a config
@@ -22,7 +22,7 @@ from tunnelcodec import __version__ as _codec_version
 from tunnelconnect import __version__
 
 #: The codec's subcommands. Anything else is a file to open, or not ours.
-COMMANDS = ("formats", "decode", "batch", "fronts")
+COMMANDS = ("formats", "decode", "batch", "fronts", "profiles")
 
 
 def _program_name() -> str:
@@ -39,6 +39,7 @@ def _usage(prog: str) -> str:
         f"  {prog} formats           list the formats this build can read\n"
         f"  {prog} batch DIR         decode every config file in a directory\n"
         f"  {prog} fronts FILE ...    ask each config's front whether it carries the profile\n"
+        f"  {prog} profiles          check every config already imported, one line each\n"
         "\n"
         f'Run "{prog} <command> --help" for that command\'s own options.\n'
     )
@@ -108,6 +109,11 @@ def maybe_run(arguments: Sequence[str]) -> int | None:
         return None
 
     _attach_console()
+
+    if first == "profiles":
+        from tunnelconnect.profiles_cli import main as profiles_main
+
+        return profiles_main(list(arguments[1:]))
 
     if first == "fronts":
         from tunnelconnect.frontcheck import main as fronts_main

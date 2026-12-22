@@ -266,6 +266,7 @@ class MainWindow(QWidget):
         self._state = "ready"
         self._facts = ""
         self._last_latency = 0.0
+        self._degraded_reason = ""
         self._last_short = ""
         self._last_detail = ""
         self._quitting = False
@@ -305,6 +306,7 @@ class MainWindow(QWidget):
         self.controller.ready.connect(self._on_ready)
         self.controller.stage.connect(self._on_stage)
         self.controller.connected.connect(self._on_connected)
+        self.controller.degraded.connect(self._on_degraded)
         self.controller.failed.connect(self._on_failed)
         self.controller.reconnecting.connect(self._on_reconnecting)
         self.controller.profiles_changed.connect(self._sync_profiles)
@@ -396,6 +398,7 @@ class MainWindow(QWidget):
             "ready": theme.READY,
             "connecting": theme.LILAC,
             "connected": theme.MINT,
+            "degraded": theme.AMBER,
             "failed": theme.RED,
         }.get(state, theme.READY)
 
@@ -428,6 +431,27 @@ class MainWindow(QWidget):
             measured = f"\u202a{measured}\u202c"
         word = f"{connected} · {measured} · {healthy}" if latency_ms else f"{connected} · {healthy}"
         self._render("connected", word, self._facts)
+
+    def _on_degraded(self, reason: str) -> None:
+        """The tunnel is up and the resolver is not working.
+
+        Its own state, not a failure and not "connected": the traffic goes
+        through the tunnel, so tearing it down would take a working tunnel away,
+        and saying "Connected" would claim a readiness that is not there. The
+        reason line is the helper's own wording, so the window and the log agree
+        about what is broken.
+        """
+        self._degraded_reason = reason
+        self._facts = facts_line(self.controller.current())
+        # One line about what it means for the person using it. The health
+        # check's own sentence is a log line, and this window is read by people
+        # who are not debugging: it goes to the log and to the tray tooltip.
+        self._render(
+            "degraded",
+            f"{i18n.tr('Tunnel up')} · {i18n.tr('DNS not working')}",
+            i18n.tr("Names are not resolving, so some apps will not load"),
+            theme.FAIL_DETAIL,
+        )
 
     def _on_reconnecting(self, attempt: int, reason: str) -> None:
         """The app is coming back on its own: say so, and say what it costs.
@@ -571,7 +595,7 @@ class MainWindow(QWidget):
         self.about_page.relabel()
         tray = getattr(self, "_tray", None)
         if tray is not None:
-            tray.setToolTip(tray_tooltip(self._state))
+            tray.setToolTip(tray_tooltip(self._state, self._degraded_reason if self._state == "degraded" else ""))
         self._relabel()
         self.update()
 
@@ -582,6 +606,9 @@ class MainWindow(QWidget):
             return
         if self._state == "ready":
             self._on_ready(self._facts)
+            return
+        if self._state == "degraded":
+            self._on_degraded(getattr(self, "_degraded_reason", "") or self._last_detail)
             return
         if self._state == "failed":
             self._render("failed", f"{i18n.tr('Failed')} · {i18n.tr(self._last_short)}",
@@ -643,7 +670,16 @@ class MainWindow(QWidget):
         if self.stack.currentIndex() == 1:
             self._show_main()
             return
-        self._build_menu().exec(self.header.mapToGlobal(QPoint(12, theme.HEADER_H - 6)))
+        menu = self._build_menu()
+        # Under the button that opened it, on whichever side that button sits.
+        # A fixed 12 put the list at the header's left edge, which in Arabic is
+        # the far side of the window from the menu icon.
+        button = self.header.menu_button
+        if i18n.is_rtl():
+            x = button.x() + button.width() - menu.sizeHint().width()
+        else:
+            x = button.x()
+        menu.exec(self.header.mapToGlobal(QPoint(x, theme.HEADER_H - 6)))
 
     def _copy_logs(self) -> None:
         QGuiApplication.clipboard().setText("\n".join(self.controller.log_history))

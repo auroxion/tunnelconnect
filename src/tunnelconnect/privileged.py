@@ -35,6 +35,8 @@ import ipaddress
 import json
 import os
 import shutil
+import signal
+import socket
 import subprocess
 import stat
 import sys
@@ -50,7 +52,7 @@ from typing import Any, Callable
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from tunnelconnect import bundled, killswitch, lifetime, resolver, winproc
+from tunnelconnect import build_info, bundled, killswitch, lifetime, resolver, winproc
 from tunnelconnect.tun import (
     TUN_INTERFACE,
     TunBridge,
@@ -64,6 +66,10 @@ from tunnelconnect.tun import (
     windows_interface_index,
 )
 
+#: A config's routing table is a routing table, not a payload: this is a limit
+#: on what a job can make the privileged side parse, well past any real config.
+_MAX_ROUTING_RULES = 4000
+
 _POLL_SECONDS = 0.1
 _JOB = "job.json"
 _JOB_TAKEN = "job.taken"
@@ -72,18 +78,47 @@ _PID = "helper.pid"
 _LOG = "helper.log"
 
 
-def _open_owned(path: Path, flags: int) -> int:
-    """Open one of the helper's own files without following a planted link.
+#: The mode the helper's own files are created with. The directory they live in
+#: is 0700 and belongs to the window's user, so 0644 means "the window and root",
+#: not "everybody": nobody else can traverse the directory to reach them.
+_HELPER_FILE_MODE = 0o644
+
+
+def _open_owned(
+    path: Path, flags: int, *, allowed_uids: tuple[int, ...] = (), create_exclusive: bool = False
+) -> int:
+    """Open one of the session directory's files without following a planted link.
 
     The session directory belongs to the unprivileged user, who can replace any
-    file in it with a symlink to something root would not otherwise write. The
+    file in it with a symlink to something root would not otherwise write. A
     link is refused rather than followed, and so is anything that is not a plain
-    file with a single link that this process's own user owns.
+    file with a single link.
+
+    Ownership is checked against the two processes that legitimately put files
+    here: this one (root, for the status channel and the pid) and the window
+    (``allowed_uids``, for the job it writes). Checking only for this process
+    was wrong in the other direction: it refused the window's job file, and the
+    files root created were 0600 and unreadable by the window, so a Linux
+    full-device connect could never start.
     """
+    if create_exclusive:
+        # The file is ours to create, so anything already at that name is either
+        # a leftover or something planted. It is removed rather than opened, and
+        # O_EXCL then refuses whatever appears in the meantime. On Windows, where
+        # os.O_NOFOLLOW does not exist and a reparse point would otherwise be
+        # followed, this is the check that matters: an exclusive create never
+        # opens an existing object, so there is nothing to be redirected to.
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise OSError(f"cannot clear {path} before creating it: {exc}") from exc
+        flags |= os.O_CREAT | os.O_EXCL
     fd = os.open(
         path,
         flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
-        0o600,
+        _HELPER_FILE_MODE,
     )
     try:
         info = os.fstat(fd)
@@ -91,17 +126,42 @@ def _open_owned(path: Path, flags: int) -> int:
             raise OSError(f"{path} is not a regular file")
         if info.st_nlink != 1:
             raise OSError(f"{path} has {info.st_nlink} hard links, so it is not ours alone")
-        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
-            raise OSError(f"{path} belongs to uid {info.st_uid}, not to this process")
+        if hasattr(os, "geteuid"):
+            permitted = {os.geteuid(), *allowed_uids}
+            if info.st_uid not in permitted:
+                raise OSError(
+                    f"{path} belongs to uid {info.st_uid}, which is neither this process nor the window"
+                )
     except OSError:
         os.close(fd)
         raise
     return fd
 
 
-def _read_owned(path: Path) -> str:
-    """Read one of the helper's own files, refusing a link to somebody else's."""
-    fd = _open_owned(path, os.O_RDONLY)
+def _refuse_link(path: Path) -> None:
+    """Refuse a name that is a link, before anything opens it.
+
+    POSIX gets ``O_NOFOLLOW`` in :func:`_open_owned`; Windows has no such flag,
+    and an ordinary open follows a file link or a junction, which comes back as
+    an ordinary file and passes every check afterwards. The name is therefore
+    looked at first. The look and the open are two operations, so this narrows
+    the window rather than closing it; every file the helper creates is created
+    exclusively, and an exclusive create cannot be redirected at all.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return
+    except OSError:
+        raise
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0):
+        raise OSError(f"{path} is a link or a junction; refusing to open it")
+
+
+def _read_owned(path: Path, *, allowed_uids: tuple[int, ...] = ()) -> str:
+    """Read one of the session directory's files, refusing a link to somebody else's."""
+    _refuse_link(path)
+    fd = _open_owned(path, os.O_RDONLY, allowed_uids=allowed_uids)
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
         return handle.read()
 
@@ -113,15 +173,28 @@ class _Abandoned(RuntimeError):
 class _Status:
     """Append-only status channel back to the window."""
 
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, allowed_uids: tuple[int, ...] = ()) -> None:
         self.path = directory / _STATUS
         self.log_path = directory / _LOG
+        self.allowed_uids = allowed_uids
+        #: Created once, exclusively, then appended to. Recreating it on every
+        #: event would move the file under the window, which reads it by offset.
+        self._created = False
+        self._log_created = False
 
     def emit(self, event: str, **fields: Any) -> None:
         line = json.dumps({"event": event, "ts": time.time(), **fields}, ensure_ascii=False)
         with os.fdopen(
-            _open_owned(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a", encoding="utf-8"
+            _open_owned(
+                self.path,
+                os.O_WRONLY | os.O_APPEND,
+                allowed_uids=self.allowed_uids,
+                create_exclusive=not self._created,
+            ),
+            "a",
+            encoding="utf-8",
         ) as handle:
+            self._created = True
             handle.write(line + "\n")
             handle.flush()
             os.fsync(handle.fileno())
@@ -129,8 +202,16 @@ class _Status:
     def log(self, message: str) -> None:
         try:
             with os.fdopen(
-                _open_owned(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND), "a", encoding="utf-8"
+                _open_owned(
+                    self.log_path,
+                    os.O_WRONLY | os.O_APPEND,
+                    allowed_uids=self.allowed_uids,
+                    create_exclusive=not self._log_created,
+                ),
+                "a",
+                encoding="utf-8",
             ) as handle:
+                self._log_created = True
                 handle.write(f"{time.strftime('%H:%M:%S')}  {message}\n")
         except OSError:
             pass
@@ -253,10 +334,71 @@ class _WindowsTun:
         self._config_path: Path | None = None
         self._before: set[str] | None = None
         self._detail = ""
+        #: The resolver chain sing-box asks, the same one Linux uses. It holds a
+        #: loopback port the config names, so it is started before that config.
+        self._dns_chain: Any = None
+
+    def _build_config(self) -> dict[str, Any]:
+        """The TUN config, with the resolver chain already listening on its port.
+
+        sing-box takes one upstream and has no fallback of its own, so a single
+        DoH provider used to decide whether a working tunnel could resolve
+        anything - the failure the Linux chain was built to solve. The chain is
+        started first and its port goes into the config, the same order the
+        POSIX bridge uses, so a Windows report can be read against a Linux one.
+        """
+        from tunnelconnect.dns_chain import DEFAULT_PROVIDERS, DnsChain  # noqa: PLC0415
+        from tunnelconnect.tun import (  # noqa: PLC0415
+            _sing_box_version_tuple,
+            build_tun_config,
+            upstream_refusal,
+        )
+
+        refused = upstream_refusal(
+            str(self.job["upstream_host"]), int(self.job["upstream_port"])
+        )
+        if refused:
+            raise TunError(
+                f"the tunnel would forward to {self.job['upstream_host']}:{self.job['upstream_port']}, and "
+                f"nothing is listening there ({refused}). The connector that owns that port is not running, "
+                "so this tunnel would carry nothing; it is refused rather than brought up looking healthy."
+            )
+        named = str(self.job.get("dns_server") or "").strip()
+        chain = DnsChain(
+            socks_host=str(self.job["upstream_host"]),
+            socks_port=int(self.job["upstream_port"]),
+            providers=([named] if named else []) + list(DEFAULT_PROVIDERS),
+            on_log=self.status.log,
+        )
+        port = chain.start()
+        self._dns_chain = chain
+        for name, address in (self.job.get("bootstrap") or {}).items():
+            chain.add_bootstrap(str(name), str(address))
+        notes: list[str] = []
+        try:
+            return build_tun_config(
+                upstream_host=self.job["upstream_host"],
+                upstream_port=int(self.job["upstream_port"]),
+                upstream_supports_udp=bool(self.job.get("upstream_supports_udp", True)),
+                sing_box_version=_sing_box_version_tuple(),
+                exclude_addresses=excluded_addresses(self.job),
+                interface_name=self.interface,
+                dns_port=port,
+                profile_rules=self.job.get("routing_rules") or [],
+                tunnel_tag=str(self.job.get("tunnel_tag") or "proxy-out"),
+                blackhole_tags=self.job.get("blackhole_tags") or [],
+                known_tags=self.job.get("known_tags") or [],
+                notes=notes,
+            )
+        except BaseException:
+            # A config that could not be built leaves nothing behind to ask.
+            self.stop()
+            raise
+        finally:
+            for note in notes:
+                self.status.log(note)
 
     def start(self) -> None:
-        from tunnelconnect.tun import _sing_box_version_tuple, build_tun_config  # noqa: PLC0415
-
         binary = bundled.core_binary("sing-box")
         if binary is None:
             raise TunError(bundled.missing_core_detail(
@@ -274,18 +416,21 @@ class _WindowsTun:
         excluded = excluded_addresses(self.job)
         # The same builder, the same arguments as the POSIX bridge, with the
         # adapter name as the only difference. Two config builders is how the
-        # server-address exclusion went missing on Windows once already.
-        config = build_tun_config(
-            upstream_host=self.job["upstream_host"],
-            upstream_port=int(self.job["upstream_port"]),
-            upstream_supports_udp=bool(self.job.get("upstream_supports_udp", True)),
-            sing_box_version=_sing_box_version_tuple(),
-            exclude_addresses=excluded,
-            interface_name=self.interface,
-        )
+        # server-address exclusion went missing on Windows once already. The
+        # resolver chain is inside it: it is listening before the config that
+        # names its port exists.
+        config = self._build_config()
         directory = Path(self.job["session_dir"])
         self._config_path = directory / "sing-box-windows.json"
-        self._config_path.write_text(json.dumps(config), encoding="utf-8")
+        # Written through the same check as the helper's other files: this runs
+        # as Administrator, and the directory belongs to the window's user, so a
+        # link planted at this name would have root write somewhere else.
+        with os.fdopen(
+            _open_owned(self._config_path, os.O_WRONLY, create_exclusive=True),
+            "w",
+            encoding="utf-8",
+        ) as handle:
+            handle.write(json.dumps(config))
         # What Windows had before the core started, so the adapter it creates can
         # be told apart from everything else even when the name differs.
         snapshot, problem = windows_adapters()
@@ -366,10 +511,80 @@ class _WindowsTun:
         if self._config_path is not None:
             self._config_path.unlink(missing_ok=True)
             self._config_path = None
+        chain, self._dns_chain = self._dns_chain, None
+        if chain is not None:
+            chain.stop()
 
     def status_detail(self) -> str:
         """What this bridge actually established, for the ready event."""
         return self._detail or f"adapter {self.interface} is up"
+
+
+#: The cores this app runs, by the name the process carries.
+_CORE_NAMES = frozenset({"sing-box", "xray"})
+
+
+def leftover_cores(directory: Path) -> list[tuple[int, str]]:
+    """Core processes this app started that a crash left behind.
+
+    Only ours are returned: the executable has to be one of the two cores this
+    app runs, and its command line has to name a config this app wrote - a
+    tunnel temp file or a session directory. Anything from the session that is
+    running now is left alone, because the window starts the connector before it
+    asks for the helper.
+    """
+    current = str(Path(directory))
+    found: list[tuple[int, str]] = []
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return found
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            raw = Path(f"/proc/{entry}/cmdline").read_bytes()
+        except OSError:
+            continue
+        args = [item.decode("utf-8", "replace") for item in raw.split(b"\0") if item]
+        if not args:
+            continue
+        if os.path.basename(args[0]) not in _CORE_NAMES:
+            continue
+        text = " ".join(args)
+        if "tunnelconnect" not in text:
+            continue
+        if current and current in text:
+            continue
+        found.append((int(entry), text))
+    return found
+
+
+def _gone(pid: int) -> bool:
+    """Whether a process is gone or a zombie waiting for a parent to reap it."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True
+    after_name = stat.rpartition(")")[2].split()
+    return bool(after_name) and after_name[0] == "Z"
+
+
+def stop_process(pid: int, timeout: float = 3.0) -> bool:
+    """Ask a leftover core to stop, then make it. False when it would not go."""
+    for signal_number in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.kill(pid, signal_number)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if _gone(pid):
+                return True
+            time.sleep(0.05)
+    return _gone(pid)
 
 
 def excluded_addresses(job: dict) -> list[str]:
@@ -477,12 +692,36 @@ def _validated_job(job: dict[str, Any], directory: Path) -> dict[str, Any]:
     if not 1 <= port <= 65535:
         raise TunError(f"refusing a job whose upstream port is outside 1-65535: {port}")
 
+    routing_rules = job.get("routing_rules")
+    if routing_rules is not None and not isinstance(routing_rules, list):
+        raise TunError("refusing a job whose routing_rules is not a list")
+    if isinstance(routing_rules, list):
+        if len(routing_rules) > _MAX_ROUTING_RULES:
+            raise TunError(
+                f"refusing a job with {len(routing_rules)} routing rules; the limit is {_MAX_ROUTING_RULES}"
+            )
+        if not all(isinstance(rule, dict) for rule in routing_rules):
+            raise TunError("refusing a job whose routing rules are not all objects")
+    tunnel_tag = job.get("tunnel_tag")
+    if tunnel_tag is not None and not isinstance(tunnel_tag, str):
+        raise TunError("refusing a job whose tunnel_tag is not a string")
+    for field in ("blackhole_tags", "known_tags"):
+        value = job.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise TunError(f"refusing a job whose {field} is not a list of names")
+
     claimed = str(job.get("session_dir") or "")
     if claimed and Path(claimed) != Path(directory):
         raise TunError(f"refusing a job that names a different session directory: {claimed!r}")
 
     return {
         **job,
+        "routing_rules": list(routing_rules or []),
+        "tunnel_tag": str(tunnel_tag or "proxy-out"),
+        "blackhole_tags": list(job.get("blackhole_tags") or []),
+        "known_tags": list(job.get("known_tags") or []),
         "interface": interface,
         "endpoints": endpoints,
         "upstream_host": host,
@@ -516,9 +755,12 @@ def _session_directory_problem(directory: Path, owner_uid: int) -> str:
 
 
 class _Helper:
-    def __init__(self, directory: Path, parent_pid: int = 0) -> None:
+    def __init__(self, directory: Path, parent_pid: int = 0, owner_uid: int = 0) -> None:
         self.directory = directory
-        self.status = _Status(directory)
+        #: The uid of the window that asked. Its files are the job it writes and
+        #: the session directory itself; the helper's own files belong to root.
+        self._owner_uids: tuple[int, ...] = (owner_uid,) if owner_uid else ()
+        self.status = _Status(directory, allowed_uids=self._owner_uids)
         self._bridge: Any = None
         #: The client's number for the connect attempt that owns the tunnel. A
         #: stop naming an older attempt is refused: the attempt it belonged to
@@ -542,16 +784,31 @@ class _Helper:
         # the janitor to try instead of telling it all is well.
         self._torn_down = True
 
+    def log_build(self) -> None:
+        """Put the build line at the top of the helper's own log."""
+        self.status.log(build_info.describe())
+
     # -- jobs ----------------------------------------------------------------
 
     def serve(self) -> int:
         self.directory.mkdir(parents=True, exist_ok=True)
         with os.fdopen(
-            _open_owned(self.directory / _PID, os.O_WRONLY | os.O_CREAT | os.O_TRUNC), "w", encoding="utf-8"
+            _open_owned(
+                self.directory / _PID,
+                os.O_WRONLY,
+                allowed_uids=self._owner_uids,
+                create_exclusive=True,
+            ),
+            "w",
+            encoding="utf-8",
         ) as handle:
             handle.write(str(os.getpid()))
         self.status.emit("helper", pid=os.getpid(), platform=sys.platform, parent_pid=self._parent_pid)
         self.status.log(f"helper started as uid {getattr(os, 'geteuid', lambda: 'n/a')()} on {sys.platform}")
+        # Which build this helper is. The DNS chain's lines live in this file, and
+        # until now nothing here said which build wrote them, so a helper log
+        # could not be tied to an artefact the way a session log now can.
+        self.log_build()
         # Before anything can be installed: from here on every way out of this
         # process runs the teardown.
         if lifetime.set_parent_death_signal():
@@ -593,6 +850,17 @@ class _Helper:
     def _reclaim(self) -> None:
         """Clear what a previous run left behind, now that we are privileged."""
         try:
+            # A core this app started and a crash left behind keeps its own
+            # config: a tunnel whose connector port has since closed, or a
+            # connector nothing points at. Both look alive and lie about the
+            # state - a leaked tunnel writes "connection refused" per connection
+            # into the same helper log as the live one, which is how a working
+            # tunnel came to be read as dead.
+            for pid, detail in leftover_cores(self.directory):
+                if stop_process(pid):
+                    self.status.log(f"stopped a leftover core from an earlier run (pid {pid}): {detail}")
+                else:
+                    self.status.log(f"could not stop a leftover core (pid {pid}): {detail}")
             leftover = resolver.pending()
             if leftover is not None:
                 ok, message = resolver.restore()
@@ -677,7 +945,7 @@ class _Helper:
         except OSError:
             return None
         try:
-            payload = json.loads(_read_owned(self.directory / _JOB_TAKEN))
+            payload = json.loads(_read_owned(self.directory / _JOB_TAKEN, allowed_uids=self._owner_uids))
         except (OSError, ValueError) as exc:
             self.status.emit("error", reason=f"could not read the job: {exc}")
             return None
@@ -759,6 +1027,19 @@ class _Helper:
                     # The server's own addresses stay outside the tunnel, or the
                     # core's dial to the server loops back into the connector.
                     exclude_addresses=excluded_addresses(job),
+                    # A config that names its own resolver keeps it, tried first.
+                    dns_server=str(job.get("dns_server") or ""),
+                    bootstrap={str(k): str(v) for k, v in (job.get("bootstrap") or {}).items()},
+                    # The profile's own routing, so the device is split the way
+                    # the config says rather than the way we would have chosen.
+                    profile_rules=job.get("routing_rules") or [],
+                    tunnel_tag=str(job.get("tunnel_tag") or "proxy-out"),
+                    blackhole_tags=job.get("blackhole_tags") or [],
+                    known_tags=job.get("known_tags") or [],
+                    # Every address the endpoint resolved to: the connector dials
+                    # these after the tunnel owns the default route, so each needs
+                    # a way out of its own.
+                    endpoint_addresses=[str(address) for address, _port in endpoints],
                 )
                 self._bridge.start()
                 self._running = True
@@ -772,7 +1053,10 @@ class _Helper:
             # underneath (resolv.conf, resolvectl, or the adapter's own servers)
             # is the resolver's business, not this helper's.
             self._check_still_wanted()
-            dns_ok, dns_message = resolver.apply(interface)
+            # A config that names plain-address resolvers keeps them; ours is
+            # only the fallback when it names none.
+            wanted = tuple(str(item) for item in (job.get("resolvers") or ()) if str(item).strip())
+            dns_ok, dns_message = resolver.apply(interface, servers=wanted or resolver.PUBLIC_RESOLVERS)
             self.status.log(f"dns: {dns_message}")
             if not dns_ok:
                 raise TunError(
@@ -902,7 +1186,7 @@ def main(argv: list[str] | None = None) -> int:
         ok, message = check_tun_prerequisites()
         print(json.dumps({"ok": ok, "detail": message, "platform": sys.platform}))
         return 0 if ok else 1
-    return _Helper(directory, parent_pid=args.parent_pid).serve()
+    return _Helper(directory, parent_pid=args.parent_pid, owner_uid=args.owner_uid).serve()
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from tunnelconnect import doh_bootstrap
 from tunnelconnect.connectors import create_connector
 from tunnelconnect.loader import load_from_bytes
 from tunnelconnect.profile import ConnectionKind, ConnectionProfile, substitute_placeholders
@@ -138,16 +139,8 @@ def payload_retry_request(profile: ConnectionProfile) -> tuple[bytes, str] | Non
 
 
 def _resolve(profile: ConnectionProfile) -> list[str]:
-    try:
-        infos = socket.getaddrinfo(profile.connect_host, profile.connect_port, type=socket.SOCK_STREAM)
-    except OSError:
-        return []
-    addresses = []
-    for info in infos:
-        address = str(info[4][0])
-        if address not in addresses:
-            addresses.append(address)
-    return addresses
+    """The addresses behind the config's server name, system resolver first, DoH after."""
+    return doh_bootstrap.resolve_all(profile.connect_host, port=profile.connect_port or 443)
 
 
 def _addresses_to_try(profile: ConnectionProfile) -> list[str]:
@@ -167,13 +160,9 @@ def _addresses_to_try(profile: ConnectionProfile) -> list[str]:
     # these resolves to a host that is not a CDN at all.
     name = front_name(profile)
     if name and name != profile.connect_host:
-        try:
-            for info in socket.getaddrinfo(name, profile.connect_port, type=socket.SOCK_STREAM):
-                address = str(info[4][0])
-                if address not in candidates:
-                    candidates.append(address)
-        except OSError:
-            pass
+        for address in doh_bootstrap.resolve_all(name, port=profile.connect_port or 443):
+            if address not in candidates:
+                candidates.append(address)
     if not ipv6_available():
         candidates = [address for address in candidates if not _is_v6(address)]
     return candidates

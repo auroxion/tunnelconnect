@@ -42,6 +42,47 @@ class ConnectionKind(enum.Enum):
     HTTP_PROXY = "http_proxy"
 
 
+_DNS_KEYS = ("dns", "dns1", "dns2", "dnsserver", "dns_server", "resolver", "nameserver", "name_server")
+
+
+def _dns_server_from(config: object) -> str:
+    """The resolver a config names, as "host" or "host:port", or ""."""
+    if not isinstance(config, dict):
+        return ""
+    for key, value in config.items():
+        name = str(key).strip().lower().replace("-", "_").replace(" ", "_")
+        if name not in _DNS_KEYS:
+            continue
+        text = str(value or "").strip()
+        if not text:
+            continue
+        host, _, port = text.partition(":")
+        if host.count(".") == 3 and all(part.isdigit() for part in host.split(".")):
+            return text if port.isdigit() else host
+    return ""
+
+
+def _split_embedded_port(host: str, port: int) -> tuple[str, int]:
+    """Split a host field that kept its port inside it ("1.2.3.4:443").
+
+    Some exports store the two together. Splitting here means every consumer
+    (the probe, the connectors, the generated core config) sees a bare host and
+    a port, so the port cannot be appended a second time. The port inside the
+    host wins only when the profile has none or the two already agree; a real
+    disagreement is left alone rather than guessed at.
+    """
+    text = (host or "").strip()
+    if text.count(":") != 1:
+        return host, port
+    name, _, tail = text.partition(":")
+    if not name or not tail.isdigit():
+        return host, port
+    value = int(tail)
+    if port and int(port) != value:
+        return host, port
+    return name, value
+
+
 @dataclasses.dataclass
 class ConnectionProfile:
     """A normalized, connector-ready description of one server/route.
@@ -114,10 +155,19 @@ class ConnectionProfile:
     proxy_username: str = ""
     proxy_password: str = ""
 
+    #: A resolver the config itself names. Tried before any built-in one, so a
+    #: config written for one server keeps resolving when that server is all the
+    #: far end can reach.
+    dns_server: str = ""
+
     outbound: dict[str, Any] = dataclasses.field(default_factory=dict)
     core_config: dict[str, Any] = dataclasses.field(default_factory=dict)
     extra: dict[str, Any] = dataclasses.field(default_factory=dict)
     raw: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.connect_host, self.connect_port = _split_embedded_port(self.connect_host, self.connect_port)
+        self.ssh_host, self.ssh_port = _split_embedded_port(self.ssh_host, self.ssh_port)
 
 
 # ---------------------------------------------------------------------------
@@ -1421,6 +1471,7 @@ def _from_generic_scan(decoded: DecodedConfig) -> list[ConnectionProfile]:
             password=found.get("password") if found.get("password") else None,
             ssh_host=host,
             ssh_port=port,
+            dns_server=_dns_server_from(data),
             sni=str(found.get("sni", "")),
             raw=data,
             extra={"source_config": data},
@@ -1514,8 +1565,100 @@ def _from_tls(decoded: DecodedConfig) -> list[ConnectionProfile]:
     )
 
 
+def _from_netmod(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    """NetMod keeps the entry it uses at an index, not at a fixed key.
+
+    ``config["SSH"]`` is a list of entries and ``config["SSH Index"]`` says which
+    one the app last selected; the same goes for ``Proxy``. Reading the list as a
+    dictionary found nothing, which is why a config that works in NetMod imported
+    here with no credentials at all. A v2ray config carried inside the file still
+    wins, so a config that imported before keeps importing the same way.
+    """
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+    embedded = _find_embedded_v2ray(data, source_format=decoded.format_id, raw=data)
+    if embedded is not None:
+        return [embedded]
+
+    config = data.get("config")
+    if not isinstance(config, dict):
+        config = data
+
+    ssh_entries = config.get("SSH")
+    if not isinstance(ssh_entries, list) or not ssh_entries:
+        raise ProfileError(
+            "This NetMod config carries no SSH entry to connect with. "
+            "Open the logs panel to inspect the raw decrypted JSON."
+        )
+    ssh_index = _to_int(config.get("SSH Index"), 0)
+    if not 0 <= ssh_index < len(ssh_entries):
+        ssh_index = 0
+    ssh = ssh_entries[ssh_index]
+    if not isinstance(ssh, dict):
+        raise ProfileError("This NetMod config's SSH entry is not readable.")
+
+    host = str(_pick(ssh, "Host") or "").strip()
+    if not host:
+        raise ProfileError("This NetMod config's SSH entry names no server.")
+    port = _to_int(_pick(ssh, "Port"), 22) or 22
+    username = str(_pick(ssh, "User") or "").strip()
+    password = str(_pick(ssh, "Pass") or "")
+    remark = str(_pick(ssh, "Remark") or "").strip()
+
+    # The Proxy list works the same way: an index of -1 means "no proxy".
+    connect_host, connect_port = host, port
+    proxy_entries = config.get("Proxy")
+    proxy_index = _to_int(config.get("Proxy Index"), -1)
+    if isinstance(proxy_entries, list) and 0 <= proxy_index < len(proxy_entries):
+        proxy = proxy_entries[proxy_index]
+        if isinstance(proxy, dict):
+            proxy_host = str(_pick(proxy, "Host") or "").strip()
+            if proxy_host:
+                connect_host = proxy_host
+                connect_port = _to_int(_pick(proxy, "Port"), 443) or 443
+
+    payload = _substitute_payload(_payload_value(config.get("Payload")), target_host=host, target_port=port)
+    sni = _payload_value(config.get("SNI")).strip()
+
+    return [
+        ConnectionProfile(
+            name=remark or f"{decoded.format_label} profile",
+            kind=ConnectionKind.SSH_PAYLOAD,
+            source_format=decoded.format_id,
+            connect_host=connect_host,
+            connect_port=connect_port,
+            payload=payload,
+            username=username,
+            password=password or None,
+            ssh_host=host,
+            ssh_port=port,
+            sni=sni,
+            dns_server=_dns_server_from(config),
+            extra={"netmod_ssh_index": ssh_index, "netmod_proxy_index": proxy_index},
+            raw=data,
+        )
+    ]
+
+
+def _pick(entry: dict[str, Any], name: str) -> Any:
+    """A NetMod field, matched without regard to the case it was written in."""
+    wanted = name.lower()
+    for key, value in entry.items():
+        if str(key).strip().lower() == wanted:
+            return value
+    return None
+
+
+def _payload_value(field: Any) -> str:
+    """NetMod wraps payload and SNI in {"Value": ..., "Locked": ...}."""
+    if isinstance(field, dict):
+        value = field.get("Value")
+        return "" if value is None else str(value)
+    return "" if field is None else str(field)
+
+
 _BUILDERS = {
     "http_custom": _from_http_custom,
+    "netmod": _from_netmod,
     "hat": _from_hat,
     "npvs": _from_npvs,
     "slipnet": _from_slipnet,

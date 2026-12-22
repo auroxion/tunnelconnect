@@ -45,6 +45,7 @@ class BaseConnector(abc.ABC):
         max_retries: int = 3,
         retry_backoff: float = 2.0,
         artifact_dir: Path | None = None,
+        endpoint_address: str = "",
     ) -> None:
         self.profile = profile
         self.local_port = local_port
@@ -57,6 +58,12 @@ class BaseConnector(abc.ABC):
         # generated config and the core's own output. None means "wherever is
         # sensible for this backend", which for a subprocess core is a temp dir.
         self.artifact_dir = artifact_dir
+        #: The address the tunnel endpoint's own name resolved to before the
+        #: tunnel existed. Windows has no local resolver answering that name
+        #: once the device is routed, so there the dial goes to this address
+        #: while SNI and Host keep carrying the name the config gave. Everywhere
+        #: else it is unused: the app's own resolver answers the name.
+        self.endpoint_address = endpoint_address
         self._thread: threading.Thread | None = None
         self._stop_event = threading.Event()
         self._status = ConnectorStatus.DISCONNECTED
@@ -65,13 +72,23 @@ class BaseConnector(abc.ABC):
     def status(self) -> ConnectorStatus:
         return self._status
 
+    def verify_upstream(self, *, timeout: float = 8.0, attempts: int = 3) -> str | None:
+        """Prove the connector can reach the profile's server; None means proven.
+
+        A backend that dials before it reports its endpoint has already proved
+        it, so the default is nothing to do. A backend that dials lazily - a
+        proxy core, which connects when traffic first needs it - has proved
+        nothing by opening a local listener, and overrides this.
+        """
+        return None
+
     @property
     def upstream_address(self) -> str:
-        """The address the connector actually dialled, once it has resolved one.
+        """The address a connector resolved for itself, if any connector does.
 
-        A host behind a rotating DNS record can answer a fresh lookup with a
-        different address than the one this connector is using, so the caller
-        that builds the kill switch reads this instead of trusting a new lookup.
+        No connector pins one any more: the dial goes to the hostname the config
+        named, so the kill switch resolves it itself. The property stays because
+        the caller adds it to the endpoint list when a connector does have one.
         """
         return getattr(self, "_pinned_address", "") or ""
 

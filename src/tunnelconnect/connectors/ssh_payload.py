@@ -7,11 +7,13 @@ import ipaddress
 import re
 import json
 import os
+import shlex
 import shutil
 import socket
 import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 from collections import deque
@@ -185,11 +187,27 @@ class SshPayloadConnector(BaseConnector):
         self._chain_process: subprocess.Popen[str] | None = None
         self._chain_config_path: Path | None = None
         self._chain_output: deque[str] = deque(maxlen=400)
-        # Resolved once, on the first attempt (before the tunnel exists) and
-        # reused on every retry: a reconnect while the TUN is up would otherwise
-        # ask the tunnel's DNS to resolve the server the tunnel needs in order
-        # to exist, which is the same self-dial loop by another route.
-        self._pinned_address: str = ""
+
+    def _dial_host(self, profile: ConnectionProfile) -> str:
+        """The address to dial: the config's name, except on Windows.
+
+        Windows has no resolver of ours answering the endpoint's own name once
+        the device is routed, so there the dial goes to the address the name
+        resolved to before the tunnel existed. SNI and the Host header still
+        carry the name, so the front and the certificate see what the config
+        said.
+        """
+        address = (self.endpoint_address or "").strip()
+        host = (profile.connect_host or "").strip()
+        if sys.platform == "win32" and address and host and address != host:
+            if not getattr(self, "_said_windows_pin", False):
+                self._said_windows_pin = True
+                self.log(
+                    f"stage=tcp_connect: dialling {host} at {address} on Windows, because the routed device "
+                    f"cannot resolve the endpoint's own name; the Host header and SNI still say {host}"
+                )
+            return address
+        return host
 
     def _connect_and_serve(self, stop_event: threading.Event) -> None:
         profile = self.profile
@@ -208,14 +226,13 @@ class SshPayloadConnector(BaseConnector):
                 f"when the SSH endpoint is {profile.ssh_host}:{profile.ssh_port}; profile is misconfigured"
             )
 
-        if not self._pinned_address:
-            try:
-                self._pinned_address = socket.gethostbyname(profile.connect_host)
-            except OSError:
-                self._pinned_address = ""
-        dial_host = self._pinned_address or profile.connect_host
-        if dial_host != profile.connect_host:
-            self.log(f"stage=tcp_connect: dialling {profile.connect_host} at {dial_host}, so no DNS is needed")
+        # The config's hostname is dialled as a name. Resolving it here and
+        # dialling the address instead was our decision, not the config's: it
+        # froze one member of a rotating record for the whole session, and the
+        # config's own selection never got a say. Resolving the tunnel's own
+        # server while the tunnel is what does the resolving is a real loop, but
+        # it is the resolver's job to break it, not this dial's.
+        dial_host = self._dial_host(profile)
         self.log(f"stage=tcp_connect: connecting to {profile.connect_host}:{profile.connect_port} ...")
         sock = socket.create_connection(
             (dial_host, profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
@@ -249,6 +266,12 @@ class SshPayloadConnector(BaseConnector):
             self._authenticate(transport)
             transport = self._connect_jump_chain(transport)
             self._transport = transport
+        except paramiko.AuthenticationException as exc:
+            # A rejected login is neither a banner nor a gateway problem. Filed
+            # under ssh_banner it sent the reader to the wrong stage.
+            raise ConnectorError(
+                f"stage=ssh_auth: the server rejected these credentials ({exc})"
+            ) from exc
         except paramiko.SSHException as exc:
             message = str(exc)
             lowered = message.lower()
@@ -636,7 +659,7 @@ class SshPayloadConnector(BaseConnector):
             f"stage=gateway_response: {status_code} for the whole payload; retrying this attempt with the "
             f"last request on its own ({first_line})"
         )
-        dial_host = self._pinned_address or self.profile.connect_host
+        dial_host = self._dial_host(self.profile)
         try:
             sock = socket.create_connection(
                 (dial_host, self.profile.connect_port), timeout=_TCP_CONNECT_TIMEOUT_SECONDS
@@ -756,7 +779,14 @@ class SshPayloadConnector(BaseConnector):
         helper = self.profile.extra.get("udp_helper_command") if isinstance(self.profile.extra, dict) else None
         if not helper or self._transport is None or not self._transport.is_active():
             raise ChannelOpenError("SSH UDP forwarding requires an active remote UDP helper command")
-        command = str(helper).format(host=dest_host, port=dest_port)
+        # The host arrives from whatever local program is using the SOCKS proxy,
+        # and this string becomes a command that runs on the server. It is
+        # quoted here as well as validated at the SOCKS parser: the parser is
+        # the boundary, and this is the one place the value is turned into a
+        # command line.
+        command = str(helper).format(
+            host=shlex.quote(str(dest_host)), port=shlex.quote(str(dest_port))
+        )
         channel = self._transport.open_session()
         channel.exec_command(command)
         frame = struct.pack("!H", len(payload)) + payload

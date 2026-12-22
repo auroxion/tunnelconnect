@@ -18,10 +18,12 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
-from tunnelconnect import bundled, winproc
+from tunnelconnect import bundled
+from tunnelconnect import routing, winproc
+from tunnelconnect.dns_chain import DEFAULT_PROVIDERS, DnsChain
 
 TUN_INTERFACE = "tunnelconnect0"
 TUN_ADDRESS = "172.19.0.1/30"
@@ -56,6 +58,27 @@ _STARTUP_TIMEOUT_SECONDS = 10.0
 _INTERFACE_GONE_TIMEOUT_SECONDS = 5.0
 _IP_COMMAND_TIMEOUT_SECONDS = 5.0
 _LOG_TAIL_LINES = 20
+
+#: sing-box writes one line per failed lookup, so a tunnel whose upstreams are
+#: not answering fills the log with the same sentence hundreds of times before
+#: anything else can be read. Those lines are folded into a state line, the way
+#: the DNS chain's own "could not be reached" lines already are: the burst is
+#: said once, with a count, and every raw line still goes to the diagnostics
+#: tail, so nothing is lost when the tunnel fails and the tail is dumped.
+_DNS_FAILURE_LINE = re.compile(
+    r"\bdns: exchange failed for (?P<name>\S+?)\.?\s+IN\s+(?P<type>[A-Z0-9]+)\s*:?\s*(?P<reason>.*)$"
+)
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+#: How long the burst has to stop before its count is said, and the longest a
+#: burst that never stops is held back. Short enough to land next to the lines
+#: that explain it, long enough to cover the whole burst.
+_DNS_STATE_SETTLE_SECONDS = 1.5
+_DNS_STATE_WINDOW_SECONDS = 10.0
+
+#: The levels at which sing-box's per-query lines are folded. A config that asks
+#: for debug or info asked for the detail, and gets every line it asked for.
+_QUIET_CORE_LEVELS = frozenset({"warn", "warning", "error", "fatal", "panic", ""})
 
 _PR_SET_PDEATHSIG = 1
 
@@ -111,6 +134,22 @@ def _uses_typed_dns_servers(version: tuple[int, int, int] | None) -> bool:
     return version >= (1, 12, 0)
 
 
+def upstream_refusal(host: str, port: int, timeout: float = 2.0) -> str:
+    """Why the tunnel's upstream cannot carry anything, or "" when it is listening.
+
+    The tunnel forwards every connection to one loopback port owned by the
+    connector. A tunnel built with a port nothing listens on carries nothing,
+    logs "connection refused" per connection, and reads exactly like a working
+    tunnel with broken DNS - which is how an hour went missing. This asks the
+    one question that settles it before the config that names the port is built.
+    """
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return ""
+    except OSError as exc:
+        return str(exc) or exc.__class__.__name__
+
+
 def build_tun_config(
     *,
     upstream_host: str,
@@ -119,6 +158,13 @@ def build_tun_config(
     sing_box_version: tuple[int, int, int] | None = None,
     exclude_addresses: Sequence[str] = (),
     interface_name: str = TUN_INTERFACE,
+    dns_port: int = 0,
+    profile_rules: Sequence[dict[str, object]] | None = None,
+    tunnel_tag: str = "proxy-out",
+    tunnel_outbound: str = "proxy-out",
+    blackhole_tags: Iterable[str] = (),
+    known_tags: Iterable[str] | None = None,
+    notes: list[str] | None = None,
 ) -> dict[str, object]:
     """Build the sing-box TUN configuration without starting a process.
 
@@ -183,9 +229,32 @@ def build_tun_config(
     else:
         outbounds.append({"type": "dns", "tag": "dns-out"})
         rules.append({"protocol": "dns", "outbound": "dns-out"})
-    rules.append({"ip_cidr": list(_DIRECT_CIDRS) + excluded, "outbound": "direct"})
-    # Do not send the local SOCKS endpoint back through the TUN.
+    # Do not send the local SOCKS endpoint back through the TUN. This comes
+    # before the profile's rules, not after: a profile whose first rule sends
+    # everything through the tunnel would otherwise route the tunnel's own dial
+    # into the tunnel, and nothing would ever come up.
     rules.append(endpoint_rule)
+    # The profile's own rules, translated. They sit here, ahead of our LAN
+    # defaults, because a config that means "send 10.0.0.0/8 through the tunnel"
+    # is asking for exactly that; where the profile says nothing about a
+    # destination, the defaults below still keep the LAN on the physical link.
+    translated, profile_notes = routing.translate_rules(
+        profile_rules,
+        tunnel_tag=tunnel_tag,
+        blackhole_tags=blackhole_tags,
+        known_tags=known_tags,
+        modern_actions=modern_actions,
+        inbound_tag="tun-in",
+        block_tag="block-out",
+        outbound=tunnel_outbound,
+    )
+    if notes is not None:
+        notes.extend(profile_notes)
+    if translated:
+        rules.extend(translated)
+        if not modern_actions and any(rule.get("outbound") == "block-out" for rule in translated):
+            outbounds.append({"type": "block", "tag": "block-out"})
+    rules.append({"ip_cidr": list(_DIRECT_CIDRS) + excluded, "outbound": "direct"})
     if not upstream_supports_udp:
         if modern_actions:
             rules.append({"network": "udp", "action": "reject"})
@@ -193,8 +262,18 @@ def build_tun_config(
             outbounds.append({"type": "block", "tag": "block-out"})
             rules.append({"network": "udp", "outbound": "block-out"})
 
-    if typed_dns:
+    if dns_port:
+        # The app's own chain answers on loopback and tries resolvers in order.
+        # sing-box takes one upstream and has no fallback of its own, so a single
+        # DoH provider used to decide whether a working tunnel could resolve.
         dns_server: dict[str, object] = {
+            "type": "udp",
+            "tag": "proxy-dns",
+            "server": "127.0.0.1",
+            "server_port": dns_port,
+        }
+    elif typed_dns:
+        dns_server = {
             "type": "https",
             "tag": "proxy-dns",
             "server": _DNS_SERVER_HOST,
@@ -220,6 +299,63 @@ def build_tun_config(
 
 
 # -- interface and route inspection -----------------------------------------
+
+
+#: The table and rule preference sing-box uses for its own auto_route. We read
+#: them rather than assume them, but they are the fallback when nothing is
+#: there yet and we have to install the route ourselves.
+_FALLBACK_ROUTE_TABLE = "2022"
+_IP_RULE_PREF = "2000"
+
+
+def _route_family(address: str) -> str:
+    return "6" if ":" in address else "4"
+
+
+def _physical_default(family: str) -> tuple[str, str] | None:
+    """(gateway, device) of the physical default route, or None.
+
+    Read, never assumed: the gateway is the machine's, and a wrong one would
+    send the endpoint's traffic somewhere it cannot go.
+    """
+    code, output = _run_ip(f"-{family}", "route", "show", "default")
+    if code != 0:
+        return None
+    for line in output.splitlines():
+        fields = line.split()
+        if not fields or fields[0] != "default" or "dev" not in fields:
+            continue
+        device = fields[fields.index("dev") + 1]
+        gateway = fields[fields.index("via") + 1] if "via" in fields else ""
+        return gateway, device
+    return None
+
+
+def endpoint_route_commands(addresses: Sequence[str], table: str) -> list[list[str]]:
+    """The ip route commands that keep the tunnel endpoint out of the tunnel.
+
+    A connector that dials lazily - every core we run as a connector - makes its
+    upstream connection after the TUN has taken the default route. Without a
+    route of its own the endpoint has no way out, and the dial fails with
+    "network is unreachable" before any firewall rule is consulted.
+    """
+    commands: list[list[str]] = []
+    for family in ("4", "6"):
+        wanted = [address for address in addresses if _route_family(address) == family]
+        if not wanted:
+            continue
+        physical = _physical_default(family)
+        if physical is None:
+            continue
+        gateway, device = physical
+        for address in wanted:
+            prefix = f"{address}/{'32' if family == '4' else '128'}"
+            command = [f"-{family}", "route", "replace", prefix]
+            if gateway:
+                command += ["via", gateway]
+            command += ["dev", device, "table", table]
+            commands.append(command)
+    return commands
 
 
 def _run_ip(*args: str) -> tuple[int, str]:
@@ -692,6 +828,109 @@ def _child_spawner() -> _ChildSpawner:
         return _spawner
 
 
+class _DnsNoise:
+    """Fold sing-box's per-query DNS failures into one state line per burst.
+
+    A line per query is not more information: every one of them is the same
+    answer to the same question, and a hundred of them push the line that says
+    why out of the log. What the reader needs is the count, the names, and the
+    reason - and a warning when the chain does not explain them, because then
+    the core's own DNS is failing rather than reporting a known outage.
+
+    The level is the TUN config's own: a config that asks for debug or info
+    asked for the detail, so nothing is folded there.
+    """
+
+    def __init__(
+        self,
+        *,
+        level: str = "",
+        settle: float = _DNS_STATE_SETTLE_SECONDS,
+        window: float = _DNS_STATE_WINDOW_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        upstream_reachable: Callable[[], bool] | None = None,
+    ) -> None:
+        self.level = (level or "").strip().lower()
+        self.settle = max(0.0, settle)
+        self.window = max(1.0, window)
+        self._clock = clock
+        self._reachable = upstream_reachable or (lambda: None)
+        self._pending: dict[tuple[str, str], int] = {}
+        self._reasons: collections.Counter[str] = collections.Counter()
+        self._since: float | None = None
+        self._last_failure = 0.0
+
+    @property
+    def quiet(self) -> bool:
+        return self.level in _QUIET_CORE_LEVELS
+
+    def feed(self, text: str) -> list[str]:
+        """The lines to log for this one line of core output."""
+        if not self.quiet:
+            return [text]
+        match = _DNS_FAILURE_LINE.search(_ANSI_ESCAPE.sub("", text))
+        if match is None:
+            return [text]
+        now = self._clock()
+        if self._since is None:
+            self._since = now
+        key = (match.group("name"), match.group("type"))
+        self._pending[key] = self._pending.get(key, 0) + 1
+        reason = match.group("reason").strip()
+        if reason:
+            self._reasons[reason] += 1
+        self._last_failure = now
+        return self.settled()
+
+    def settled(self) -> list[str]:
+        """The state line for a burst that has stopped, or for one that will not."""
+        if not self._pending:
+            return []
+        now = self._clock()
+        idle = now - self._last_failure
+        if idle >= self.settle or (self._since is not None and now - self._since >= self.window):
+            return [self._state_line(final=False)]
+        return []
+
+    def flush(self) -> list[str]:
+        """Whatever is still folded, said once as a total (at teardown)."""
+        if not self._pending:
+            return []
+        return [self._state_line(final=True)]
+
+    def _state_line(self, *, final: bool) -> str:
+        pending, self._pending = self._pending, {}
+        reasons, self._reasons = self._reasons, collections.Counter()
+        self._since = None
+        total = sum(pending.values())
+        names = sorted({name for name, _type in pending})
+        shown = ", ".join(names[:3])
+        if len(names) > 3:
+            shown += f" and {len(names) - 3} more"
+        lookups = f"{total} lookup" + ("" if total == 1 else "s")
+        reason = ""
+        for text, _count in reasons.most_common():
+            if "cancel" in text.lower():
+                # A lookup cut short by the tunnel stopping is not a failure to
+                # report; it is what teardown looks like.
+                continue
+            reason = text
+            break
+        if not reason:
+            reason = "cut short when the tunnel stopped"
+        if final:
+            head = f"dns: sing-box failed {lookups} for {shown} while the tunnel was up"
+        else:
+            head = f"dns: sing-box failed {lookups} for {shown} in the last {self.window:.0f}s"
+        line = f"{head}: {reason}"
+        reachable = self._reachable()
+        if reachable is False:
+            line += "; the chain has no reachable upstream, so this is that outage counted once"
+        elif reachable is True:
+            line += "; the chain has a reachable upstream, so this is sing-box's own failure"
+        return line
+
+
 class TunBridge:
     """Run sing-box with a TUN inbound chained to a local SOCKS5 proxy."""
 
@@ -703,17 +942,54 @@ class TunBridge:
         on_log: Callable[[str], None],
         upstream_supports_udp: bool = True,
         exclude_addresses: Sequence[str] = (),
+        dns_server: str = "",
+        bootstrap: dict[str, str] | None = None,
+        endpoint_addresses: Sequence[str] = (),
+        profile_rules: Sequence[dict[str, object]] | None = None,
+        tunnel_tag: str = "proxy-out",
+        blackhole_tags: Iterable[str] = (),
+        known_tags: Iterable[str] | None = None,
     ) -> None:
         self.upstream_host = upstream_host
         self.upstream_port = upstream_port
         self.upstream_supports_udp = upstream_supports_udp
         self.exclude_addresses = tuple(exclude_addresses)
+        self.dns_server = dns_server.strip()
+        # The tunnel endpoint's own name, already resolved outside the tunnel:
+        # the core needs that name before the tunnel it is building exists.
+        self.bootstrap = dict(bootstrap or {})
+        #: Every address the connector's endpoint resolved to. Each one needs a
+        #: route of its own once the tunnel owns the default route, or a
+        #: lazily-dialling connector has nowhere to send its upstream connection.
+        self.endpoint_addresses = tuple(endpoint_addresses)
+        #: The profile's own routing rules, so full-device mode splits traffic
+        #: the way the config says instead of the way we would have chosen.
+        self.profile_rules = tuple(profile_rules or ())
+        self.tunnel_tag = tunnel_tag
+        self.blackhole_tags = tuple(blackhole_tags)
+        self.known_tags = None if known_tags is None else tuple(known_tags)
+        self._dns_chain: DnsChain | None = None
+        #: Routes we added for the endpoint, as (family, prefix, table), and
+        #: whether we had to install the tunnel's own route and rule.
+        self._endpoint_routes: list[tuple[str, str, str]] = []
+        self._own_route = False
+        self._own_rule = False
         self.interface = TUN_INTERFACE
         self._on_log = on_log
         self._process: subprocess.Popen[str] | None = None
         self._config_path: Path | None = None
         self._reader: threading.Thread | None = None
         self._recent: collections.deque[str] = collections.deque(maxlen=_LOG_TAIL_LINES)
+        #: The TUN config's own log level decides whether sing-box's per-query
+        #: lines are folded into a state line; see _DnsNoise.
+        self._log_level = ""
+        self._dns_noise = _DnsNoise(upstream_reachable=self._chain_reachable)
+        self._log_stop = threading.Event()
+        self._log_ticker: threading.Thread | None = None
+
+    def _chain_reachable(self) -> bool | None:
+        chain = self._dns_chain
+        return None if chain is None else chain.upstream_reachable
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -721,11 +997,32 @@ class TunBridge:
         """Start sing-box and prove the tunnel is actually up before returning."""
         if self._process is not None and self._process.poll() is None:
             raise TunError("TUN bridge is already running")
+        refused = upstream_refusal(self.upstream_host, self.upstream_port)
+        if refused:
+            raise TunError(
+                f"the tunnel would forward to {self.upstream_host}:{self.upstream_port}, and nothing is "
+                f"listening there ({refused}). The connector that owns that port is not running, so this "
+                "tunnel would carry nothing; it is refused rather than brought up looking healthy."
+            )
         prerequisites_ok, prerequisite_message = check_tun_prerequisites()
         if not prerequisites_ok:
             raise TunError(prerequisite_message)
         binary = bundled.core_binary("sing-box")
         assert binary is not None
+
+        # The chain comes up before the config is built: the config names its
+        # port. A profile that carries its own resolver goes first, so a config
+        # written for one server keeps working.
+        providers = ([self.dns_server] if self.dns_server else []) + list(DEFAULT_PROVIDERS)
+        self._dns_chain = DnsChain(
+            socks_host=self.upstream_host,
+            socks_port=self.upstream_port,
+            providers=providers,
+            on_log=self._on_log,
+        )
+        self._dns_chain.start()
+        for name, address in self.bootstrap.items():
+            self._dns_chain.add_bootstrap(name, address)
 
         self._prepare_config(binary)
 
@@ -738,11 +1035,20 @@ class TunBridge:
         if self._process.stdout is not None:
             self._reader = threading.Thread(target=self._read_output, daemon=True, name="tunnelconnect-tun-log")
             self._reader.start()
+        self._log_stop.clear()
+        self._log_ticker = threading.Thread(
+            target=self._drain_dns_state, daemon=True, name="tunnelconnect-tun-dns"
+        )
+        self._log_ticker.start()
 
         ready, detail = self._wait_until_ready()
         if not ready:
             self.stop()
             raise TunError(detail)
+        self._install_endpoint_routes()
+
+    def _dns_chain_port(self) -> int:
+        return self._dns_chain.port if self._dns_chain is not None else 0
 
     def _prepare_config(self, binary: str) -> dict[str, object]:
         """Build the config, validate it, and adapt the DNS block if the core wants the other shape.
@@ -764,18 +1070,29 @@ class TunBridge:
 
         last_error: TunError | None = None
         for index, version in enumerate(order):
+            notes: list[str] = []
             candidate = build_tun_config(
                 upstream_host=self.upstream_host,
                 upstream_port=self.upstream_port,
                 upstream_supports_udp=self.upstream_supports_udp,
                 sing_box_version=version,
                 exclude_addresses=self.exclude_addresses,
+                dns_port=self._dns_chain_port(),
+                profile_rules=self.profile_rules,
+                tunnel_tag=self.tunnel_tag,
+                blackhole_tags=self.blackhole_tags,
+                known_tags=self.known_tags,
+                notes=notes,
             )
+            for note in notes:
+                self._on_log(note)
             self._write_config(candidate)
             try:
                 self._check_config(binary)
                 if index:
                     self._on_log(f"TUN: this sing-box wanted the {version} config shape; using it")
+                log_block = candidate.get("log") if isinstance(candidate.get("log"), dict) else {}
+                self._dns_noise.level = str(log_block.get("level") or "")
                 return candidate
             except TunError as exc:
                 last_error = exc
@@ -837,7 +1154,90 @@ class TunBridge:
             time.sleep(0.1)
         if not interface_present(self.interface):
             return False, f"sing-box started but the {self.interface} interface never appeared"
+        # A route that appears a few hundred milliseconds late is not a missing
+        # route: settle, look again, and only then put one there ourselves.
+        for _ in range(10):
+            time.sleep(0.1)
+            route_ok, route_detail = route_present(self.interface)
+            if route_ok:
+                return True, route_detail
+        if self._install_tunnel_route():
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                route_ok, route_detail = route_present(self.interface)
+                if route_ok:
+                    return True, f"{route_detail} (installed by this app, not by sing-box)"
+                time.sleep(0.1)
         return False, f"sing-box started but traffic is not routed through {self.interface}: {route_detail}"
+
+    def _route_table(self) -> str:
+        """The table holding the tunnel's default route, read not assumed."""
+        found = _route_table_for_interface(self.interface)
+        if found and found != "main":
+            return found
+        return _FALLBACK_ROUTE_TABLE
+
+    def _install_endpoint_routes(self) -> None:
+        """Give the endpoint a way out that does not go through the tunnel."""
+        if not self.endpoint_addresses:
+            return
+        table = self._route_table()
+        installed = 0
+        for command in endpoint_route_commands(self.endpoint_addresses, table):
+            code, output = _run_ip(*command)
+            prefix = command[3]
+            if code == 0:
+                self._endpoint_routes.append((command[0], prefix, table))
+                installed += 1
+            else:
+                self._on_log(f"TUN: could not route {prefix} outside the tunnel: {output.strip()}")
+        if installed:
+            self._on_log(
+                f"TUN: the tunnel endpoint keeps a route of its own in table {table} "
+                f"({installed} address(es)); a connector that dials later can still reach it"
+            )
+
+    def _remove_endpoint_routes(self) -> None:
+        for family, prefix, table in self._endpoint_routes:
+            code, output = _run_ip(family, "route", "del", prefix, "table", table)
+            if code != 0 and "No such process" not in output and "not found" not in output.lower():
+                self._on_log(f"TUN: could not remove the endpoint route {prefix}: {output.strip()}")
+        self._endpoint_routes.clear()
+
+    def _remove_own_route(self) -> None:
+        if self._own_rule:
+            _run_ip("-4", "rule", "del", "pref", _IP_RULE_PREF, "lookup", _FALLBACK_ROUTE_TABLE)
+            self._own_rule = False
+        if self._own_route:
+            _run_ip("-4", "route", "del", "default", "dev", self.interface, "table", _FALLBACK_ROUTE_TABLE)
+            self._own_route = False
+
+    def _install_tunnel_route(self) -> bool:
+        """Install the tunnel's own default route when auto_route did not.
+
+        Only reached when the route is still missing after the wait: sing-box's
+        own auto_route is what normally puts it there, and a retry that reuses
+        the helper can lose it. The caller re-verifies, so this is not a claim
+        that traffic flows.
+        """
+        table = _FALLBACK_ROUTE_TABLE
+        code, output = _run_ip("-4", "route", "replace", "default", "dev", self.interface, "table", table)
+        if code != 0:
+            self._on_log(f"TUN: could not install the tunnel route ourselves: {output.strip()}")
+            return False
+        self._own_route = True
+        code, rules = _run_ip("-4", "rule", "show")
+        if code == 0 and f"lookup {table}" not in rules:
+            code, output = _run_ip("-4", "rule", "add", "pref", _IP_RULE_PREF, "lookup", table)
+            if code != 0:
+                self._on_log(f"TUN: installed the route but not the rule that selects it: {output.strip()}")
+            else:
+                self._own_rule = True
+        self._on_log(
+            "TUN: sing-box did not leave a default route through the interface, so this attempt installed "
+            "one; the traffic check that follows decides whether it works"
+        )
+        return True
 
     def _read_output(self) -> None:
         process = self._process
@@ -845,11 +1245,25 @@ class TunBridge:
             return
         for line in process.stdout:
             text = line.rstrip()
+            # The tail keeps every raw line, folded or not: it is what a failed
+            # start or a crash is explained with.
             self._recent.append(text)
-            self._on_log(f"TUN: {text}")
+            for line_to_log in self._dns_noise.feed(text):
+                self._on_log(f"TUN: {line_to_log}")
+
+    def _drain_dns_state(self) -> None:
+        """Say the folded DNS state when a burst stops, even if nothing follows it."""
+        while not self._log_stop.wait(0.5):
+            for line in self._dns_noise.settled():
+                self._on_log(f"TUN: {line}")
 
     def stop(self) -> None:
         """Stop sing-box and wait until the interface is really gone."""
+        chain = self._dns_chain
+        if chain is not None:
+            chain.stop()
+        self._remove_endpoint_routes()
+        self._remove_own_route()
         process = self._process
         self._process = None
         if process is not None and process.poll() is None:
@@ -859,6 +1273,12 @@ class TunBridge:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        self._log_stop.set()
+        if self._reader is not None:
+            self._reader.join(timeout=1.0)
+        for line in self._dns_noise.flush():
+            self._on_log(f"TUN: {line}")
+        self._dns_chain = None
         if not wait_interface_gone(self.interface):
             self._on_log(f"TUN: {self.interface} is still present after sing-box exited")
         if self._config_path is not None:
