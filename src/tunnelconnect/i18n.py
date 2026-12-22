@@ -70,6 +70,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "Tunnel up": "النفق يعمل",
         "DNS not working": "خدمة الأسماء لا تعمل",
         "Tunnel up, DNS not working": "النفق يعمل وخدمة الأسماء لا تعمل",
+        "Names are not resolving, so some apps will not load":
+            "لا يمكن تحويل الأسماء إلى عناوين، لذا بعض التطبيقات لن تعمل",
         # the dropdown and the idle line
         "No profile loaded": "لا يوجد إعداد محمّل",
         "Choose a profile": "اختر إعدادًا",
@@ -209,6 +211,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "Tunnel up": "Tunnel actif",
         "DNS not working": "DNS ne fonctionne pas",
         "Tunnel up, DNS not working": "Tunnel actif, DNS ne fonctionne pas",
+        "Names are not resolving, so some apps will not load":
+            "Les noms ne se résolvent pas, donc certaines applications ne se chargeront pas",
         "No profile loaded": "Aucun profil chargé",
         "Choose a profile": "Choisir un profil",
         "drag a config file here to load a profile": "glissez un fichier de config ici pour charger un profil",
@@ -345,6 +349,8 @@ CATALOG: dict[str, dict[str, str]] = {
         "Tunnel up": "Túnel activo",
         "DNS not working": "El DNS no funciona",
         "Tunnel up, DNS not working": "Túnel activo, el DNS no funciona",
+        "Names are not resolving, so some apps will not load":
+            "Los nombres no se resuelven, así que algunas aplicaciones no cargarán",
         "No profile loaded": "Ningún perfil cargado",
         "Choose a profile": "Elegir un perfil",
         "drag a config file here to load a profile": "arrastra un archivo de configuración aquí para cargar un perfil",

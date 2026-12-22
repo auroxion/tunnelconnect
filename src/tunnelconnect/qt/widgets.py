@@ -192,9 +192,17 @@ TRAY_WORDS = {
 }
 
 
-def tray_tooltip(state: str) -> str:
-    """The tray's tooltip, in the window's language."""
-    return f"TunnelConnect — {i18n.tr(TRAY_WORDS.get(state, 'Ready'))}"
+def tray_tooltip(state: str, detail: str = "") -> str:
+    """The tray's tooltip, in the window's language.
+
+    ``detail`` is the long reason, for the one state where the window shows a
+    short line instead: someone hovering the tray is debugging, and there the
+    full sentence is what they want.
+    """
+    word = i18n.tr(TRAY_WORDS.get(state, "Ready"))
+    if detail:
+        return f"TunnelConnect — {word}: {detail}"
+    return f"TunnelConnect — {word}"
 
 
 class HeaderBar(QWidget):

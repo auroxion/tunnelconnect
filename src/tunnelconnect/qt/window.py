@@ -432,17 +432,6 @@ class MainWindow(QWidget):
         word = f"{connected} · {measured} · {healthy}" if latency_ms else f"{connected} · {healthy}"
         self._render("connected", word, self._facts)
 
-    #: The status block holds about four lines. A longer reason is cut at a word
-    #: boundary and the full text stays in the log, which is one click away.
-    DEGRADED_REASON_LIMIT = 170
-
-    def _degraded_line(self, reason: str) -> str:
-        text = " ".join(str(reason or "").split())
-        if len(text) <= self.DEGRADED_REASON_LIMIT:
-            return text
-        cut = text[: self.DEGRADED_REASON_LIMIT].rsplit(" ", 1)[0].rstrip(",;:")
-        return cut + "…"
-
     def _on_degraded(self, reason: str) -> None:
         """The tunnel is up and the resolver is not working.
 
@@ -454,10 +443,13 @@ class MainWindow(QWidget):
         """
         self._degraded_reason = reason
         self._facts = facts_line(self.controller.current())
+        # One line about what it means for the person using it. The health
+        # check's own sentence is a log line, and this window is read by people
+        # who are not debugging: it goes to the log and to the tray tooltip.
         self._render(
             "degraded",
             f"{i18n.tr('Tunnel up')} · {i18n.tr('DNS not working')}",
-            self._degraded_line(reason),
+            i18n.tr("Names are not resolving, so some apps will not load"),
             theme.FAIL_DETAIL,
         )
 
@@ -603,7 +595,7 @@ class MainWindow(QWidget):
         self.about_page.relabel()
         tray = getattr(self, "_tray", None)
         if tray is not None:
-            tray.setToolTip(tray_tooltip(self._state))
+            tray.setToolTip(tray_tooltip(self._state, self._degraded_reason if self._state == "degraded" else ""))
         self._relabel()
         self.update()
 
