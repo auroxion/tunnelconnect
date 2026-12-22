@@ -160,6 +160,22 @@ def describe_prerequisites() -> str:
 _STRUCTURAL_FAILURES = ("tunnel_down", "route_missing")
 
 
+def resolver_only_failure(health) -> str:
+    """The reason line when the tunnel is up and only the resolver is not.
+
+    Empty when the tunnel itself is the problem, or when nothing is wrong. This
+    is the line between "a failed attempt that retries underneath him" and "a
+    state he can sit in": the tunnel carries traffic, so tearing it down would
+    take away something that works, and calling it connected would claim a
+    readiness that is not there.
+    """
+    if getattr(health, "ok", False):
+        return ""
+    if getattr(health, "category", "") != "dns":
+        return ""
+    return str(getattr(health, "detail", "") or "")
+
+
 def classify_failure(profile: ConnectionProfile | None, message: str) -> ConnectError:
     """Turn a core error into the two lines the window shows.
 
@@ -248,6 +264,7 @@ class SessionController(QObject):
 
     stage = Signal(str)                  # connecting: what step it is on
     connected = Signal(float)            # latency ms from the health probe
+    degraded = Signal(str)               # tunnel up, resolver not working: the reason
     failed = Signal(str, str)            # short reason, full reason
     ready = Signal(str)                  # facts line for the idle state
     log = Signal(str)
@@ -281,6 +298,10 @@ class SessionController(QObject):
         # ever started still logged "tunnel down", above the connector failure
         # that was the actual news.
         self._tunnel_up = False
+        # True while the tunnel is up and the resolver is not: a state the user
+        # can sit in, not an attempt that keeps retrying underneath them.
+        self._degraded = False
+        self._degraded_detail = ""
         self._endpoint_event = threading.Event()
         self._connector_error = ""
         self._monitor_stop = threading.Event()
@@ -905,7 +926,24 @@ class SessionController(QObject):
                     self._privileged.stop_tunnel(generation=session)
                     return None
             if not health.ok:
-                raise classify_failure(profile, health.detail)
+                resolver_only = resolver_only_failure(health)
+                if not resolver_only:
+                    raise classify_failure(profile, health.detail)
+                # The tunnel is up and passing traffic; what is not working is
+                # the resolver. Tearing that down would take a working tunnel
+                # away, and retrying would hammer the same broken resolver, so
+                # this is a state to sit in and say plainly what is broken.
+                self._retry_attempt = 0
+                self._retrying = False
+                self._degraded = True
+                self._degraded_detail = resolver_only
+                self.log_line(f"resolver unavailable: {resolver_only}")
+                self._emit(self.degraded, resolver_only)
+                self._set_busy(False)
+                self._start_monitor(session, profile)
+                return None
+            self._degraded = False
+            self._degraded_detail = ""
             self.log_line(health.detail)
             # Up: the next drop starts its own count again.
             self._retry_attempt = 0
@@ -1073,6 +1111,8 @@ class SessionController(QObject):
         """Tunnel and rules down first, then the connector under them."""
         self._stop_monitor()
         self._interface = TUN_INTERFACE
+        self._degraded = False
+        self._degraded_detail = ""
         was_up, self._tunnel_up = self._tunnel_up, False
         detail = self._privileged.stop_tunnel()
         if was_up:
@@ -1137,7 +1177,23 @@ class SessionController(QObject):
                     return
                 if health.ok:
                     strikes = 0
+                    if self._degraded:
+                        self._degraded = False
+                        self._degraded_detail = ""
+                        self.log_line("the resolver is answering again; the tunnel was up the whole time")
                     self._emit(self.connected, float(health.latency_ms or 0.0))
+                    continue
+                if resolver_only_failure(health):
+                    # The tunnel is up and the resolver is not. Stay in the
+                    # degraded state and say it once per change: a working
+                    # tunnel must not be torn down because DNS is broken, and
+                    # retrying underneath him is the "connecting" trap again.
+                    strikes = 0
+                    if not self._degraded or health.detail != self._degraded_detail:
+                        self._degraded = True
+                        self._degraded_detail = health.detail
+                        self.log_line(f"resolver unavailable: {health.detail}")
+                        self._emit(self.degraded, health.detail)
                     continue
                 strikes += 1
                 structural = health.category in _STRUCTURAL_FAILURES

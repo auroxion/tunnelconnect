@@ -266,6 +266,7 @@ class MainWindow(QWidget):
         self._state = "ready"
         self._facts = ""
         self._last_latency = 0.0
+        self._degraded_reason = ""
         self._last_short = ""
         self._last_detail = ""
         self._quitting = False
@@ -305,6 +306,7 @@ class MainWindow(QWidget):
         self.controller.ready.connect(self._on_ready)
         self.controller.stage.connect(self._on_stage)
         self.controller.connected.connect(self._on_connected)
+        self.controller.degraded.connect(self._on_degraded)
         self.controller.failed.connect(self._on_failed)
         self.controller.reconnecting.connect(self._on_reconnecting)
         self.controller.profiles_changed.connect(self._sync_profiles)
@@ -396,6 +398,7 @@ class MainWindow(QWidget):
             "ready": theme.READY,
             "connecting": theme.LILAC,
             "connected": theme.MINT,
+            "degraded": theme.AMBER,
             "failed": theme.RED,
         }.get(state, theme.READY)
 
@@ -428,6 +431,35 @@ class MainWindow(QWidget):
             measured = f"\u202a{measured}\u202c"
         word = f"{connected} · {measured} · {healthy}" if latency_ms else f"{connected} · {healthy}"
         self._render("connected", word, self._facts)
+
+    #: The status block holds about four lines. A longer reason is cut at a word
+    #: boundary and the full text stays in the log, which is one click away.
+    DEGRADED_REASON_LIMIT = 170
+
+    def _degraded_line(self, reason: str) -> str:
+        text = " ".join(str(reason or "").split())
+        if len(text) <= self.DEGRADED_REASON_LIMIT:
+            return text
+        cut = text[: self.DEGRADED_REASON_LIMIT].rsplit(" ", 1)[0].rstrip(",;:")
+        return cut + "…"
+
+    def _on_degraded(self, reason: str) -> None:
+        """The tunnel is up and the resolver is not working.
+
+        Its own state, not a failure and not "connected": the traffic goes
+        through the tunnel, so tearing it down would take a working tunnel away,
+        and saying "Connected" would claim a readiness that is not there. The
+        reason line is the helper's own wording, so the window and the log agree
+        about what is broken.
+        """
+        self._degraded_reason = reason
+        self._facts = facts_line(self.controller.current())
+        self._render(
+            "degraded",
+            f"{i18n.tr('Tunnel up')} · {i18n.tr('DNS not working')}",
+            self._degraded_line(reason),
+            theme.FAIL_DETAIL,
+        )
 
     def _on_reconnecting(self, attempt: int, reason: str) -> None:
         """The app is coming back on its own: say so, and say what it costs.
@@ -582,6 +614,9 @@ class MainWindow(QWidget):
             return
         if self._state == "ready":
             self._on_ready(self._facts)
+            return
+        if self._state == "degraded":
+            self._on_degraded(getattr(self, "_degraded_reason", "") or self._last_detail)
             return
         if self._state == "failed":
             self._render("failed", f"{i18n.tr('Failed')} · {i18n.tr(self._last_short)}",
