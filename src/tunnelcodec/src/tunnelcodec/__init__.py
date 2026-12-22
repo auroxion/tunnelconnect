@@ -42,7 +42,7 @@ from tunnelcodec.exceptions import (
 )
 from tunnelcodec.formats import BY_ID, EXTENSION_MAP, REGISTRY, DecodedConfig, FormatDecoder
 
-__version__ = "1.1.2"
+__version__ = "1.2.0"
 
 __all__ = [
     "EXTENSION_MAP",
