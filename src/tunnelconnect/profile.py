@@ -168,6 +168,16 @@ class ConnectionProfile:
     def __post_init__(self) -> None:
         self.connect_host, self.connect_port = _split_embedded_port(self.connect_host, self.connect_port)
         self.ssh_host, self.ssh_port = _split_embedded_port(self.ssh_host, self.ssh_port)
+        # A port is 16 bits on the wire and in every socket call. A config that
+        # names 99999 used to import happily and then either wrap around to a
+        # different port inside getaddrinfo or raise struct.error out of the
+        # connector, so it is refused here, where the file is read.
+        for label, value in (("port", self.connect_port), ("SSH port", self.ssh_port)):
+            if not 0 <= int(value) <= 65535:
+                raise ProfileError(
+                    f"This config names {label} {value}, which no connection can use: a port is "
+                    "between 1 and 65535."
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +330,18 @@ def _parse_vless_or_trojan_link(link: str, *, source_format: str, raw: dict[str,
 
     query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
     host = parsed.hostname
-    port = parsed.port or 443
+    try:
+        port = parsed.port
+    except ValueError:
+        # "443abc", "-1", 99999: urlsplit refuses these, and the refusal used to
+        # escape as a bare ValueError with Python's wording in the user's face.
+        return None
+    if port is None:
+        port = 443
+    elif port == 0:
+        # "example.com:0" is a port nobody can dial; 443 was a guess, not the
+        # config's port, and a guess that connects somewhere the link did not ask.
+        return None
     name = unquote(parsed.fragment) if parsed.fragment else f"{host}:{port} ({parsed.scheme})"
 
     if parsed.scheme == "vless":
@@ -1675,6 +1696,23 @@ _BUILDERS = {
 NOT_IMPORTED_FORMATS = frozenset({"soar"})
 
 
+def _refuse_unusable(profiles: list[ConnectionProfile]) -> list[ConnectionProfile]:
+    """Refuse an imported profile that no core could ever connect with.
+
+    A vless or vmess profile with no user id is the one that matters: it imports,
+    it looks like every other profile, and the core then refuses the config with
+    "invalid UUID" at connect time. Saying so at import is the difference between
+    "this file cannot be used" and a mystery later.
+    """
+    for profile in profiles:
+        if profile.kind in {ConnectionKind.VLESS, ConnectionKind.VMESS} and not str(profile.uuid).strip():
+            raise ProfileError(
+                f"This config is a {profile.kind.value} profile with no user id, and a core cannot "
+                "connect without one."
+            )
+    return profiles
+
+
 def build_profiles(decoded: DecodedConfig) -> list[ConnectionProfile]:
     """Normalize a tunnelcodec ``DecodedConfig`` into one or more connection profiles.
 
@@ -1694,7 +1732,7 @@ def build_profiles(decoded: DecodedConfig) -> list[ConnectionProfile]:
         raise ProfileError("TunnelConnect does not import this kind of config file.")
 
     builder = _BUILDERS.get(decoded.format_id, _from_generic_scan)
-    return builder(decoded)
+    return _refuse_unusable(builder(decoded))
 
 
 # ---------------------------------------------------------------------------
@@ -1861,7 +1899,7 @@ def build_profiles_from_text(text: str) -> list[ConnectionProfile]:
                 profiles.append(profile)
         if not profiles:
             raise ProfileError("Found vmess/vless/trojan links, but none of them could be parsed.")
-        return profiles
+        return _refuse_unusable(profiles)
 
     try:
         obj = json.loads(text)

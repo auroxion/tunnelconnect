@@ -142,6 +142,10 @@ def answer_ttl(packet: bytes) -> float | None:
 
 def _socks_connect(socks_host: str, socks_port: int, host: str, port: int, timeout: float) -> socket.socket:
     """Open a TCP stream to host:port through the tunnel's local SOCKS5 proxy."""
+    if not 0 < int(port) <= 65535:
+        # The request packs the port into two bytes, so a larger one raised
+        # struct.error from here - an exception no caller expects from a dial.
+        raise OSError(f"port {port} cannot be used: a port is between 1 and 65535")
     sock = socket.create_connection((socks_host, socks_port), timeout=timeout)
     try:
         sock.sendall(b"\x05\x01\x00")
