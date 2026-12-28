@@ -168,6 +168,16 @@ class ConnectionProfile:
     def __post_init__(self) -> None:
         self.connect_host, self.connect_port = _split_embedded_port(self.connect_host, self.connect_port)
         self.ssh_host, self.ssh_port = _split_embedded_port(self.ssh_host, self.ssh_port)
+        # A port is 16 bits on the wire and in every socket call. A config that
+        # names 99999 used to import happily and then either wrap around to a
+        # different port inside getaddrinfo or raise struct.error out of the
+        # connector, so it is refused here, where the file is read.
+        for label, value in (("port", self.connect_port), ("SSH port", self.ssh_port)):
+            if not 0 <= int(value) <= 65535:
+                raise ProfileError(
+                    f"This config names {label} {value}, which no connection can use: a port is "
+                    "between 1 and 65535."
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -320,7 +330,18 @@ def _parse_vless_or_trojan_link(link: str, *, source_format: str, raw: dict[str,
 
     query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
     host = parsed.hostname
-    port = parsed.port or 443
+    try:
+        port = parsed.port
+    except ValueError:
+        # "443abc", "-1", 99999: urlsplit refuses these, and the refusal used to
+        # escape as a bare ValueError with Python's wording in the user's face.
+        return None
+    if port is None:
+        port = 443
+    elif port == 0:
+        # "example.com:0" is a port nobody can dial; 443 was a guess, not the
+        # config's port, and a guess that connects somewhere the link did not ask.
+        return None
     name = unquote(parsed.fragment) if parsed.fragment else f"{host}:{port} ({parsed.scheme})"
 
     if parsed.scheme == "vless":
@@ -1397,7 +1418,146 @@ def _sanitize_dark_tunnel_v2ray(config: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Generic fallback scanner (EHI, NPVT, and anything unmapped)
+# HTTP Injector (.ehi)
+# ---------------------------------------------------------------------------
+
+#: HTTP Injector's V2Ray field names, with the two it spells "Tle" for TLS.
+#: The app's own typo is what real exports carry, and a build that fixed the
+#: spelling would export the other one, so both are read.
+_EHI_TLS_SECURITY = ("v2rTleSecurityType", "v2rTlsSecurityType")
+_EHI_TLS_FINGERPRINT = ("v2rTleFingerprintType", "v2rTlsFingerprintType")
+
+
+def _ehi_field(data: dict[str, Any], *names: str) -> str:
+    """The first of ``names`` that carries a non-empty scalar, as text."""
+    for name in names:
+        value = data.get(name)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, (str, int)) and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _ehi_v2ray_outbound(data: dict[str, Any]) -> dict[str, Any] | None:
+    """The xray outbound an HTTP Injector V2Ray-mode export describes.
+
+    In V2Ray mode the app keeps the connection in flat ``v2r*`` fields rather
+    than in an xray config: server, transport and TLS are separate keys. Read
+    back together they describe exactly one outbound, which is the shape the
+    rest of this module already runs.
+
+    This is what an imported .ehi was missing. The generic scan looks for a key
+    named ``host``, and in these files the server is ``v2rHost``, so a config
+    that works in HTTP Injector imported here as "could not identify a usable
+    host/port/credentials" even though every field it needed was in the
+    decrypted JSON.
+    """
+    protocol = _ehi_field(data, "v2rProtocol").lower()
+    host = _ehi_field(data, "v2rHost")
+    port = _to_int(_ehi_field(data, "v2rPort"), 0)
+    identity = _ehi_field(data, "v2rUserId")
+    if protocol not in {"vless", "vmess", "trojan"} or not host or not port:
+        return None
+    # VLESS and VMess identify the user by UUID, Trojan by password; either way
+    # the field is v2rUserId, and without it there is no usable connection.
+    if not identity:
+        return None
+
+    network = _ehi_field(data, "v2rNetwork").lower() or "tcp"
+    host_header = _ehi_field(data, "v2rHttpHost")
+    path = _ehi_field(data, "v2rHttpPath")
+    security = _ehi_field(data, *_EHI_TLS_SECURITY).lower()
+    sni = _ehi_field(data, "v2rTlsSni") or host_header
+
+    stream: dict[str, Any] = {"network": network}
+    if security in {"tls", "xtls", "reality"}:
+        stream["security"] = "reality" if security == "reality" else "tls"
+        tls_settings: dict[str, Any] = {"serverName": sni or host}
+        if _to_bool(data.get("v2rTlsAllowInsecure")):
+            # The config asks for the certificate not to be checked, which these
+            # CDN-fronted configs do: the name in SNI is not the name on the
+            # certificate. Carried over rather than quietly tightened.
+            tls_settings["allowInsecure"] = True
+        fingerprint = _ehi_field(data, *_EHI_TLS_FINGERPRINT)
+        if fingerprint:
+            tls_settings["fingerprint"] = fingerprint
+        stream["tlsSettings"] = tls_settings
+    else:
+        stream["security"] = "none"
+
+    if network == "ws":
+        ws: dict[str, Any] = {"path": path or "/"}
+        if host_header:
+            ws["host"] = host_header
+        stream["wsSettings"] = ws
+    elif network == "grpc":
+        service = _ehi_field(data, "v2rGrpcServiceName") or path
+        if service:
+            stream["grpcSettings"] = {"serviceName": service}
+    elif network in {"h2", "http"}:
+        http_settings: dict[str, Any] = {"path": path or "/"}
+        if host_header:
+            http_settings["host"] = [host_header]
+        stream["httpSettings"] = http_settings
+    elif network == "tcp":
+        header_type = _ehi_field(data, "v2rTcpHeaderType").lower()
+        if header_type and header_type != "none":
+            stream["tcpSettings"] = {"header": {"type": header_type}}
+    elif network == "kcp":
+        header_type = _ehi_field(data, "v2rKcpHeaderType").lower()
+        if header_type and header_type != "none":
+            stream["kcpSettings"] = {"header": {"type": header_type}}
+    elif network == "quic":
+        stream["quicSettings"] = {
+            "security": _ehi_field(data, "v2rQuicSecurity") or "none",
+            "header": {"type": _ehi_field(data, "v2rQuicHeaderType") or "none"},
+        }
+
+    if protocol == "trojan":
+        settings: dict[str, Any] = {"servers": [{"address": host, "port": port, "password": identity}]}
+    else:
+        user: dict[str, Any] = {"id": identity}
+        if protocol == "vmess":
+            user["alterId"] = _to_int(_ehi_field(data, "v2rAlterId"), 0)
+            user["security"] = "auto"
+        else:
+            user["encryption"] = _ehi_field(data, "v2rVlessSecurity") or "none"
+        settings = {"vnext": [{"address": host, "port": port, "users": [user]}]}
+
+    return {"protocol": protocol, "settings": settings, "streamSettings": stream}
+
+
+def _from_ehi(decoded: DecodedConfig) -> list[ConnectionProfile]:
+    """One profile from an .ehi, whether it is a V2Ray export or an SSH one.
+
+    HTTP Injector exports two very different things under one extension: an
+    SSH/payload config (sshHost, sshPort, a payload) and a V2Ray one held in the
+    flat v2r* fields above. The SSH kind has always imported through the generic
+    scan below; the V2Ray kind never did, and the scan's "no usable host/port"
+    error was the result. A config that carries a full xray JSON in one of its
+    fields still wins over the flat fields, as it does for the other formats.
+    """
+    data = decoded.data if isinstance(decoded.data, dict) else {}
+
+    embedded = _find_embedded_v2ray(data, source_format=decoded.format_id, raw=data)
+    if embedded is not None:
+        return [embedded]
+
+    outbound = _ehi_v2ray_outbound(data)
+    if outbound is not None:
+        profile = _profile_from_core_outbound(outbound)
+        if profile is not None:
+            profile.source_format = decoded.format_id
+            profile.name = f"{profile.connect_host}:{profile.connect_port} ({outbound['protocol']})"
+            profile.raw = data
+            return [profile]
+
+    return _from_generic_scan(decoded)
+
+
+# ---------------------------------------------------------------------------
+# Generic fallback scanner (NPVT, and anything unmapped)
 # ---------------------------------------------------------------------------
 
 _ALIASES: dict[str, tuple[str, ...]] = {
@@ -1657,6 +1817,7 @@ def _payload_value(field: Any) -> str:
 
 
 _BUILDERS = {
+    "ehi": _from_ehi,
     "http_custom": _from_http_custom,
     "netmod": _from_netmod,
     "hat": _from_hat,
@@ -1673,6 +1834,23 @@ _BUILDERS = {
 #: ever fail at connect time. The decoder stays in tunnelcodec, where the codec's
 #: own tools can read it; this app behaves as if the file were not a config.
 NOT_IMPORTED_FORMATS = frozenset({"soar"})
+
+
+def _refuse_unusable(profiles: list[ConnectionProfile]) -> list[ConnectionProfile]:
+    """Refuse an imported profile that no core could ever connect with.
+
+    A vless or vmess profile with no user id is the one that matters: it imports,
+    it looks like every other profile, and the core then refuses the config with
+    "invalid UUID" at connect time. Saying so at import is the difference between
+    "this file cannot be used" and a mystery later.
+    """
+    for profile in profiles:
+        if profile.kind in {ConnectionKind.VLESS, ConnectionKind.VMESS} and not str(profile.uuid).strip():
+            raise ProfileError(
+                f"This config is a {profile.kind.value} profile with no user id, and a core cannot "
+                "connect without one."
+            )
+    return profiles
 
 
 def build_profiles(decoded: DecodedConfig) -> list[ConnectionProfile]:
@@ -1694,7 +1872,7 @@ def build_profiles(decoded: DecodedConfig) -> list[ConnectionProfile]:
         raise ProfileError("TunnelConnect does not import this kind of config file.")
 
     builder = _BUILDERS.get(decoded.format_id, _from_generic_scan)
-    return builder(decoded)
+    return _refuse_unusable(builder(decoded))
 
 
 # ---------------------------------------------------------------------------
@@ -1861,7 +2039,7 @@ def build_profiles_from_text(text: str) -> list[ConnectionProfile]:
                 profiles.append(profile)
         if not profiles:
             raise ProfileError("Found vmess/vless/trojan links, but none of them could be parsed.")
-        return profiles
+        return _refuse_unusable(profiles)
 
     try:
         obj = json.loads(text)

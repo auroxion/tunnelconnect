@@ -178,7 +178,10 @@ class DarkTunnelFormat(FormatDecoder):
                 outer = json.loads(decoded_bytes.decode(encoding))
                 break
 
-        if outer is not None and "encryptedLockedConfig" in outer:
+        # The payload has to be a JSON object to be an envelope. A JSON scalar -
+        # 123, true, 1.5 - decodes cleanly and is not one, and asking it for a
+        # key raised a TypeError out of decode() instead of refusing the file.
+        if isinstance(outer, dict) and "encryptedLockedConfig" in outer:
             normalized = self._decode_json_envelope(outer)
         else:
             normalized = self._decode_binary_envelope(decoded_bytes)
